@@ -90,8 +90,7 @@ const DEVICES: usize = 2;
 
 /// Readings kept per device for next/previous lookups.
 const HISTORY: usize = 32;
-const POLL: Duration = Duration::from_millis(4);
-const RUMBLE_POLL: Duration = Duration::from_millis(8);
+const POLL: Duration = Duration::from_millis(8);
 
 /// The keyboard's stand-in gamepad (virtual key, button); README lists it.
 /// Sticks: W/A/S/D left, I/J/K/L right; triggers Z and C.
@@ -1668,7 +1667,7 @@ impl Hub {
             let mut last = Feedback::default();
             let mut previous = Vec::new();
             loop {
-                std::thread::sleep(RUMBLE_POLL);
+                std::thread::sleep(POLL);
                 hub.rumble(&mut last, &mut previous);
             }
         });
