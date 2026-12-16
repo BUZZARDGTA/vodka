@@ -10,9 +10,9 @@ argv (starting scripts/build-release.ps1), exitCode, log, notes and manifest
 shader-manifest inventory. The prologue run includes a rainControl reference to
 the independent rain-off run. Both include GPU percent in their exact samples.
 .EXAMPLE
-.\scripts\release-check.ps1 -Dist dist -Evidence release-input.json -JsonOut release.json
+.\scripts\release-check.ps1 -Dist dist -Evidence release-input.json -Profile profile.json -JsonOut release.json
 #>
-param([string]$Dist, [string]$Evidence, [string]$JsonOut)
+param([string]$Dist, [string]$Evidence, [string]$JsonOut, [string]$Profile)
 $ErrorActionPreference = 'Stop'
 Import-Module "$PSScriptRoot\lib\Proof.psm1" -Force
 
@@ -171,8 +171,8 @@ def prologue(path, pkg, checks):
         p = doc["payload"]
         require(p["mode"] == "prologue" and p["package"] == pkg and p["settings"]["weather"] == rain,
                 "prologue identity")
-        samples = telemetry.parse(file.parent, doc)
-        require(samples[-1]["qpcNs"] - samples[0]["qpcNs"] >= 120_000_000_000 and
+        samples = prologue_samples(telemetry.parse(file.parent, doc))
+        require(samples and samples[-1]["qpcNs"] - samples[0]["qpcNs"] >= 120_000_000_000 and
                 (proof.timestamp(samples[0]["utc"]) - proof.timestamp(p["processStartUtc"])).total_seconds()
                 >= 15 and all(0 < telemetry.counter(x, "gpuPercent") <= 100 for x in samples), "prologue window")
         fps = median(b["frames"] * 1e9 / (b["qpcNs"] - a["qpcNs"]) for a, b in zip(samples, samples[1:]))
@@ -209,7 +209,7 @@ def comparisons(root, p, baseline, checks):
             sorted(routes) == sorted(["jason-house", "vice-city-downtown-1", "fast-drive", "rain-day-night"]),
             "review or route coverage")
 
-def release(dist, evidence, output):
+def release(dist, evidence, output, profile=None):
     dist, evidence = full_path(dist), full_path(evidence)
     output = report_path(output, [dist, evidence], "release")
     root = evidence.parent
@@ -264,6 +264,9 @@ def release(dist, evidence, output):
         prologue(source("prologue"), pkg, checks)
         step = "VISUAL"
         comparisons(root, p, baseline, checks)
+        step = "PROFILE"
+        require(profile and proof.read(full_path(profile)) == p["profileLock"], "missing or stale requested profile")
+        proof.check_release_profiles(root, p)
         step = "TESTS"
         tests(dist, payload["tests"])
         step = "REBUILD"
@@ -280,5 +283,5 @@ def release(dist, evidence, output):
 '@
 
 if ($MyInvocation.InvocationName -ne '.') {
-    Invoke-Proof $releaseAdapter 'sys.exit(terminal(release))' @($Dist,$Evidence,$JsonOut)
+    Invoke-Proof $releaseAdapter 'sys.exit(terminal(release))' @($Dist,$Evidence,$JsonOut,$Profile)
 }
