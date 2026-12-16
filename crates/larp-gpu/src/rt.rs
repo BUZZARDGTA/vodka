@@ -96,6 +96,8 @@
 //! reads them (a build, a structure copy, the passes that write a copy of positions or an
 //! instance array).
 
+mod prebuild;
+
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -161,6 +163,7 @@ const NONE: u32 = u32::MAX;
 /// What the host side needs, made once: the device's ray-tracing interface, our passes,
 /// the empty top level and the counters' buffer.
 struct Ready {
+    prebuild: Option<Box<prebuild::Memo>>,
     device: ID3D12Device5,
     rt_host: &'static crate::vendor::HostPolicy,
     decode: Pass,
@@ -291,6 +294,7 @@ fn make_ready() -> Option<Ready> {
     let empty_gpu = unsafe { empty.GetGPUVirtualAddress() };
     let counts_gpu = unsafe { counts.GetGPUVirtualAddress() };
     Some(Ready {
+        prebuild: prebuild::Memo::configured(),
         device,
         rt_host: crate::vendor::policy(),
         decode,
@@ -4439,8 +4443,7 @@ fn size_job(ready: &Ready, job: &mut Job) {
     // transform. Only presence, never the stand-in address, enters the hash.
     job.geom_sig = geom_signature(job.top, job.count, &geometries);
     let inputs = host_inputs(job.top, job.flags & !PERFORM_UPDATE, job.count, &geometries, instances);
-    // SAFETY: inputs whose descriptions live through the call; D3D12 reads no address.
-    unsafe { ready.device.GetRaytracingAccelerationStructurePrebuildInfo(&inputs, &mut job.info) };
+    job.info = prebuild::query_prebuild(ready, &inputs, &geometries, prebuild::Site::Job);
 }
 
 thread_local! {
@@ -4909,9 +4912,7 @@ pub(crate) fn prebuild(inputs: u64, stream: u64) -> Option<[u64; 3]> {
         }
         let instances = if h.top && h.count > 0 { stand_in } else { 0 };
         let inputs = host_inputs(h.top, h.flags, h.count, &geometries, instances);
-        let mut info = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO::default();
-        // SAFETY: inputs whose descriptions live through the call; D3D12 reads no address.
-        unsafe { ready.device.GetRaytracingAccelerationStructurePrebuildInfo(&inputs, &mut info) };
+        let info = prebuild::query_prebuild(ready, &inputs, &geometries, prebuild::Site::Title);
         Ok((h.top, h.top.then_some(h.count), info))
     });
     match sized {
@@ -6065,6 +6066,30 @@ mod uav_barrier_tests {
     }
 
     #[test]
+    fn scoped_limit_counts_distinct_resources_only() {
+        use super::cpu_overhaul_tests::{warp_buffer_of, warp_device};
+        use windows::core::Interface;
+        let Some(device) = warp_device() else {
+            eprintln!("no WARP device: scoped barrier limit check skipped");
+            return;
+        };
+        let buffers: Vec<_> = (0..33).map(|_| warp_buffer_of(&device, 256).unwrap()).collect();
+        for n in [1, 16, 32] {
+            let scoped = scoped_uav_barriers(buffers[..n].iter().cycle().take(4096));
+            assert_eq!(scoped.len(), n);
+            for (barrier, resource) in scoped.iter().zip(&buffers) {
+                assert_eq!(barrier.Type, D3D12_RESOURCE_BARRIER_TYPE_UAV);
+                // SAFETY: just checked the tag, and the buffers are still live.
+                assert_eq!(unsafe { barrier.Anonymous.UAV.pResource.as_ref().unwrap().as_raw() }, resource.as_raw());
+            }
+        }
+        let global = scoped_uav_barriers(buffers.iter().cycle().take(4096));
+        assert_eq!(global.len(), 1);
+        assert_eq!(global[0].Type, D3D12_RESOURCE_BARRIER_TYPE_UAV);
+        assert!(is_global(&global[0]));
+    }
+
+    #[test]
     fn inter_build_barrier_falls_back_to_global_for_unknown_scratch() {
         // The fallback is exactly one global UAV barrier (`pResource` null).
         let fallback = uav_barriers_or_global(std::iter::empty::<&ID3D12Resource>());
@@ -6546,13 +6571,16 @@ impl UavResources {
     }
 }
 
-/// One scoped UAV barrier per distinct resource in `resources` (several
-/// builds may write ranges of one block resource), in first-seen order.
+/// One scoped UAV barrier per distinct resource, in first-seen order.
+/// Large rehydrates use one global barrier once more than 32 are needed.
 fn scoped_uav_barriers<'a>(resources: impl IntoIterator<Item = &'a ID3D12Resource>) -> Vec<D3D12_RESOURCE_BARRIER> {
     let mut seen = UavResources::default();
     let mut barriers = Vec::new();
     for resource in resources {
         if seen.insert(resource) {
+            if barriers.len() == 32 {
+                return vec![uav_barrier()];
+            }
             barriers.push(resource_uav_barrier(resource));
         }
     }
@@ -7737,6 +7765,9 @@ pub(crate) fn report(frames: f64) {
         );
         return;
     };
+    if let Some(memo) = &ready.prebuild {
+        memo.report();
+    }
     let (alive, bytes, tops) = map_read().as_ref().map_or((0, 0, 0), |m| {
         (m.len(), m.values().map(|s| s.size).sum::<u64>(), m.values().filter(|s| s.top).count())
     });
