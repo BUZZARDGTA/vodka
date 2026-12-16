@@ -330,6 +330,12 @@ pub(crate) fn upscaler() -> u32 {
     upscaler_of(selection())
 }
 
+/// What the player can tune in the current run. A selected host backend
+/// cannot answer once the title has fallen back to its own upscaler.
+pub(crate) fn active_upscaler() -> u32 {
+    if NOT_USED.get().is_some() { OWN } else { upscaler() }
+}
+
 fn selection() -> u64 {
     match TAKEN.load(Relaxed) {
         NOT_TAKEN => asked_for(),

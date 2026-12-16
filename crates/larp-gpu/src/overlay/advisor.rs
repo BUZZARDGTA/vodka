@@ -1118,7 +1118,7 @@ fn gather(fps: Option<f32>) -> AdvisorSample {
         neural_rendering: crate::dlss::nr::asked(),
         ray_reconstruction: crate::rr::ready() && crate::rr::switching(false),
         frame_generation: crate::dlssfg::generated_each() > 0 || crate::xefg::status().is_some(),
-        upscaler: Upscaler::from_dlss(crate::dlss::upscaler()),
+        upscaler: Upscaler::from_dlss(crate::dlss::active_upscaler()),
     }
 }
 
