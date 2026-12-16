@@ -1921,4 +1921,14 @@ mod tests {
         assert!(!state.alerts.dismissed && state.alerts.shown.is_none() && state.drawn.is_none());
         assert!(state.alerts.tracks.iter().all(|t| !t.active && t.cause.is_none()));
     }
+
+    #[test]
+    fn gather_reads_active_upscaler_instead_of_defaulting_to_dlss() {
+        let _globals = GLOBALS.lock().unwrap_or_else(|e| e.into_inner());
+        // With no host upscaler initialized in unit tests, `dlss::active_upscaler()`
+        // resolves to `OWN`; hardcoding `Upscaler::Dlss` in `gather()` fails this check.
+        assert_eq!(crate::dlss::active_upscaler(), crate::dlss::OWN);
+        let sample = gather(None);
+        assert_eq!(sample.upscaler, Upscaler::Own);
+    }
 }
