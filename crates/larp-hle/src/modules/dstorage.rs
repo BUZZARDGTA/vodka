@@ -749,6 +749,12 @@ fn scheduler() -> Option<&'static Scheduler> {
                 (primary, burst_workers_for(base, primary, ecores))
             }
         };
+        let guard = starvation_guard(
+            std::env::var("LARP_DSTORAGE_STARVATION_GUARD").ok().as_deref(),
+            parallelism,
+            ecores,
+            explicit.is_some(),
+        );
         let mut slot = 0;
         let (started, burst_started) = spawn_workers(workers, burst, |i, helper| {
             let name = if helper { format!("dstorage burst {i}") } else { format!("dstorage {i}") };
@@ -757,7 +763,7 @@ fn scheduler() -> Option<&'static Scheduler> {
                 .name(name)
                 .spawn(move || {
                     READER_SLOT.set(reader);
-                    work(scheduler, helper, reader.0);
+                    work(scheduler, helper, reader.0, guard && guard_reader(helper, reader.0, workers));
                 })
                 .is_ok();
             slot += usize::from(started);
@@ -826,9 +832,29 @@ enum ReadBoost {
     Urgent,
 }
 
+// The automatic shared-core pool alone needs a priority escape. Respect
+// configured worker counts and dedicated background placement.
+fn starvation_guard(value: Option<&str>, threads: usize, ecores: usize, explicit: bool) -> bool {
+    !explicit && threads <= 12 && ecores == 0
+        && !value.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
+}
+
+// Reader slots count successful spawns, so the first helper always follows
+// the last primary even if an earlier spawn failed.
+fn guard_reader(burst: bool, reader: usize, primaries: usize) -> bool {
+    reader == if burst { primaries } else { 0 }
+}
+
 impl ReadBoost {
-    fn for_read(burst: bool, waiting: usize, class: usize, age: Duration, stream_yield: bool) -> Self {
-        if stream_yield && (age >= Duration::from_millis(30) || class >= 2 && age >= Duration::from_millis(10)) {
+    fn for_read(burst: bool, waiting: usize, class: usize, age: Duration, stream_yield: bool, guard: bool) -> Self {
+        // Preserve the legacy opt-in thresholds and both of its helpers.
+        // Queue depth alone must never put a reader above normal.
+        let urgent = if stream_yield {
+            age >= Duration::from_millis(30) || class >= 2 && age >= Duration::from_millis(10)
+        } else {
+            guard && (age >= Duration::from_millis(25) || class >= 2 && age >= Duration::from_millis(8))
+        };
+        if urgent {
             Self::Urgent
         } else if burst || waiting >= 8 || age >= Duration::from_millis(4) {
             Self::Normal
@@ -866,7 +892,7 @@ fn set_worker_priority(priority: i32, burst: bool) -> bool {
 }
 
 /// Run the next read of the most deserving queue.
-fn work(scheduler: &'static Scheduler, burst: bool, reader: usize) {
+fn work(scheduler: &'static Scheduler, burst: bool, reader: usize, guard: bool) {
     crate::modules::placement::bind_background_ecores(true);
     static PRIORITY: OnceLock<(i32, bool)> = OnceLock::new();
     let (primary, auto) = *PRIORITY.get_or_init(|| {
@@ -887,7 +913,7 @@ fn work(scheduler: &'static Scheduler, burst: bool, reader: usize) {
     let _ = set_worker_priority(base, burst);
     let mut lanes = scheduler.lock();
     loop {
-        let mut job = match lanes.start_for(burst, &scheduler.work) {
+        let mut job = match lanes.start_for(burst, guard, &scheduler.work) {
             Some(job) => job,
             None => {
                 if current != base {
@@ -902,7 +928,7 @@ fn work(scheduler: &'static Scheduler, burst: bool, reader: usize) {
                     }
                     // Avoid spinning when the OS rejects demotion; retry on the
                     // next wake/job while keeping `current` accurate.
-                    if let Some(next) = lanes.start_for(burst, &scheduler.work) {
+                    if let Some(next) = lanes.start_for(burst, guard, &scheduler.work) {
                         next
                     } else {
                         lanes = scheduler.work.wait(lanes).unwrap_or_else(|e| e.into_inner());
@@ -962,11 +988,11 @@ impl Lanes {
     /// threshold or a High/Realtime lane (`class >= 2`) is waiting while the
     /// primary workers are occupied. Declining due to low load must not mark
     /// staging as starved or count a refusal.
-    fn start_for(&mut self, burst: bool, work: &Condvar) -> Option<Job> {
+    fn start_for(&mut self, burst: bool, guard: bool, work: &Condvar) -> Option<Job> {
         if burst && !self.burst_needed() {
             return None;
         }
-        let job = self.start_read(burst)?;
+        let job = self.start_read(burst, guard)?;
         if !burst {
             self.busy_primaries += 1;
             // A helper can wake on submit, see an idle primary, and sleep
@@ -990,7 +1016,7 @@ impl Lanes {
 
     #[cfg(test)]
     fn start(&mut self) -> Option<Job> {
-        self.start_for(false, &Condvar::new())
+        self.start_for(false, false, &Condvar::new())
     }
 
     /// Starts the next read of the class with the least virtual time, from
@@ -1000,7 +1026,7 @@ impl Lanes {
     /// smaller front requests from other lanes to bypass, then pauses bypasses
     /// until in-flight staging drains enough for the blocked winner (or
     /// `staged == 0` for oversized requests).
-    fn start_read(&mut self, burst: bool) -> Option<Job> {
+    fn start_read(&mut self, burst: bool, guard: bool) -> Option<Job> {
         let clock = self.clock;
         let staged = self.staged;
         let staging = self.staging;
@@ -1083,7 +1109,7 @@ impl Lanes {
             into,
             staging,
             queued: submitted.stamp,
-            boost: ReadBoost::for_read(burst, waiting, class, submitted.at.elapsed(), stream_yield),
+            boost: ReadBoost::for_read(burst, waiting, class, submitted.at.elapsed(), stream_yield, guard),
         })
     }
 
@@ -1157,8 +1183,8 @@ impl Lanes {
 
     // The scheduler lock already serializes lane fronts. Publish only scalars,
     // never call into the GPU device or take a second queue lock here.
-    // Return queue depth and the GPU scheduler's cached opt-in together so
-    // readers and translators always use the same streaming policy.
+    // Always forward pressure. The GPU owns its publication policy and
+    // returns the legacy yield switch. The reader guard never enables shedding.
     fn publish_pressure(&self) -> (usize, bool) {
         let mut waiting = 0;
         let mut oldest = None;
@@ -2245,7 +2271,7 @@ mod queue_tests {
         let mut lanes = test_lanes(STAGING);
         lanes.lanes.insert(1, Lane::new(0, 8));
         push_read(&mut lanes, 1, 4096);
-        let job = lanes.start_for(roles[0], &Condvar::new()).expect("one ordinary read must run");
+        let job = lanes.start_for(roles[0], false, &Condvar::new()).expect("one ordinary read must run");
         lanes.finish(&job, Ok(()));
 
         roles.clear();
@@ -2276,7 +2302,7 @@ mod queue_tests {
             let s = &scheduler;
             let helper = scope.spawn(move || {
                 let mut lanes = s.lock();
-                assert!(lanes.start_for(true, &s.work).is_none());
+                assert!(lanes.start_for(true, false, &s.work).is_none());
                 // The primaries cannot acquire the lock until the helper waits.
                 ready.send(()).unwrap();
                 let deadline = Instant::now() + LIMIT;
@@ -2285,7 +2311,7 @@ mod queue_tests {
                     let (guard, timeout) = s.work.wait_timeout(lanes, left).unwrap();
                     lanes = guard;
                     assert!(!timeout.timed_out() && Instant::now() < deadline, "helper stayed asleep");
-                    if let Some(job) = lanes.start_for(true, &s.work) {
+                    if let Some(job) = lanes.start_for(true, false, &s.work) {
                         lanes.finish(&job, Ok(()));
                         return job.seq;
                     }
@@ -2293,9 +2319,9 @@ mod queue_tests {
             });
             waiting.recv_timeout(LIMIT).unwrap();
             let mut lanes = scheduler.lock();
-            let first = lanes.start_for(false, &scheduler.work).unwrap();
+            let first = lanes.start_for(false, false, &scheduler.work).unwrap();
             assert!(!lanes.burst_needed());
-            let second = lanes.start_for(false, &scheduler.work).unwrap();
+            let second = lanes.start_for(false, false, &scheduler.work).unwrap();
             drop(lanes);
             assert_eq!(helper.join().unwrap(), 2);
             let mut lanes = scheduler.lock();
@@ -2322,12 +2348,12 @@ mod queue_tests {
         for _ in 0..3 {
             push_read(&mut lanes, 1, 1 << 20);
         }
-        assert!(lanes.start_for(true, &Condvar::new()).is_none());
+        assert!(lanes.start_for(true, false, &Condvar::new()).is_none());
         assert!(!lanes.starved);
 
         // Once backlog hits threshold (4 queued), burst worker assists.
         push_read(&mut lanes, 1, 1 << 20);
-        let assisted = lanes.start_for(true, &Condvar::new()).expect("burst wakes on backlog");
+        let assisted = lanes.start_for(true, false, &Condvar::new()).expect("burst wakes on backlog");
         assert_eq!(assisted.lane, 1);
         lanes.finish(&assisted, Ok(()));
         // Drain remaining 3 normal reads back to 0.
@@ -2344,7 +2370,7 @@ mod queue_tests {
         let p1 = lanes.start().unwrap();
         let p2 = lanes.start().unwrap();
         push_read(&mut lanes, 2, 1 << 20);
-        let urgent = lanes.start_for(true, &Condvar::new()).expect("burst wakes for urgent lane");
+        let urgent = lanes.start_for(true, false, &Condvar::new()).expect("burst wakes for urgent lane");
         assert_eq!(urgent.lane, 2);
         lanes.finish(&urgent, Ok(()));
         lanes.finish(&p1, Ok(()));
@@ -2418,11 +2444,55 @@ mod queue_tests {
     }
 
     #[test]
+    fn priority_guard_is_limited_to_the_automatic_shared_pool() {
+        assert!(starvation_guard(None, 12, 0, false));
+        assert!(starvation_guard(Some("1"), 8, 0, false));
+        for off in ["0", " off ", "FALSE", "no"] {
+            assert!(!starvation_guard(Some(off), 12, 0, false));
+        }
+        assert!(!starvation_guard(None, 13, 0, false));
+        assert!(!starvation_guard(None, 12, 4, false));
+        assert!(!starvation_guard(None, 12, 0, true));
+        for (class, ms, urgent) in [(1, 24, false), (1, 25, true), (2, 7, false), (2, 8, true), (3, 8, true)] {
+            let age = Duration::from_millis(ms);
+            for reader in 0..4 {
+                let burst = reader >= 2;
+                let guard = guard_reader(burst, reader, 2);
+                let boost = ReadBoost::for_read(burst, 32, class, age, false, guard);
+                assert_eq!(boost == ReadBoost::Urgent, urgent && matches!(reader, 0 | 2));
+                let base = if burst { -1 } else { 0 };
+                let expected = base + i32::from(urgent && matches!(reader, 0 | 2));
+                assert_eq!(active_priority(base, burst, true, boost, false, reader), expected);
+                assert_eq!(active_priority(base, burst, false, boost, false, reader), base);
+            }
+        }
+        assert_eq!(ReadBoost::for_read(false, 1, 3, Duration::ZERO, false, true), ReadBoost::None);
+        assert_eq!(ReadBoost::for_read(false, 32, 3, Duration::ZERO, false, true), ReadBoost::Normal);
+        assert_eq!(ReadBoost::for_read(false, 32, 3, Duration::from_millis(8), true, true), ReadBoost::Normal);
+    }
+
+    #[test]
+    fn aged_high_backlog_boosts_the_primary_and_first_helper() {
+        let mut lanes = test_lanes(STAGING);
+        lanes.lanes.insert(1, Lane::new(1, 16));
+        for _ in 0..8 {
+            push_read(&mut lanes, 1, 4096);
+            lanes.lanes.get_mut(&1).unwrap().reads.back_mut().unwrap().2.at -= Duration::from_millis(50);
+        }
+        for reader in [0, 2] {
+            let burst = reader == 2;
+            let job = lanes.start_for(burst, guard_reader(burst, reader, 2), &Condvar::new()).unwrap();
+            assert_eq!(job.boost, ReadBoost::Urgent);
+            lanes.finish(&job, Ok(()));
+        }
+    }
+
+    #[test]
     fn only_the_first_primary_escapes_starvation_on_shared_cores() {
         for (class, ms, urgent) in [(1, 5, false), (1, 29, false), (1, 30, true),
             (2, 9, false), (2, 10, true), (3, 12, true), (0, 35, true)]
         {
-            let boost = ReadBoost::for_read(false, 32, class, Duration::from_millis(ms), true);
+            let boost = ReadBoost::for_read(false, 32, class, Duration::from_millis(ms), true, false);
             assert_eq!(boost == ReadBoost::Urgent, urgent);
             assert_eq!(active_priority(0, false, true, boost, false, 0), i32::from(urgent));
             assert_eq!(active_priority(0, false, true, boost, false, 1), 0);
@@ -2448,9 +2518,9 @@ mod queue_tests {
     }
 
     #[test]
-    fn disabling_stream_yield_keeps_only_the_original_large_host_boost() {
+    fn disabling_both_policies_keeps_only_the_original_large_host_boost() {
         for (class, ms) in [(1, 30), (2, 10), (3, 40)] {
-            let boost = ReadBoost::for_read(false, 1, class, Duration::from_millis(ms), false);
+            let boost = ReadBoost::for_read(false, 1, class, Duration::from_millis(ms), false, false);
             assert_eq!(boost, ReadBoost::Normal);
             for reader in 0..3 {
                 assert_eq!(active_priority(0, false, true, boost, false, reader), 0);
@@ -2472,7 +2542,7 @@ mod queue_tests {
         assert_eq!(active_priority(0, false, true, first.boost, false, 1), 0);
         assert_eq!(active_priority(0, false, false, first.boost, true, 1), 0);
         assert_eq!(active_priority(2, false, false, first.boost, true, 1), 2);
-        let helper = lanes.start_for(true, &Condvar::new()).unwrap();
+        let helper = lanes.start_for(true, false, &Condvar::new()).unwrap();
         assert_eq!(active_priority(-1, true, true, helper.boost, true, 2), 0);
         let shared = if helper.boost == ReadBoost::Urgent { 0 } else { -1 };
         assert_eq!(active_priority(-1, true, true, helper.boost, false, 2), shared);

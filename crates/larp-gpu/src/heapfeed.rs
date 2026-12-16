@@ -390,7 +390,7 @@ pub(crate) fn heap_scatter_enabled() -> bool {
 }
 
 fn scatter_requested(value: Option<&str>) -> bool {
-    value.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"))
+    !value.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
 }
 
 fn default_gap(scatter: bool) -> u64 {
@@ -398,13 +398,21 @@ fn default_gap(scatter: bool) -> u64 {
 }
 
 #[test]
-fn scatter_requires_opt_in_and_disables_default_gap_bridging() {
-    for value in [None, Some("0"), Some("off"), Some("unknown")] {
-        assert!(!scatter_requested(value));
-        assert_eq!(default_gap(scatter_requested(value)), 2048);
+fn scatter_defaults_to_zero_gap_and_opt_out_restores_copy_queue() {
+    for value in [None, Some("1"), Some("on"), Some("unknown")] {
+        assert!(scatter_requested(value));
+        assert_eq!(default_gap(scatter_requested(value)), 0);
     }
-    assert!(scatter_requested(Some("1")));
-    assert_eq!(default_gap(scatter_requested(Some("1"))), 0);
+    for value in ["0", " OFF ", "False", "no"] {
+        assert!(!scatter_requested(Some(value)));
+        assert_eq!(default_gap(scatter_requested(Some(value))), 2048);
+    }
+}
+
+// Scatter can consume a direct arena piece without an intermediate RAM
+// snapshot. Keep small writes in cached RAM for cross-shard coalescing.
+fn scratch_limit(scatter: bool) -> usize {
+    if scatter { 255 } else { SMALL_MAX }
 }
 
 fn coalesce_gap() -> u64 {
@@ -1831,7 +1839,7 @@ fn written_sharded(address: usize, end: usize, start: usize, stop: usize, event:
     }
     let (index, shard) = my_shard(shards);
     let writing = &SHARD_WRITING[index].0;
-    let coalesce = coalesce_on();
+    let limit = if coalesce_on() { scratch_limit(heap_scatter_enabled()) } else { 0 };
     let mut made: Option<Made> = None;
     let mut pending: [Option<Pending>; 4] = [const { None }; 4];
     let mut i = 0;
@@ -1847,7 +1855,7 @@ fn written_sharded(address: usize, end: usize, start: usize, stop: usize, event:
                 // cached-RAM scratch buffer under its uncontended lock, zero
                 // write-combined stalls, zero `writers_done` waits, and full
                 // cross-shard coalescing at `send()` time.
-                if coalesce && byte_len <= SMALL_MAX && s.scratch.len() + byte_len <= SHARD_SCRATCH_CAP {
+                if byte_len <= limit && s.scratch.len() + byte_len <= SHARD_SCRATCH_CAP {
                     let scratch_off = append_taken(&mut s.scratch, a, byte_len);
                     let at = (a - start) as u64;
                     let seq = next_seq();
@@ -4205,6 +4213,27 @@ mod coalesce_tests {
         compact_pending_writes(&mut writes, &mut scratch);
         assert_eq!(writes, [SmallWrite { at: 128, scratch_off: 0, len: 16 }]);
         assert_eq!(scratch, [0x11; 16]);
+    }
+
+    #[test]
+    fn scatter_staging_boundary_preserves_misaligned_bytes_and_empty_batches() {
+        assert_eq!(scratch_limit(false), SMALL_MAX);
+        assert_eq!(scratch_limit(true), 255);
+        // A direct 257-byte piece leaves arena padding. It must not merge
+        // with a touching destination or count the padding as payload.
+        assert_eq!(can_coalesce_span(Some(0), 0, 3, 257, 1, Some(0), 272, 260, 1), None);
+        assert_eq!(can_coalesce_span(Some(0), 0, 3, 256, 1, Some(0), 256, 259, 1), Some(257));
+        let mut writes = [
+            SmallWrite { at: 254, scratch_off: 0, len: 3 },
+            SmallWrite { at: 1, scratch_off: 3, len: 255 },
+            SmallWrite { at: 258, scratch_off: 258, len: 1 },
+        ];
+        let mut blocks = Vec::new();
+        coalesce_spans_into(&mut writes, 0, &[], default_gap(true), 255, 0, &mut blocks);
+        let spans: Vec<_> = blocks.iter().map(|b| (b.start, b.end)).collect();
+        assert_eq!(spans, [(1, 256), (256, 257), (258, 259)]);
+        coalesce_spans_into(&mut writes[..0], 0, &[], 0, 255, 0, &mut blocks);
+        assert!(blocks.is_empty());
     }
 
     #[test]

@@ -52,21 +52,33 @@ std::arch::global_asm!(
     ".globl larp_read_in_place_at",
     "larp_read_in_place_at:",
     // Only volatile Windows x64 registers. No AVX state on this path.
+    "cmp r8, 64",
+    "jb 8f",
+    "2:",
+    "movdqu xmm0, [rdx]",
+    "movdqu xmm1, [rdx + 16]",
+    "movdqu xmm2, [rdx + 32]",
+    "movdqu xmm3, [rdx + 48]",
+    "movdqu [rcx], xmm0",
+    "movdqu [rcx + 16], xmm1",
+    "movdqu [rcx + 32], xmm2",
+    "movdqu [rcx + 48], xmm3",
+    "add rdx, 64",
+    "add rcx, 64",
+    "sub r8, 64",
+    "jz 7f",
+    "cmp r8, 64",
+    "jae 2b",
+    "8:",
     "cmp r8, 32",
     "jb 3f",
-    // Non-AVX2 hosts can also enter with long copies. Use the same
-    // 32-byte loop and finish at the original end of the range.
+    // Head and overlapping tail stay inside the remaining 32..63 bytes.
     "lea r9, [rdx + r8 - 32]",
     "lea r10, [rcx + r8 - 32]",
-    "2:",
     "movdqu xmm0, [rdx]",
     "movdqu xmm1, [rdx + 16]",
     "movdqu [rcx], xmm0",
     "movdqu [rcx + 16], xmm1",
-    "add rdx, 32",
-    "add rcx, 32",
-    "cmp r9, rdx",
-    "ja 2b",
     "movdqu xmm0, [r9]",
     "movdqu xmm1, [r9 + 16]",
     "movdqu [r10], xmm0",
@@ -136,6 +148,11 @@ std::arch::global_asm!(
     "larp_read_in_place_avx2_at:",
     "jz 3f",
     "4:",
+    // Only prefetch inside the source range, even at a page boundary.
+    "cmp rcx, 2",
+    "jbe 8f",
+    "prefetcht0 [rsi + 256]",
+    "8:",
     "vmovdqu ymm0, ymmword ptr [rsi]",
     "vmovdqu ymm1, ymmword ptr [rsi + 32]",
     "vmovdqu ymm2, ymmword ptr [rsi + 64]",
@@ -201,20 +218,25 @@ unsafe extern "C" {
 }
 
 #[cfg(target_arch = "x86_64")]
+fn sse2_cutoff(value: Option<&str>, avx2: bool) -> usize {
+    if !avx2 {
+        return usize::MAX;
+    }
+    // The AVX2 tail backs up into a previous vector. Never send tiny
+    // copies there, even with an out-of-range override.
+    value.and_then(|v| v.trim().parse().ok()).unwrap_or(256).max(64)
+}
+
+#[cfg(target_arch = "x86_64")]
 #[inline]
 unsafe fn read_in_place(dst: *mut u8, src: *const u8, len: usize) -> u32 {
-    static HAS_AVX2: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
-    let avx2 = match HAS_AVX2.load(std::sync::atomic::Ordering::Relaxed) {
-        2 => true,
-        1 => false,
-        _ => {
-            let has = std::arch::is_x86_feature_detected!("avx2");
-            HAS_AVX2.store(if has { 2 } else { 1 }, std::sync::atomic::Ordering::Relaxed);
-            has
-        }
-    };
-    // SAFETY: caller guarantees `dst` is writable for `len` bytes and VEH handler is installed.
-    if avx2 && len >= 64 {
+    static CUTOFF: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    let cutoff = *CUTOFF.get_or_init(|| {
+        sse2_cutoff(std::env::var("LARP_SAFECOPY_SSE2_CUTOFF").ok().as_deref(), std::arch::is_x86_feature_detected!("avx2"))
+    });
+    // SAFETY: caller guarantees a writable destination and an installed VEH.
+    // A valid copy cannot span usize::MAX bytes.
+    if len >= cutoff {
         unsafe { larp_read_in_place_avx2(dst, src, len) }
     } else {
         unsafe { larp_read_in_place(dst, src, len) }
@@ -531,7 +553,18 @@ mod tests {
 
     #[cfg(target_arch = "x86_64")]
     #[test]
-    fn overlapping_tail_exact_0_to_260_and_page_boundaries() {
+    fn cutoff_respects_rollback_and_requires_avx2() {
+        assert_eq!(sse2_cutoff(None, true), 256);
+        assert_eq!(sse2_cutoff(Some("invalid"), true), 256);
+        assert_eq!(sse2_cutoff(Some(" 64 "), true), 64);
+        assert_eq!(sse2_cutoff(Some("0"), true), 64);
+        assert_eq!(sse2_cutoff(Some("513"), true), 513);
+        assert_eq!(sse2_cutoff(Some("64"), false), usize::MAX);
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn overlapping_tail_exact_0_to_512_and_page_boundaries() {
         use windows_sys::Win32::System::Memory::{
             MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_NOACCESS, PAGE_READWRITE, VirtualAlloc, VirtualFree, VirtualProtect,
         };
@@ -540,9 +573,9 @@ mod tests {
         let mut dst = [0xcc; PAGE + 66];
         let mut expected = dst;
         install();
-        for len in (0..=260).chain([PAGE - 1, PAGE, PAGE + 1]) {
+        for len in (0..=512).chain([PAGE - 1, PAGE, PAGE + 1]) {
             for from in 0..32 {
-                for to in 1..=32 {
+                for to in 0..32 {
                     let span = len + 65;
                     expected[..span].fill(0xcc);
                     expected[to..to + len].copy_from_slice(&src[from..from + len]);
@@ -568,7 +601,7 @@ mod tests {
             std::ptr::copy_nonoverlapping(src.as_ptr(), base, src.len());
             assert_ne!(VirtualProtect(base.add(src.len()).cast(), PAGE, PAGE_NOACCESS, &mut old), 0);
         }
-        for len in (1..=260).chain([PAGE - 1, PAGE, PAGE + 1]) {
+        for len in 1..=PAGE + 1 {
             let offset = src.len() - len;
             let start = base.wrapping_add(offset);
             // The last byte faults, then a copy ending exactly at the page succeeds.
@@ -612,15 +645,15 @@ mod tests {
     #[cfg(target_arch = "x86_64")]
     #[test]
     fn faulting_sources_return_failure_and_the_next_copy_succeeds() {
-        let mut dst = [0xcc; 128];
-        for len in [1, 8, 64, 128] {
+        let mut dst = [0xcc; 256];
+        for len in [1, 8, 64, 128, 255, 256] {
             // The null page is inaccessible. Exercise both the scalar and,
             // where available, AVX2 fault returns with a valid destination.
             assert!(!copy_known(std::ptr::null(), dst.as_mut_ptr(), len));
-            assert_eq!(dst, [0xcc; 128]);
+            assert_eq!(dst, [0xcc; 256]);
         }
-        assert!(copy_known([42; 128].as_ptr(), dst.as_mut_ptr(), dst.len()));
-        assert_eq!(dst, [42; 128]);
+        assert!(copy_known([42; 256].as_ptr(), dst.as_mut_ptr(), dst.len()));
+        assert_eq!(dst, [42; 256]);
     }
 
     #[cfg(feature = "diagnostics")]
