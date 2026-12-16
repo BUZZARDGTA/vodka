@@ -1585,7 +1585,8 @@ fn wait_lasting(p: &Arc<Pending>, frame: u64) {
         bump(p);
         until_made(p, left);
     }
-    let waited = started.elapsed().min(left);
+    let elapsed = started.elapsed();
+    let waited = account_budget_wait(elapsed, left, crate::host::note_hitch_us);
     {
         let mut spent = SPENT.lock().unwrap_or_else(|e| e.into_inner());
         if spent.frame == frame {
@@ -1615,6 +1616,13 @@ fn wait_lasting(p: &Arc<Pending>, frame: u64) {
 /// pipeline made, and those that did not; and their milliseconds.
 static KEPT: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 static KEPT_MS: AtomicU64 = AtomicU64::new(0);
+
+// A synchronous make or a late wake can exceed the reservation. Report
+// the entire stall once, but charge at most the time reserved for it.
+fn account_budget_wait(elapsed: Duration, left: Duration, note: impl FnOnce(usize, u64)) -> Duration {
+    note(crate::host::HITCH_PSO_WAIT, elapsed.as_micros() as u64);
+    elapsed.min(left)
+}
 
 /// Waits until `p` is made or `left` has passed.
 fn until_made(p: &Pending, left: Duration) {
@@ -2604,7 +2612,8 @@ fn wait(p: &Pending, frame: u64) {
     } else {
         until_made(p, left);
     }
-    let waited = started.elapsed().min(left);
+    let elapsed = started.elapsed();
+    let waited = account_budget_wait(elapsed, left, crate::host::note_hitch_us);
     {
         let mut spent = SPENT.lock().unwrap_or_else(|e| e.into_inner());
         // A frame that began meanwhile has its own budget.
@@ -2615,7 +2624,7 @@ fn wait(p: &Pending, frame: u64) {
     #[cfg(feature = "diagnostics")]
     crate::copystat::add(
         crate::copystat::C::PipelineWaitUs,
-        started.elapsed().as_micros() as u64,
+        elapsed.as_micros() as u64,
     );
     #[cfg(feature = "diagnostics")]
     p.evidence.budget_wait_us.fetch_add(waited.as_micros() as u64, Ordering::Relaxed);
@@ -3788,6 +3797,19 @@ fn say_drained() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn budget_wait_reports_full_elapsed_once_on_completion_and_timeout() {
+        let left = Duration::from_micros(500);
+        for (elapsed_us, charged_us) in [(123, 123), (500, 500), (701, 500)] {
+            let mut recorded = Vec::new();
+            let charged = account_budget_wait(Duration::from_micros(elapsed_us), left, |slot, us| {
+                recorded.push((slot, us));
+            });
+            assert_eq!(recorded, [(crate::host::HITCH_PSO_WAIT, elapsed_us)]);
+            assert_eq!(charged, Duration::from_micros(charged_us));
+        }
+    }
 
     #[test]
     fn world_wait_is_bounded_and_marks_slow() {
