@@ -197,6 +197,9 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_HDR_MAX_NITS",
     "LARP_HDR_REFRESH",
     "LARP_OVERLAY_THEME",
+    "LARP_SHARPENING",
+    "LARP_SHARPENER",
+    "LARP_SHARPEN_RCAS_TILE",
     "LARP_DLSS_PRESET",
     "LARP_XESS_FG",
     // Frame pacing and memory reporting do not change pipeline descriptions.
@@ -1063,6 +1066,7 @@ mod tests {
             "LARP_RR_FRESH_FRAMES", "LARP_PSO_BIND_TRACE_US", "LARP_PSO_PREBIND",
             "LARP_FRAME_RATE", "LARP_MEM_LOG", "LARP_LOG_FILE",
             "LARP_TRANSITION_RUNS", "LARP_COALESCE_LIST_BARRIERS",
+            "LARP_SHARPENING", "LARP_SHARPENER", "LARP_SHARPEN_RCAS_TILE",
             "LARP_DLSS_PATH", "LARP_FSR_PATH", "LARP_XESS_PATH",
             "LARP_STRIPED_SWEEP", "LARP_UPLOAD_TAILS",
             "LARP_DISABLE_ECOQOS", "LARP_PROMOTED_STAGE_CACHE",

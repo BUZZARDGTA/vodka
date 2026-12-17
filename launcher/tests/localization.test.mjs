@@ -56,6 +56,52 @@ test('Game Default labels only the upscaler and preserves the saved off value', 
   assert.equal(renderDimensions('series-s', 'default', 'native', button('upscaler').value, true), '')
 })
 
+test('DLSS sharpener keeps RCAS as default and selects NIS in every language', async () => {
+  const key = 'upscaler_sharpener'
+  const options = segmentedTitleControls[key]
+  assert.deepEqual(options.map(o => [o.value, o.label]), [['default', 'RCAS'], ['cas', 'CAS'], ['nis', 'NIS']])
+  for (const code of languages) {
+    await setLanguage(code, null)
+    const hint = t(friendlyDescriptions[key])
+    assert.notEqual(hint, friendlyDescriptions[key], code)
+    for (const { label } of options) assert.ok(hint.includes(label), code)
+    for (const current of ['default', 'rcas', 'cas', 'nis']) {
+      const html = renderChoices('setting', key, 'Sharpener', current, options)
+      const checked = [...html.matchAll(/data-seg-value="([^"]+)"\s+aria-checked="true"/g)]
+      assert.deepEqual(checked.map(m => m[1]), [current === 'rcas' ? 'default' : current], code)
+    }
+  }
+})
+
+test('FSR offers NIS on Radeon and RTX without changing the saved DLSS filter', () => {
+  const key = 'upscaler_sharpener'
+  const names = ['renderSegmentedHtml', 'getFieldDimState']
+  const functions = statements.filter(node => ts.isFunctionDeclaration(node) && names.includes(node.name?.text))
+  const values = { upscaler: 'fsr', upscaler_sharpening: '0.5' }
+  const context = {
+    config: { launch: {} }, definitions: new Map(),
+    settingValue: key => values[key], hdrSliderFields, renderChoices, t,
+  }
+  runInNewContext(launcherScript(functions.map(node => node.getText()).join('\n')), context)
+  for (const nvidia of [false, true]) {
+    context.isNvidiaGpu = () => nvidia
+    for (const up of ['fsr', 'default', 'off', 'xess']) {
+      values.upscaler = up
+      assert.equal(context.getFieldDimState(key).disabled, ['off', 'xess'].includes(up))
+      const render = value => context.renderSegmentedHtml('setting', key, value, segmentedTitleControls[key])
+      assert.match(render('nis'), /data-seg-value="nis"\s+aria-checked="true"/)
+      if (up === 'fsr' || !nvidia) {
+        assert.doesNotMatch(render('cas'), /data-seg-value="cas"/)
+        assert.match(render('cas'), /data-seg-value="default"\s+aria-checked="true"/)
+      }
+    }
+  }
+  values.upscaler = 'dlss'
+  assert.match(context.renderSegmentedHtml('setting', key, 'cas', segmentedTitleControls[key]), /data-seg-value="cas"\s+aria-checked="true"/)
+  values.upscaler_sharpening = 'off'
+  assert.ok(context.getFieldDimState(key).disabled)
+})
+
 test('Series S native mode matches supported DLSS output sizes', () => {
   for (const mode of ['dlss', 'default']) {
     for (const size of ['default', '1280x720', '1280x800', '1664x936', '1680x1050', '1920x1080', '1920x1200', '2560x1440']) assert.ok(allowsNative('series-s', size, mode, true))
@@ -585,7 +631,7 @@ function requiredMessages() {
   const finished = completion.match(/format!\("([^"]+)", kind\.label\(\)\)/)[1]
   const kindLabels = processSource.match(/fn label\(self\).*?match self \{([^}]+)}/s)[1]
   for (const [, label] of kindLabels.matchAll(/Self::\w+ => "([^"]+)"/g)) required.add(finished.replace('{}', label))
-  const brands = /^(?:Xbox|PlayStation|DLSS|XeSS|FSR|RCAS|CAS|NVIDIA Reflex|VODKA|HDR10|Series [XS]|USB|LS\+RS|[LR][SBT]|[A-Z]|MB|GB|MiB|GiB|vodka\.exe)$/
+  const brands = /^(?:Xbox|PlayStation|DLSS|XeSS|FSR|RCAS|CAS|NIS|NVIDIA Reflex|VODKA|HDR10|Series [XS]|USB|LS\+RS|[LR][SBT]|[A-Z]|MB|GB|MiB|GiB|vodka\.exe)$/
   return [...required].filter(key => /[a-z]/i.test(key) && !brands.test(key))
 }
 

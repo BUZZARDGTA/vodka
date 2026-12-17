@@ -93,7 +93,8 @@ const OUTPUT: usize = 6;
 /// vectors.
 const REQUIRED: [usize; 3] = [0, 1, 2];
 
-/// `FFX_UPSCALE_ENABLE_*` create flags the frame generation is told.
+/// `FFX_UPSCALE_ENABLE_*` create flags for sharpening and frame generation.
+const HIGH_DYNAMIC_RANGE: u32 = 1 << 0;
 const DISPLAY_RESOLUTION_MV: u32 = 1 << 1;
 const MV_JITTERED: u32 = 1 << 2;
 const DEPTH_INVERTED: u32 = 1 << 3;
@@ -364,6 +365,15 @@ fn with_dispatch_resources<T, R>(
     result
 }
 
+// Keep FSR's native RCAS for existing profiles and as a fallback if NIS
+// cannot prepare its output. Never sharpen twice or redirect a disabled pass.
+fn fsr_sharpening<T>(mode: crate::sharpen::Mode, strength: f32, prepare: impl FnOnce() -> Option<T>) -> (f32, Option<T>) {
+    if mode == crate::sharpen::Mode::Nis && strength > 0.0 && let Some(target) = prepare() {
+        return (0.0, Some(target));
+    }
+    (strength, None)
+}
+
 /// `ffxDispatch` on an FSR context: the title's description recorded by the
 /// runtime into the title's host list where the dispatch stands, with the
 /// host list and host resources in place of the title's (each described as
@@ -411,15 +421,32 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
                             None => ffx::Resource::NONE,
                         };
                     }
-                    let sharpness = crate::sharpen::strength();
+                    let output = d.resources[OUTPUT].resource;
+                    let hdr = ctx_flags & HIGH_DYNAMIC_RANGE != 0;
+                    let mode = crate::sharpen::mode();
+                    let strength = crate::sharpen::strength();
+                    let (sharpness, external) = fsr_sharpening(mode, strength, || {
+                        crate::sharpen::prepare_target(output, hdr, strength, mode)
+                    });
+                    if let Some((src, _, _)) = &external {
+                        // Keep even a failed SDK dispatch's scratch alive until retirement.
+                        list.keep(src);
+                        d.resources[OUTPUT] = ffx::resource(src, ffx::STATE_UNORDERED_ACCESS);
+                    }
                     d.sharpen = u8::from(sharpness > 0.0);
                     d.sharpness = sharpness;
                     let mut context = runtime.context.lock().unwrap_or_else(|e| e.into_inner());
-                    Some(context.record(title.reset != 0, |handle, reset| {
+                    let result = context.record(title.reset != 0, |handle, reset| {
                         d.reset = u8::from(reset);
                         // SAFETY: the runtime's context, an open host list and live host resources.
                         unsafe { (api.dispatch)(handle, &d.header) }
-                    }))
+                    });
+                    drop(context);
+                    // Write the real UAV before with_dispatch_resources restores its layout.
+                    if result.0 == ffx::OK && let Some((src, strength, mode)) = external {
+                        crate::sharpen::record_from(list, state, &src, output, hdr, strength, mode);
+                    }
+                    Some(result)
                 } else {
                     runtime.missed();
                     SKIPPED.fetch_add(1, Relaxed);
@@ -505,6 +532,17 @@ mod dispatch_tests {
     use super::*;
     use ffx::{STATE_COMPUTE_READ as READ, STATE_UNORDERED_ACCESS as UAV};
     use std::cell::RefCell;
+
+    #[test]
+    fn fsr_sharpening_redirects_only_ready_nis_and_never_double_sharpens() {
+        use crate::sharpen::Mode;
+        for mode in [Mode::Rcas, Mode::Cas] {
+            assert_eq!(fsr_sharpening(mode, 0.5, || panic!()), (0.5, None::<()>));
+        }
+        assert_eq!(fsr_sharpening(Mode::Nis, 0.0, || panic!()), (0.0, None::<()>));
+        assert_eq!(fsr_sharpening(Mode::Nis, 0.5, || None::<()>), (0.5, None));
+        assert_eq!(fsr_sharpening(Mode::Nis, 0.5, || Some(())), (0.0, Some(())));
+    }
 
     #[test]
     fn both_mask_alias_copies_precede_transitions_and_failure_restores_in_reverse() {

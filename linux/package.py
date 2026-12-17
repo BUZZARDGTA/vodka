@@ -18,7 +18,7 @@ import tempfile
 REQUIRED = (
     "vodka.exe", "LICENSE", "README.md", "CHANGELOG.md",
     "licenses/D3D12MA-LICENSE.txt", "licenses/D3D12MA-NOTICES.txt",
-    "licenses/VI-Ultrawide-CREDITS.txt",
+    "licenses/NIS-LICENSE.txt", "licenses/VI-Ultrawide-CREDITS.txt",
     "linux/common.sh", "linux/run.sh", "linux/setup.sh",
     "linux/README.md",
 )

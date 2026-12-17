@@ -34,6 +34,7 @@ const TITLE_CASE: Values = {
   xess: 'XeSS',
   rcas: 'RCAS',
   cas: 'CAS',
+  nis: 'NIS',
   off: 'Off',
   on: 'On',
   boost: 'Boost',
@@ -280,8 +281,8 @@ function getFieldDimState(key: string): { disabled: boolean; offHint?: string } 
     }
   }
   if (key === 'upscaler_sharpener') {
-    if (up === 'off' || up === 'fsr' || up === 'xess') {
-      return { disabled: true, offHint: t('Only when Upscaler is set to DLSS or Auto (FSR/XeSS handle sharpening).') }
+    if (up === 'off' || up === 'xess') {
+      return { disabled: true, offHint: t('Only when Upscaler is set to DLSS, FSR or Auto.') }
     }
     const sharp = settingValue('upscaler_sharpening')
     if (sharp === 'off') {
@@ -320,6 +321,11 @@ function renderSegmentedHtml(
   if (!isNvidiaGpu() && (key === 'upscaler' || key === 'frame_generator')) {
     options = options.filter(option => option.value !== 'dlss')
     if (current === 'dlss') current = 'default'
+  }
+  if (key === 'upscaler_sharpener' && (settingValue('upscaler') === 'fsr' || !isNvidiaGpu())) {
+    // FSR uses its built-in RCAS for saved DLSS CAS profiles.
+    options = options.filter(option => option.value !== 'cas')
+    if (current === 'cas') current = 'default'
   }
   const pinned = !!state.config?.linux?.pins && Object.hasOwn(state.config.linux.pins, key)
   return renderChoices(kind, key, label ?? key, current, options, disabled || pinned)
