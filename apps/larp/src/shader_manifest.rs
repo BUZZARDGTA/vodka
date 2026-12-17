@@ -87,7 +87,7 @@ pub(crate) fn check_profile(paths: &[PathBuf], profile: &str, jobs: usize, scrat
     pack_rows(&rows)?;
     require_stage_coverage(&primary)?;
 
-    let child_jobs = (jobs / 2).max(2);
+    let child_jobs = jobs.saturating_sub(1).max(2);
     eprintln!("{label}: pass 2/2 ({child_jobs} threads, reversed child)...");
     fs::create_dir_all(scratch)?;
     let out = scratch.join(format!("{profile}.tsv"));
