@@ -390,7 +390,7 @@ pub(crate) fn heap_scatter_enabled() -> bool {
 }
 
 fn scatter_requested(value: Option<&str>) -> bool {
-    !value.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
+    value.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"))
 }
 
 fn default_gap(scatter: bool) -> u64 {
@@ -398,14 +398,14 @@ fn default_gap(scatter: bool) -> u64 {
 }
 
 #[test]
-fn scatter_defaults_to_zero_gap_and_opt_out_restores_copy_queue() {
-    for value in [None, Some("1"), Some("on"), Some("unknown")] {
-        assert!(scatter_requested(value));
-        assert_eq!(default_gap(scatter_requested(value)), 0);
+fn scatter_defaults_off_to_copy_queue_and_opt_in_enables_zero_gap() {
+    for value in [None, Some("0"), Some(" OFF "), Some("False"), Some("no"), Some("unknown")] {
+        assert!(!scatter_requested(value));
+        assert_eq!(default_gap(scatter_requested(value)), 2048);
     }
-    for value in ["0", " OFF ", "False", "no"] {
-        assert!(!scatter_requested(Some(value)));
-        assert_eq!(default_gap(scatter_requested(Some(value))), 2048);
+    for value in ["1", " ON ", "True", "yes"] {
+        assert!(scatter_requested(Some(value)));
+        assert_eq!(default_gap(scatter_requested(Some(value))), 0);
     }
 }
 
