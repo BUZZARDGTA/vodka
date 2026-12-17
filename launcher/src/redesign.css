@@ -522,6 +522,7 @@
 #settings-content {
   min-height: 0;
   overflow: auto;
+  overflow-anchor: none;
   scrollbar-width: thin;
   padding: 6px 10px 28px 0;
   scroll-padding-block: 8px;
@@ -585,9 +586,7 @@
     var(--accent-soft) 40%,
     var(--line)
   );
-  box-shadow:
-    inset 3px 0 var(--accent),
-    var(--edge);
+  box-shadow: var(--edge);
   outline: 0;
 }
 #settings-content .setting-info {
@@ -602,7 +601,7 @@
 #settings-content .is-dimmed .setting-label {
   color: var(--fg-muted);
 }
-#settings-content .setting-row :is(.setting-desc, .mod-dot, .quick-hint, .revert-btn) {
+#settings-content .setting-row :is(.setting-desc, .mod-dot, .quick-hint, .quick-runtime, .revert-btn) {
   display: none;
 }
 #settings-content #row-rain_fix .revert-btn {
@@ -827,6 +826,47 @@
 #next-launch {
   color: var(--warn);
 }
+#row-info .context-note {
+  margin: 0 0 12px;
+  padding: 10px 12px;
+  border-radius: 6px;
+  background: color-mix(in srgb, var(--accent) 9%, transparent);
+  box-shadow: var(--edge);
+  color: var(--fg);
+  font-size: 12.5px;
+  line-height: 1.5;
+}
+#inspector-notes {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  margin-top: 10px;
+}
+#inspector-notes:empty {
+  display: none;
+}
+#inspector-notes .quick-runtime,
+#inspector-notes .callout {
+  margin: 0;
+  padding: 12px 14px;
+  border-radius: 8px;
+  background: var(--raised);
+  box-shadow: var(--edge);
+  font-size: 12.5px;
+  line-height: 1.5;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+#inspector-notes .experimental-warning {
+  background: color-mix(in srgb, var(--warn) 10%, var(--bg-elevated));
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--warn) 32%, transparent);
+  color: var(--fg);
+}
+#inspector-notes .callout-text {
+  margin: 0;
+  font-size: 12.5px;
+  line-height: 1.5;
+}
 .costs,
 .factory {
   border-top: 1px solid var(--border);
@@ -927,9 +967,6 @@
 #canvas .settings-note:not(:empty) + .settings-layout,
 #canvas #breadcrumb:not(:empty) ~ .settings-layout {
   padding-top: 2px;
-}
-#settings-content .setting-row > .quick-runtime {
-  grid-column: 1/-1;
 }
 #settings-content .fit-track {
   height: 8px;
@@ -1102,11 +1139,6 @@
 #summary-version {
   direction: ltr;
   unicode-bidi: isolate;
-}
-:dir(rtl) #settings-content .setting-row.focused {
-  box-shadow:
-    inset -3px 0 var(--accent),
-    var(--edge);
 }
 [dir='rtl'] .brand {
   margin-inline: 8px;
@@ -1315,8 +1347,6 @@
 #canvas .mod-row.focused {
   background: var(--accent-soft);
   box-shadow: var(--edge);
-  border-inline-start: 3px solid var(--accent);
-  padding-inline-start: 9px;
 }
 #canvas .mod-row small {
   display: inline-block;

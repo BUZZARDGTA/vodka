@@ -430,7 +430,14 @@ function wireEvents(): void {
     'mousedown',
     event => {
       state.capturedButton = null
-      if (!state.capturingBind) return
+      if (!state.capturingBind) {
+        if ((event.target as HTMLElement | null)?.closest(
+          '#settings-content .picker .step, #settings-content .picker .choice:has(.segmented, .theme-presets-inline)',
+        )) {
+          event.preventDefault()
+        }
+        return
+      }
       const target = event.target as HTMLElement | null
       if (target?.closest('[data-kb-cancel], [data-kb-bind-esc], #notice button')) return
       event.preventDefault()

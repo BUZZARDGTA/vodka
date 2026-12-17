@@ -14,7 +14,7 @@ import { state } from '../../state'
 import { esc } from '../../ui'
 import { renderKeybindsTab } from '../keybinds'
 import { renderLauncherRows } from '../settings-launcher-rows'
-import { renderPresetRow, consoleField, renderConsoleProfileControl, renderDlssRuntimeCallouts } from './presets'
+import { renderPresetRow, consoleField, renderConsoleProfileControl } from './presets'
 import type { Section } from './sections'
 
 function renderAppearanceSection(): string {
@@ -158,7 +158,6 @@ export function renderSection(section: Section, filtering: boolean): string {
         }).join('')
     }
     default:
-      return (section.id === 'graphics' && !filtering ? renderDlssRuntimeCallouts() : '') +
-        groups[section.id]!.map(([label, keys]) => group(label, fields(keys, filtering))).join('')
+      return groups[section.id]!.map(([label, keys]) => group(label, fields(keys, filtering))).join('')
   }
 }

@@ -10,13 +10,14 @@ import { setNotice, updateSyncPill } from '../feedback'
 import { t } from '../i18n'
 import { saveConfig, saveTitleSetting } from '../persistence'
 import {
-  el, focusPath, formatChoiceLabel, formatSliderReadout, launchChoiceLabel, replaceContent,
-  selectedFrameGenProvider, settingValue, tx,
+  el, focusPath, formatChoiceLabel, formatSliderReadout, launchChoiceLabel, neuralRenderingWarning,
+  replaceContent, runtimeNote, selectedFrameGenProvider, settingValue, tx,
 } from '../render'
 import { state } from '../state'
 import type { LaunchOptions, SettingsTab } from '../types'
 import { esc } from '../ui'
 import { type Page, views } from '../views'
+import { renderDlssRuntimeCallouts } from './settings/presets'
 import { renderSection } from './settings/rows'
 import { filterRow, highlighted, searchTerms } from './settings/search'
 import { changedSettings } from './settings/defaults'
@@ -131,6 +132,7 @@ function renderSettings(): string {
       <div class="settings-content" id="settings-content"></div>
       <aside class="inspector">
         <div id="row-info"></div>
+        <div id="inspector-notes"></div>
         <span id="row-announcement" class="spoken-value" aria-live="polite" aria-atomic="true"></span>
         <p id="next-launch" hidden>${tx('Applies on next launch')}</p>
         <div class="settings-tools">
@@ -220,9 +222,35 @@ function replaceSettingsRows(host: HTMLElement, fragment: DocumentFragment, fall
   return (previous && el('row-' + previous)) || host.querySelector<HTMLElement>('.setting-row') || undefined
 }
 
+function renderInspectorNotes(filtering: boolean, host: HTMLElement): string {
+  if (!filtering) {
+    if (state.settingsTab === 'graphics') {
+      return neuralRenderingWarning() + runtimeNote('dlss') + renderDlssRuntimeCallouts()
+    }
+    if (state.settingsTab === 'advanced') {
+      return neuralRenderingWarning()
+    }
+    return ''
+  }
+  if (host.querySelector('#row-frame_generation, #row-frame_generator, #row-useMfgUnlocker, #row-neural_rendering, #row-dlssInt8')) {
+    return neuralRenderingWarning() + runtimeNote('dlss')
+  }
+  return ''
+}
+
 function drawSettingsTabContent(): void {
   const host = el('settings-content')
   if (!host) return
+  const viewKey = `${state.settingsTab}|${state.changedOnly ? '1' : '0'}|${state.search.trim()}`
+  const sameView = host.dataset.viewKey === viewKey
+  const prevScrollTop = host.scrollTop
+  const prevRow = sameView ? host.querySelector<HTMLElement>('.setting-row.focused') : null
+  const prevRowKey = prevRow?.dataset.rowKey
+  const prevHostRect = sameView && typeof host.getBoundingClientRect === 'function' ? host.getBoundingClientRect() : null
+  const prevRowOffset = prevRow && prevHostRect && prevHostRect.height > 0 && typeof prevRow.getBoundingClientRect === 'function'
+    ? prevRow.getBoundingClientRect().top - prevHostRect.top
+    : null
+  host.dataset.viewKey = viewKey
   const input = el<HTMLInputElement>('setting-search')
   if (input && input.value !== state.search) input.value = state.search
   const terms = searchTerms(state.search)
@@ -297,6 +325,24 @@ function drawSettingsTabContent(): void {
   const selected = replaceSettingsRows(host, fragment, fallback)
   syncSettingsCounts()
   showRow(selected)
+  const notes = el('inspector-notes')
+  if (notes) notes.innerHTML = renderInspectorNotes(filtering, host)
+  if (sameView) {
+    if (selected && prevRowKey && selected.dataset.rowKey === prevRowKey && prevRowOffset !== null
+        && typeof selected.getBoundingClientRect === 'function' && typeof host.getBoundingClientRect === 'function') {
+      const nextHostRect = host.getBoundingClientRect()
+      if (nextHostRect.height > 0) {
+        const nextRowOffset = selected.getBoundingClientRect().top - nextHostRect.top
+        const delta = nextRowOffset - prevRowOffset
+        const targetScroll = Math.max(0, host.scrollTop + delta)
+        if (Math.abs(host.scrollTop - targetScroll) > 0.5) host.scrollTop = targetScroll
+      } else if (host.scrollTop !== prevScrollTop) {
+        host.scrollTop = prevScrollTop
+      }
+    } else if (host.scrollTop !== prevScrollTop) {
+      host.scrollTop = prevScrollTop
+    }
+  }
   host.onpointermove = focusRow
   host.addEventListener('focusin', focusRow)
   updateSyncPill()

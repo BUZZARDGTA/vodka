@@ -408,3 +408,81 @@ test('setting announcements include just the label and value while the visible d
   assert.equal(live.textContent, 'Rain fix override (F10) · Off')
   assert.match(info.innerHTML, /Override active/)
 })
+
+test('frame generation disclaimers render in the right inspector instead of inline in the left list', () => {
+  const renderSrc = rust('../src/render.ts')
+  const rowsSrc = rust('../src/pages/settings/rows.ts')
+  const settingsSrc = rust('../src/pages/settings.ts')
+  const cssSrc = rust('../src/redesign.css')
+  assert.doesNotMatch(renderSrc, /def\.key === 'frame_generator'\s*\?\s*neuralRenderingWarning\(\)/)
+  assert.doesNotMatch(rowsSrc, /renderDlssRuntimeCallouts\(\)/)
+  assert.match(settingsSrc, /id="inspector-notes"/)
+  assert.doesNotMatch(cssSrc, /inset\s+-?3px\s+0\s+var\(--accent\)/)
+  assert.doesNotMatch(cssSrc, /border-inline-start:\s*3px\s+solid\s+var\(--accent\)/)
+
+  const fns = statements.filter(node => ts.isFunctionDeclaration(node) && ['frameGeneratorNotes', 'showRow'].includes(node.name?.text))
+  const info = {}, live = {}
+  const values = { frame_generation: '3x', frame_generator: 'fsr', frame_warp: 'on' }
+  const s = {
+    el: id => id === 'row-info' ? info : live,
+    document: { querySelector: () => null },
+    settingCopy: {
+      frame_generator: { description: 'Which technology generates the frames.' },
+      useMfgUnlocker: { description: 'Unlocker note.' },
+      dlssInt8: { description: 'INT8 note.' },
+    },
+    getFieldDimState: () => ({}),
+    settingValue: key => values[key] ?? 'default',
+    isNvidiaGpu: () => true,
+    isIntelGpu: () => false,
+    selectedFrameGenProvider: () => 'none',
+    t: String, esc: String, tx: String,
+    defaultText: () => 'Auto', choices: () => [{ textContent: 'FSR' }], checked: () => true,
+  }
+  runInNewContext(launcherScript(fns.map(node => node.getText().replace(/^export /, '')).join('\n')), s)
+  const makeRow = () => ({
+    dataset: { rowKey: 'frame_generator' },
+    classList: { add() {}, contains: () => false },
+    querySelector: selector => selector === '.setting-label' ? { textContent: 'Frame generation type' } : null,
+    querySelectorAll: () => [],
+  })
+  s.showRow(makeRow())
+  assert.match(info.innerHTML, /FSR Frame Generation supports 2× only\./)
+  assert.match(info.innerHTML, /Frame Warp with Frame Generation requires DLSS Frame Generation\./)
+
+  values.frame_generator = 'xess'
+  s.showRow(makeRow())
+  assert.match(info.innerHTML, /Intel XeSS Frame Generation runs at 2× on NVIDIA\/AMD GPUs/)
+
+  values.frame_generator = 'dlss'
+  s.selectedFrameGenProvider = () => 'unlocker'
+  s.showRow(makeRow())
+  assert.match(info.innerHTML, /Unlocker note\./)
+  assert.doesNotMatch(info.innerHTML, /FSR Frame Generation supports 2× only\./)
+
+  s.selectedFrameGenProvider = () => 'int8'
+  s.showRow(makeRow())
+  assert.match(info.innerHTML, /INT8 note\./)
+})
+
+test('renderInspectorNotes shows frame generation warnings and runtime callouts on the right panel', () => {
+  const fn = statements.find(node => ts.isFunctionDeclaration(node) && node.name?.text === 'renderInspectorNotes')
+  const s = {
+    settingsTab: 'graphics',
+    neuralRenderingWarning: () => '<div class="experimental-warning">openNR paused</div>',
+    runtimeNote: () => '<div class="quick-runtime">Installing Streamline</div>',
+    renderDlssRuntimeCallouts: () => '<div class="callout">Install XeSS</div>',
+  }
+  runInNewContext(launcherScript(fn.getText()), s)
+  const host = { querySelector: () => null }
+  const graphics = s.renderInspectorNotes(false, host)
+  assert.match(graphics, /openNR paused/)
+  assert.match(graphics, /Installing Streamline/)
+  assert.match(graphics, /Install XeSS/)
+  s.settingsTab = 'advanced'
+  assert.equal(s.renderInspectorNotes(false, host), '<div class="experimental-warning">openNR paused</div>')
+  s.settingsTab = 'display'
+  assert.equal(s.renderInspectorNotes(false, host), '')
+  assert.equal(s.renderInspectorNotes(true, { querySelector: () => ({}) }),
+    '<div class="experimental-warning">openNR paused</div><div class="quick-runtime">Installing Streamline</div>')
+})

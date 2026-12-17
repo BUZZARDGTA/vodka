@@ -386,7 +386,9 @@ export function positionMarks(): void {
       mark.getBoundingClientRect()
       mark.classList.add('placed')
     }
-    selected?.scrollIntoView({ block: 'nearest', inline: 'nearest' })
+    if (selected && mark.parentElement && mark.parentElement.scrollWidth > mark.parentElement.clientWidth) {
+      selected.scrollIntoView({ block: 'nearest', inline: 'nearest' })
+    }
   }
 }
 

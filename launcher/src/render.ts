@@ -552,7 +552,6 @@ function renderTitleSettingRow(def: Definition): string {
           title="${tx('Reset {0}', t(label))}" aria-label="${tx('Reset {0}', t(label))}"${dim.disabled ? ' disabled' : ''}>${icons.revert}</button>
         ${controlHtml}
       </div>
-      ${def.key === 'frame_generator' ? neuralRenderingWarning() + runtimeNote('dlss') : ''}
     </div>`
 }
 

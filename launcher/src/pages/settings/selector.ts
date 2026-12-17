@@ -1,5 +1,8 @@
 import { t } from '../../i18n'
-import { el, formatSliderReadout, getFieldDimState, tx } from '../../render'
+import {
+  el, formatSliderReadout, getFieldDimState, isIntelGpu, isNvidiaGpu,
+  selectedFrameGenProvider, settingValue, tx,
+} from '../../render'
 import { state } from '../../state'
 import { esc } from '../../ui'
 import { bindingDefaults, defaultKeys } from './bindings'
@@ -154,6 +157,32 @@ function defaultText(row: HTMLElement, key: string): string {
   return row.querySelector('.revert-btn') ? t('Auto') : ''
 }
 
+function frameGeneratorNotes(key: string): { info: string[]; warn: string[] } {
+  const info: string[] = []
+  const warn: string[] = []
+  if (key !== 'frame_generator' && key !== 'frame_generation') return { info, warn }
+  const fg = settingValue('frame_generation')
+  if (fg === 'default' || fg === 'off') return { info, warn }
+  const gen = settingValue('frame_generator')
+  const nonDlss = gen === 'fsr' || gen === 'xess' || (!isNvidiaGpu() && gen === 'default')
+  if (gen === 'fsr' || (!isNvidiaGpu() && gen === 'default')) {
+    info.push(t('FSR Frame Generation supports 2× only.'))
+  } else if (gen === 'xess' && !isIntelGpu()) {
+    info.push(t('Intel XeSS Frame Generation runs at 2× on NVIDIA/AMD GPUs (3×/4× require Intel Arc).'))
+  } else {
+    const provider = selectedFrameGenProvider()
+    if (provider === 'unlocker' && settingCopy.useMfgUnlocker?.description) {
+      info.push(t(settingCopy.useMfgUnlocker.description))
+    } else if (provider === 'int8' && settingCopy.dlssInt8?.description) {
+      info.push(t(settingCopy.dlssInt8.description))
+    }
+  }
+  if (nonDlss && settingValue('frame_warp') === 'on') {
+    warn.push(t('Frame Warp with Frame Generation requires DLSS Frame Generation.'))
+  }
+  return { info, warn }
+}
+
 export function showRow(row?: HTMLElement): void {
   const info = el('row-info')
   if (!info) return
@@ -197,13 +226,16 @@ export function showRow(row?: HTMLElement): void {
     || [...row.querySelectorAll('.kb-pill-key')].map(button => button.textContent).join(' / ')
     || (Object.hasOwn(defaultKeys, key) ? t('Off') : '')
   const label = row.querySelector('.setting-label')?.textContent?.trim() ?? ''
+  const fgNotes = key === 'frame_generator' || key === 'frame_generation' ? frameGeneratorNotes(key) : undefined
   const summary = value ? label + ' · ' + value : label
   if (announcement.textContent !== summary) announcement.textContent = summary
   info.innerHTML = `<h2>${esc(label)}</h2>
     ${description && description !== reason ? `<p>${esc(description)}</p>` : ''}
     ${fact ? `<p>${esc(fact)}</p>` : ''}
+    ${fgNotes?.info.map(note => `<p class="context-note">${esc(note)}</p>`).join('') ?? ''}
     ${meters ? `<div class="costs">${meters}</div>` : ''}
     ${reason ? `<p class="reason">${esc(reason)}</p>` : ''}
+    ${fgNotes?.warn.filter(note => note !== reason).map(note => `<p class="reason">${esc(note)}</p>`).join('') ?? ''}
     ${fallback ? `<div class="factory">${tx('Default')} <b>${esc(fallback)}</b></div>` : ''}`
   if (
     key === 'upscaler_mode' &&
