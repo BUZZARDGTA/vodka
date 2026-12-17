@@ -74,6 +74,34 @@
   pointer-events: none;
   user-select: none;
 }
+@media (prefers-reduced-motion: no-preference) {
+  .brand .brand-mark.is-intro .h5-body {
+    transform-origin: 768px 726px;
+    animation: h5-seat 365ms cubic-bezier(0.2, 0.82, 0.22, 1) backwards;
+  }
+  .brand .brand-mark.is-intro .h5-cut {
+    transform-box: fill-box;
+    animation: h5-carve 423ms cubic-bezier(0.24, 0.25, 0.24, 1) backwards;
+  }
+  @keyframes h5-seat {
+    from {
+      opacity: 0;
+      transform: translateY(16px) scale(0.84);
+    }
+    to {
+      opacity: 1;
+      transform: none;
+    }
+  }
+  @keyframes h5-carve {
+    0% {
+      clip-path: polygon(-10% -10%, 4% -10%, 27% 110%, -10% 110%);
+    }
+    100% {
+      clip-path: polygon(-10% -10%, 101% -10%, 124% 110%, -10% 110%);
+    }
+  }
+}
 .brand b {
   font:
     italic 900 34px/1 Archivo,
@@ -455,7 +483,9 @@
   overflow: auto;
 }
 #canvas .canvas-inner {
-  max-width: none;
+  max-width: 1460px;
+  width: 100%;
+  margin-inline: auto;
   padding: 12px var(--inset);
   gap: 10px;
 }
@@ -463,6 +493,7 @@
   overflow: hidden;
 }
 #canvas[data-screen='Settings'] .canvas-inner {
+  max-width: none;
   height: 100%;
   padding: 0;
   gap: 0;
@@ -478,11 +509,14 @@
 }
 #canvas .settings-layout {
   display: grid;
-  grid-template-columns: minmax(0, 1fr) clamp(220px, 30vw, 370px);
+  grid-template-columns: minmax(0, 1fr) clamp(240px, 30vw, 400px);
   gap: 24px;
   flex: 1;
   min-height: 0;
   align-items: stretch;
+  max-width: 1460px;
+  width: 100%;
+  margin-inline: auto;
   padding: 4px var(--inset) 0;
 }
 #settings-content {

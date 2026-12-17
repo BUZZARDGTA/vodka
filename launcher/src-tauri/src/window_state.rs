@@ -237,6 +237,36 @@ fn build_windows_webview<T, E: std::fmt::Display>(
     }
 }
 
+#[cfg(windows)]
+fn disable_windows_accent_border(window: &Window) {
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::Graphics::Dwm::{
+        DWMWA_BORDER_COLOR, DWMWA_COLOR_NONE, DWMWA_USE_IMMERSIVE_DARK_MODE, DwmSetWindowAttribute,
+    };
+
+    let Ok(hwnd) = window.hwnd() else { return };
+    let hwnd = HWND(hwnd.0);
+    // Remove Windows 11's accent-colored 1px DWM outline and keep the native
+    // window shadow dark. Safely ignored on Windows 10.
+    let none: u32 = DWMWA_COLOR_NONE;
+    let dark: u32 = 1;
+    // SAFETY: valid top-level HWND for `window` and matching 4-byte attribute values.
+    unsafe {
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_BORDER_COLOR,
+            (&raw const none).cast(),
+            size_of::<u32>() as u32,
+        );
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_USE_IMMERSIVE_DARK_MODE,
+            (&raw const dark).cast(),
+            size_of::<u32>() as u32,
+        );
+    }
+}
+
 pub fn open(app: &AppHandle) -> anyhow::Result<()> {
     // A failed show can leave a fully initialized hidden webview. Retry it
     // without attempting to create a second window with the same label.
@@ -282,6 +312,8 @@ pub fn open(app: &AppHandle) -> anyhow::Result<()> {
     ));
     let webview = webview?;
     let window = webview.as_ref().window();
+    #[cfg(windows)]
+    disable_windows_accent_border(&window);
     if let Some(p) = restore {
         // Placement is best effort. Some compositors do not allow positioning.
         let _ = window.set_position(PhysicalPosition::new(p.x, p.y));
