@@ -1523,7 +1523,7 @@ impl Presenting {
 
     /// Shows one of our pictures: put into the swap chain's buffer on a
     /// list of ours, with the planes over it, then presented.
-    fn show(&mut self, host: &Host, shown: Shown) -> Show {
+    fn show(&mut self, host: &Host, shown: Shown, mark_reflex: bool) -> Show {
         let Some(pictures) = self.pictures.clone() else { return Show::NotSubmitted };
         let source = match shown {
             Shown::Kept => &pictures.kept,
@@ -1582,10 +1582,13 @@ impl Presenting {
         }
         let _zone = larp_tracy::zone!("frame generation: swap chain Present");
         let (sync_interval, flags) = crate::host::present_params();
+        let reflex_frame = reflex_present_frame(mark_reflex, crate::reflex::presenting_frame());
+        crate::reflex::present_call_begin(reflex_frame);
         let entered = Instant::now();
         // SAFETY: the submitted list fills the current buffer of this swap chain.
         let hr = unsafe { self.swap_chain.Present(sync_interval, flags) };
         let returned = Instant::now();
+        crate::reflex::present_call_end(reflex_frame);
         crate::host::presented(hr);
         ATTEMPTS.fetch_add(1, Relaxed);
         if hr.0 == 0 && matches!(shown, Shown::Generated(_)) {
@@ -1621,7 +1624,9 @@ impl Presenting {
     }
 
     fn kept(&mut self, host: &Host, paired: bool) -> bool {
-        match deliver_kept(paired, || self.show(host, Shown::Kept)) {
+        // Paired pictures belong to an earlier frame, whether the pacer
+        // delivers them or the title catches up during its next present.
+        match deliver_kept(paired, || self.show(host, Shown::Kept, !paired)) {
             Show::Called { entered, hr, .. } => {
                 self.cadence.kept = Some(entered);
                 self.cadence.paired = paired && hr == 0;
@@ -2167,7 +2172,7 @@ pub(crate) fn present(
         DROPPED.fetch_add(1, Relaxed);
         return p.real_only(host, if caught_up { "catch-up" } else { "spacing" });
     }
-    let first = p.show(host, Shown::Generated(0));
+    let first = p.show(host, Shown::Generated(0), true);
     let Some(due) = p.cadence.interval.and_then(|interval| first.due(interval)) else {
         DROPPED.fetch_add(1, Relaxed);
         p.cut();
@@ -3275,4 +3280,17 @@ mod tests {
         assert_eq!(copy_slot(&pool, |&key| key == last), Some(CopySlot::Reuse(last)));
         assert_eq!(copy_slot(&pool, |&key| key == 0), Some(CopySlot::Replace(last)));
     }
+
+    #[test]
+    fn reflex_present_frame_marks_title_presents_and_skips_pacer() {
+        // Title-thread Generated(0) and real_only Kept both pass mark_reflex=true;
+        // background pacer and catch-up pass mark_reflex=false.
+        assert_eq!(super::reflex_present_frame(true, 42), 42);
+        assert_eq!(super::reflex_present_frame(false, 42), 0);
+        assert_eq!(super::reflex_present_frame(true, 0), 0);
+    }
+}
+
+fn reflex_present_frame(mark_reflex: bool, presenting: u64) -> u64 {
+    if mark_reflex { presenting } else { 0 }
 }

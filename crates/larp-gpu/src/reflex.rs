@@ -15,10 +15,10 @@
 //!   thread: the tick runs the job graph that reads the pads, updates the
 //!   game, then waits for the render thread and builds the frame's draws.
 //! - The submission begins where the title's submit thread begins a frame
-//!   (the origin event, [`crate::frame`]) and ends at its present; the
-//!   present's markers stand around the layer's present of it. With frame
-//!   generation that is where the frame is handed over: the driver puts the
-//!   number on the swap chain's next present, whichever picture that shows.
+//!   (the origin event, [`crate::frame`]) and ends before pacing or, for an
+//!   unpaced frame, at present preparation. Only the title's actual swap
+//!   chain call for this frame gets present markers. Generated pictures and
+//!   delayed pictures of a previous frame do not.
 //!
 //! A frame's number is given at its tick and has to stand on its present,
 //! which another thread makes a tick or two later. It goes there with the
@@ -327,6 +327,7 @@ fn give(wanted: u8, limit: u32) {
                 mode = ?[Mode::Off, Mode::On, Mode::Boost][usize::from(wanted.min(2))],
                 limit_us = limit,
                 sleep = sl_sleep_enabled(),
+                markers_opt = crate::streamline::markers_to_optimize(),
                 "Reflex: through Streamline"
             );
         } else {
@@ -504,8 +505,13 @@ struct Frames {
     /// thread has not run, oldest first, and the frame the submit thread is in.
     posted: VecDeque<Frame>,
     current: Option<Frame>,
-    /// The frame whose present is being made.
+    submit_thread: Option<std::thread::ThreadId>,
+    /// Submission ended before pacing. Preserve its number until presentation.
+    paced: Option<Frame>,
+    /// Frame available for Streamline tags, and the narrower DXGI call.
     presenting: Option<u64>,
+    present_marked: Option<u64>,
+    present_done: Option<u64>,
 }
 
 impl Frames {
@@ -575,37 +581,66 @@ impl Frames {
             return;
         }
         let frame = self.posted.pop_front().unwrap_or_else(|| (number(), false));
+        self.paced = None;
+        self.submit_thread = Some(std::thread::current().id());
         self.current = Some(frame);
         mark(frame.0, Kind::SubmitStart);
     }
 
-    /// The title presents ([`present_begin`]): the frame, 0 with the mode
-    /// off. The submission ends only if it began in this activation; a
-    /// present with none (its origin event was before a change) takes a
-    /// number of its own and marks only its present.
-    fn present_begun(&mut self, number: impl FnOnce() -> u64, mark: &mut impl FnMut(u64, Kind)) -> u64 {
+    fn submit_end_before_pace(&mut self, mark: &mut impl FnMut(u64, Kind)) {
+        if self.active
+            && self.submit_thread == Some(std::thread::current().id())
+            && let Some(current) = self.current.take()
+        {
+            mark(current.0, Kind::SubmitEnd);
+            self.paced = Some(current);
+        }
+    }
+
+    fn present_prepare(&mut self, number: impl FnOnce() -> u64, mark: &mut impl FnMut(u64, Kind)) -> u64 {
         if !self.active {
             return 0;
         }
-        let (frame, ticked) = match self.current.take() {
-            Some(current) => {
-                mark(current.0, Kind::SubmitEnd);
-                current
-            }
-            None => (number(), false),
+        let (frame, ticked) = if let Some(paced) = self.paced.take() {
+            paced
+        } else if let Some(current) = self.current.take() {
+            mark(current.0, Kind::SubmitEnd);
+            current
+        } else {
+            (number(), false)
         };
         if ticked { &OF_A_TICK } else { &OF_THEIR_OWN }.fetch_add(1, Relaxed);
-        mark(frame, Kind::PresentStart);
         self.presenting = Some(frame);
+        self.present_marked = None;
+        self.present_done = None;
         frame
     }
 
-    /// The present of `frame` has been made: its end, if its start was in
-    /// this activation.
-    fn present_ended(&mut self, frame: u64, mark: &mut impl FnMut(u64, Kind)) {
-        if frame != 0 && self.presenting == Some(frame) {
-            self.presenting = None;
+    fn present_call_begin(&mut self, frame: u64, mark: &mut impl FnMut(u64, Kind)) {
+        if self.active
+            && self.presenting == Some(frame)
+            && self.present_marked != Some(frame)
+            && self.present_done != Some(frame)
+        {
+            mark(frame, Kind::PresentStart);
+            self.present_marked = Some(frame);
+        }
+    }
+
+    fn present_call_end(&mut self, frame: u64, mark: &mut impl FnMut(u64, Kind)) {
+        if self.active && self.present_marked == Some(frame) {
+            self.present_marked = None;
+            self.present_done = Some(frame);
             mark(frame, Kind::PresentEnd);
+        }
+    }
+
+    fn present_finish(&mut self, frame: u64, mark: &mut impl FnMut(u64, Kind)) {
+        if frame != 0 && self.presenting == Some(frame) {
+            self.present_call_end(frame, mark);
+            self.presenting = None;
+            self.present_marked = None;
+            self.present_done = None;
         }
     }
 }
@@ -709,22 +744,38 @@ pub(crate) fn submit_begin() {
     frames().submit_begun(number, &mut |frame, kind| mark(api, frame, kind));
 }
 
-/// The title presents: the frame its submission ends and its present
-/// begins with, for [`present_end`]; 0 without the mode.
-pub(crate) fn present_begin() -> u64 {
+/// End submission before the first blocking non-origin frame wait.
+pub(crate) fn submit_end_before_pace() {
+    let Some(api) = api() else { return };
+    frames().submit_end_before_pace(&mut |frame, kind| mark(api, frame, kind));
+}
+
+/// Publish the frame for Streamline and Frame Warp before preparing the picture.
+pub(crate) fn present_prepare() -> u64 {
     let Some(api) = api() else { return 0 };
-    let frame = frames().present_begun(number, &mut |frame, kind| mark(api, frame, kind));
+    let mut frames = frames();
+    let frame = frames.present_prepare(number, &mut |frame, kind| mark(api, frame, kind));
     PRESENTING.store(frame, Relaxed);
     frame
 }
 
-/// The present [`present_begin`] opened has been made.
-pub(crate) fn present_end(frame: u64) {
+pub(crate) fn present_call_begin(frame: u64) {
+    if frame != 0 && let Some(api) = api() {
+        frames().present_call_begin(frame, &mut |frame, kind| mark(api, frame, kind));
+    }
+}
+
+pub(crate) fn present_call_end(frame: u64) {
+    if frame != 0 && let Some(api) = api() {
+        frames().present_call_end(frame, &mut |frame, kind| mark(api, frame, kind));
+    }
+}
+
+/// Retire the frame even when preparation returned without a DXGI call.
+pub(crate) fn present_finish(frame: u64) {
     PRESENTING.store(0, Relaxed);
-    if frame != 0
-        && let Some(api) = api()
-    {
-        frames().present_ended(frame, &mut |frame, kind| mark(api, frame, kind));
+    if frame != 0 && let Some(api) = api() {
+        frames().present_finish(frame, &mut |frame, kind| mark(api, frame, kind));
     }
 }
 
@@ -734,19 +785,29 @@ pub(crate) fn line() {
         return;
     }
     let sleeps = SLEEPS.swap(0, Relaxed);
-    let slept = SLEPT_US.swap(0, Relaxed);
-    tracing::debug!(
-        limit_us = GIVEN_LIMIT.load(Relaxed),
-        "Reflex since the last line: {} sleeps before a game tick, {:.1} ms on average, the longest {:.1} ms; presents with a tick's frame number {} and with one of their own {}; built frames the render thread did not begin {} and posted ones the submit thread did not {}; calls refused {}",
-        sleeps,
-        slept as f64 / 1e3 / sleeps.max(1) as f64,
-        LONGEST_US.swap(0, Relaxed) as f64 / 1e3,
-        OF_A_TICK.swap(0, Relaxed),
-        OF_THEIR_OWN.swap(0, Relaxed),
-        NOT_BEGUN.swap(0, Relaxed),
-        NOT_RUN.swap(0, Relaxed),
-        REFUSED.swap(0, Relaxed),
-    );
+    let avg_ms = SLEPT_US.swap(0, Relaxed) as f64 / 1e3 / sleeps.max(1) as f64;
+    let longest_ms = LONGEST_US.swap(0, Relaxed) as f64 / 1e3;
+    let ticked = OF_A_TICK.swap(0, Relaxed);
+    let own = OF_THEIR_OWN.swap(0, Relaxed);
+    let not_begun = NOT_BEGUN.swap(0, Relaxed);
+    let not_run = NOT_RUN.swap(0, Relaxed);
+    let refused = REFUSED.swap(0, Relaxed);
+    let limit_us = GIVEN_LIMIT.load(Relaxed);
+    if sleeps > 0 && (avg_ms >= 3.0 || longest_ms >= 10.0) {
+        tracing::info!(
+            limit_us,
+            "Reflex since the last line: {sleeps} sleeps before a game tick, {avg_ms:.1} ms on average, the longest {longest_ms:.1} ms; \
+             presents with a tick's frame number {ticked} and with one of their own {own}; built frames the render thread did not begin {not_begun} \
+             and posted ones the submit thread did not {not_run}; calls refused {refused}"
+        );
+    } else {
+        tracing::debug!(
+            limit_us,
+            "Reflex since the last line: {sleeps} sleeps before a game tick, {avg_ms:.1} ms on average, the longest {longest_ms:.1} ms; \
+             presents with a tick's frame number {ticked} and with one of their own {own}; built frames the render thread did not begin {not_begun} \
+             and posted ones the submit thread did not {not_run}; calls refused {refused}"
+        );
+    }
 }
 
 #[cfg(test)]
@@ -784,7 +845,7 @@ mod tests {
     fn reapplying_an_active_mode_preserves_in_flight_frames() {
         let mut s = Script::run(&["sleep", "tick", "flip", "end", "post", "sleep"]);
         s.f.change(active_after(Mode::On as u8, true));
-        for step in ["tick", "submit", "present", "shown", "end"] {
+        for step in ["tick", "submit", "present_prepare", "present_call_begin", "present_call_end", "present_finish", "end"] {
             s.step(step);
         }
         assert!(s.has(1, Kind::PresentEnd));
@@ -891,13 +952,16 @@ mod tests {
                 "end" => self.f.tick_ended(&mut mark),
                 "post" => self.f.posted(0, &mut number),
                 "submit" => self.f.submit_begun(&mut number, &mut mark),
-                "present" => self.presenting = self.f.present_begun(&mut number, &mut mark),
-                "shown" => {
+                "pace_wait" => self.f.submit_end_before_pace(&mut mark),
+                "present_prepare" => self.presenting = self.f.present_prepare(&mut number, &mut mark),
+                "present_call_begin" => self.f.present_call_begin(self.presenting, &mut mark),
+                "present_call_end" => self.f.present_call_end(self.presenting, &mut mark),
+                "present_finish" => {
                     let frame = std::mem::take(&mut self.presenting);
-                    self.f.present_ended(frame, &mut mark);
+                    self.f.present_finish(frame, &mut mark);
                 }
                 "off" => self.f.change(false),
-                "on" => self.f.change(true),
+                "on" | "boost" => self.f.change(true),
                 _ => unreachable!("{step}"),
             }
         }
@@ -935,10 +999,52 @@ mod tests {
 
     /// Two frames as the title makes them: the second tick runs while the
     /// first frame is submitted.
-    const TWO_FRAMES: [&str; 16] = [
-        "sleep", "tick", "flip", "end", "post", "sleep", "tick", "submit", "flip", "end", "present", "post", "shown",
-        "submit", "present", "shown",
+    const TWO_FRAMES: [&str; 22] = [
+        "sleep", "tick", "flip", "end", "post", "sleep", "tick", "submit", "flip", "end",
+        "pace_wait", "pace_wait", "present_prepare", "post", "present_call_begin", "present_call_end", "present_finish",
+        "submit", "present_prepare", "present_call_begin", "present_call_end", "present_finish",
     ];
+
+    #[test]
+    fn pacing_ends_submission_once_and_only_dxgi_marks_the_present() {
+        for waits in 0..=2 {
+            let mut s = Script::run(&["sleep", "tick", "flip", "end", "post", "submit"]);
+            for _ in 0..waits {
+                s.step("pace_wait");
+                assert!(s.has(1, Kind::SubmitEnd));
+                assert_eq!(s.f.paced, Some((1, true)));
+            }
+            s.step("present_prepare");
+            assert_eq!(s.presenting, 1);
+            assert_eq!(s.f.presenting, Some(1));
+            assert!(s.has(1, Kind::SubmitEnd));
+            assert!(!s.has(1, Kind::PresentStart));
+            s.step("present_call_begin");
+            s.step("present_call_begin");
+            assert!(s.has(1, Kind::PresentStart));
+            assert!(!s.has(1, Kind::PresentEnd));
+            s.step("present_call_end");
+            assert!(s.has(1, Kind::PresentEnd));
+            assert_eq!(s.f.presenting, Some(1));
+            s.step("present_finish");
+            assert_eq!(s.f.presenting, None);
+            consistent(&s.marks, "paced or uncapped");
+        }
+    }
+
+    #[test]
+    fn skipped_presents_do_not_leak_a_paced_frame_or_invent_dxgi_calls() {
+        let mut s = Script::run(&["submit", "pace_wait", "submit", "present_prepare", "present_finish"]);
+        assert!(s.has(2, Kind::SubmitEnd));
+        assert!(!s.has(2, Kind::PresentStart) && !s.has(2, Kind::PresentEnd));
+        assert_eq!(s.f.presenting, None);
+        for step in ["submit", "pace_wait", "present_prepare", "present_call_begin", "present_finish"] {
+            s.step(step);
+        }
+        assert!(s.has(3, Kind::PresentEnd));
+        assert_eq!(s.f.present_marked, None);
+        consistent(&s.marks, "aborted present");
+    }
 
     #[test]
     fn frames_without_a_change_are_marked_from_tick_to_present() {
@@ -967,7 +1073,7 @@ mod tests {
         s.step("on");
         s.step("post");
         assert_eq!(s.f.posted.iter().copied().collect::<Vec<_>>(), [(2, false)]);
-        for step in ["submit", "present", "shown"] {
+        for step in ["submit", "present_prepare", "present_call_begin", "present_call_end", "present_finish"] {
             s.step(step);
         }
         assert!(!s.has(1, Kind::SubmitStart) && !s.has(1, Kind::PresentStart));
@@ -1002,31 +1108,74 @@ mod tests {
         let mut s = Script::run(&["post", "submit"]);
         s.step("off");
         s.step("on");
-        s.step("present");
+        s.step("present_prepare");
+        s.step("present_call_begin");
         assert_eq!(s.presenting, 2);
-        s.step("shown");
+        s.step("present_call_end");
+        s.step("present_finish");
         // Its submission began in no activation of its own: no end for it,
         // nor one for the earlier frame; its present is marked whole.
         assert!(!s.has(1, Kind::SubmitEnd) && !s.has(2, Kind::SubmitEnd));
         assert!(s.has(2, Kind::PresentStart) && s.has(2, Kind::PresentEnd));
         consistent(&s.marks, "mid-submit");
         // A present with no origin event at all marks its present only.
-        let s = Script::run(&["present", "shown"]);
+        let s = Script::run(&["present_prepare", "present_call_begin", "present_call_end", "present_finish"]);
         assert_eq!(s.marks, [(1, 1, Kind::PresentStart), (1, 1, Kind::PresentEnd)]);
-        let mut s = Script::run(&["post", "submit", "present"]);
+        let mut s = Script::run(&["post", "submit", "present_prepare", "present_call_begin"]);
         s.step("off");
         s.step("on");
-        s.step("shown");
+        s.step("present_call_end");
+        s.step("present_finish");
         assert!(!s.has(1, Kind::PresentEnd));
         consistent(&s.marks, "mid-present");
         // Off alone: nothing more is marked until on.
         let mut s = Script::run(&["sleep", "tick", "flip"]);
         let before = s.marks.len();
         s.step("off");
-        for step in ["end", "post", "submit", "present", "shown", "sleep", "tick"] {
+        for step in ["end", "post", "submit", "present_prepare", "present_call_begin", "present_call_end", "present_finish", "sleep", "tick"] {
             s.step(step);
         }
         assert_eq!(s.marks.len(), before);
+    }
+
+    #[test]
+    fn mode_changes_at_each_boundary_keep_markers_consistent() {
+        for change in ["off", "on", "boost"] {
+            for at in 0..=TWO_FRAMES.len() {
+                let mut steps = TWO_FRAMES.to_vec();
+                steps.insert(at, change);
+                let s = Script::run(&steps);
+                consistent(&s.marks, &format!("{change} at {at}"));
+                if change != "off" {
+                    assert!(s.has(1, Kind::PresentEnd) && s.has(2, Kind::PresentEnd));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn sequential_present_calls_for_one_frame_mark_only_the_first() {
+        // FSR FG can present Generated(0) and then fall back to real_only on the
+        // same frame; only the first title-thread DXGI Present may be marked.
+        let s = Script::run(&[
+            "sleep",
+            "tick",
+            "flip",
+            "end",
+            "post",
+            "submit",
+            "pace_wait",
+            "present_prepare",
+            "present_call_begin",
+            "present_call_end",
+            "present_call_begin",
+            "present_call_end",
+            "present_finish",
+        ]);
+        consistent(&s.marks, "sequential-present-calls");
+        let starts = s.marks.iter().filter(|m| m.2 == Kind::PresentStart).count();
+        let ends = s.marks.iter().filter(|m| m.2 == Kind::PresentEnd).count();
+        assert_eq!((starts, ends), (1, 1));
     }
 
     #[test]
