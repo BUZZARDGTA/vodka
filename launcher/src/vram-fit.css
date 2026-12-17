@@ -66,6 +66,12 @@
   border-radius: 2px;
 }
 .fit-legend bdi { color: var(--fg); }
+.fit-history {
+  color: var(--fg-muted);
+  font-size: 11px;
+  line-height: 1.4;
+  overflow-wrap: anywhere;
+}
 .fit-reason { color: var(--fit); }
 .fit-hint {
   padding: 3px 8px 3px 12px;
@@ -74,7 +80,7 @@
   color: var(--fg-muted);
   font-size: 13px;
 }
-.fit-hint.over { background: color-mix(in srgb, var(--warn) 8%, transparent); }
+.fit-hint.over { color: var(--danger); background: color-mix(in srgb, var(--danger) 8%, transparent); }
 .fit-hint > span { flex: 1 1 200px; overflow-wrap: anywhere; }
 .fit-hint .link-btn { font-weight: 650; }
 .fit-hint .icon-only svg { width: 14px; height: 14px; }

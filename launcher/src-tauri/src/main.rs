@@ -321,6 +321,12 @@ fn load_settings(state: State<'_, Launcher>, data_dir: PathBuf) -> Reply<Values>
 }
 
 #[tauri::command]
+fn load_vram_observed(data_dir: PathBuf) -> Option<settings::VramObserved> {
+    if !data_dir.is_absolute() { return None; }
+    settings::load_vram_observed(&data_dir)
+}
+
+#[tauri::command]
 fn save_settings(state: State<'_, Launcher>, data_dir: PathBuf, changes: Values) -> Reply<Values> {
     let _lock = settings_write(&state.settings_io)?;
     reply(config::data_dir(&data_dir).and_then(|dir| settings::save(&dir, &changes)))
@@ -785,6 +791,7 @@ fn main() {
             edit_profile,
             export_profile,
             load_settings,
+            load_vram_observed,
             save_settings,
             load_bindings,
             save_bindings,

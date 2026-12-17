@@ -2240,6 +2240,51 @@ pub(crate) fn host() -> Option<&'static Host> {
     host_for(HostUse::Gameplay).ok()
 }
 
+fn parse_bg_mode(value: &str) -> Option<D3D12_BACKGROUND_PROCESSING_MODE> {
+    match value.trim() {
+        "" | "default" => None,
+        "allowed" => Some(D3D12_BACKGROUND_PROCESSING_MODE_ALLOWED),
+        "no-work" => Some(D3D12_BACKGROUND_PROCESSING_MODE_DISABLE_BACKGROUND_WORK),
+        "no-profiling" => Some(D3D12_BACKGROUND_PROCESSING_MODE_DISABLE_PROFILING_BY_SYSTEM),
+        _ => {
+            tracing::warn!(value, "Invalid LARP_D3D12_BG_MODE, keeping the D3D12 default");
+            None
+        }
+    }
+}
+
+/// Apply the optional driver override only after the title's pipeline jobs drain.
+pub(crate) fn apply_background_mode(host: &Host) {
+    static APPLY: std::sync::Once = std::sync::Once::new();
+    APPLY.call_once(|| {
+        let value = std::env::var("LARP_D3D12_BG_MODE").unwrap_or_default();
+        let Some(mode) = parse_bg_mode(&value) else { return };
+        let result = host.device.cast::<ID3D12Device6>().and_then(|device| {
+            // SAFETY: a live device, no completion event or output pointer.
+            unsafe { device.SetBackgroundProcessingMode(mode, D3D12_MEASUREMENTS_ACTION_KEEP_ALL, None, None) }
+        });
+        match result {
+            Ok(()) => tracing::info!(mode = %value, "D3D12 background processing mode applied"),
+            Err(error) => tracing::info!(
+                mode = %value,
+                hresult = ?error.code(),
+                %error,
+                "D3D12 background processing mode unchanged. no-work and no-profiling require Developer Mode"
+            ),
+        }
+    });
+}
+
+#[test]
+fn bg_mode_only_overrides_the_driver_for_explicit_modes() {
+    for value in ["", "default", "invalid"] {
+        assert_eq!(parse_bg_mode(value), None);
+    }
+    assert_eq!(parse_bg_mode("allowed"), Some(D3D12_BACKGROUND_PROCESSING_MODE_ALLOWED));
+    assert_eq!(parse_bg_mode("no-work"), Some(D3D12_BACKGROUND_PROCESSING_MODE_DISABLE_BACKGROUND_WORK));
+    assert_eq!(parse_bg_mode("no-profiling"), Some(D3D12_BACKGROUND_PROCESSING_MODE_DISABLE_PROFILING_BY_SYSTEM));
+}
+
 /// Called before starting title code, after the usual upscaler probes.
 /// Reuse their device or original failure without retrying initialization.
 pub fn require_gameplay_device() -> Result<(), &'static str> {
@@ -2748,6 +2793,10 @@ fn create(usage: HostUse) -> Result<Host, DeviceFailure> {
         };
         let policy = crate::vendor::init(desc.VendorId, desc.DeviceId, name, wave, || umd);
         let (driver_umd, release) = driver_labels(desc.VendorId, umd);
+        if usage == HostUse::Gameplay && umd.is_some_and(|v| v != 0) {
+            let version = release.as_ref().map_or_else(|| driver_umd.clone(), |v| format!("{driver_umd} (NVIDIA {v})"));
+            crate::cardmem::observe_adapter(name, version, desc.VendorId);
+        }
         tracing::info!(
             name = %name.replace(char::is_control, " "),
             luid = %adapter_luid(&desc),
@@ -2775,12 +2824,7 @@ fn create(usage: HostUse) -> Result<Host, DeviceFailure> {
             #[cfg(feature = "aftermath")]
             crate::aftermath::initialize(&device);
         }
-        // The runtime's background work (the driver compiling shaders again
-        // on the "D3D Background Thread"s, for minutes after pipelines were
-        // made or loaded) is left as it is: while those threads ran, the
-        // same shot took 1,000-1,200 ms a frame, and 830-950 ms from the
-        // moment they stopped (one run), but whether
-        // the card is slower with the shaders it then keeps is not known.
+        // Keep preparation and warmup at driver defaults. See apply_background_mode.
         let messages = debug
             .then(|| device.cast::<ID3D12InfoQueue>().ok())
             .flatten();
@@ -18420,6 +18464,8 @@ impl Host {
         let read_now = diagnostic_capture || crate::capture::listed(frame) || photo.is_some();
         let laid: Vec<crate::dlssfg::Over> = over.iter().map(|plane| (plane.0, plane.1)).collect();
         let xefg = crate::xefg::presents();
+        crate::sharpen::trim_disabled();
+        crate::framewarp::trim_disabled();
         let dlssfg_t0 = std::time::Instant::now();
         let dlssfg_presented = !xefg && crate::dlssfg::present(self, &p.swap_chain, shown, &laid, size, size, format, read_now);
         note_hitch_us(HITCH_DLSSFG, dlssfg_t0.elapsed().as_micros() as u64);

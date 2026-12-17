@@ -155,6 +155,69 @@ pub fn load(data_dir: &Path) -> Result<Values> {
     Ok(parse(&read_optional(&path(data_dir))?))
 }
 
+pub(crate) use crate::budget::vram::VramObserved;
+
+pub(crate) fn load_vram_observed(data_dir: &Path) -> Option<VramObserved> {
+    use std::io::Read;
+    const LIMIT: u64 = 64 * 1024;
+    let file = path(data_dir).with_file_name("vram-observed.json");
+    let meta = fs::symlink_metadata(&file).ok()?;
+    if !meta.is_file() || meta.len() > LIMIT {
+        return None;
+    }
+    let file = fs::File::open(file).ok()?;
+    if !file.metadata().ok()?.is_file() {
+        return None;
+    }
+    let mut bytes = Vec::new();
+    file.take(LIMIT + 1).read_to_end(&mut bytes).ok()?;
+    if bytes.len() as u64 > LIMIT {
+        return None;
+    }
+    let o: VramObserved =
+        serde_json::from_slice(bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&bytes)).ok()?;
+    (o.schema == 1
+        && o.windows >= 3
+        && o.median_budget_mb > 0
+        && o.median_used_mb <= o.peak_used_mb
+        && o.total_samples >= o.windows
+        && o.over_target_samples <= o.total_samples
+        && !o.gpu.trim().is_empty()
+        && !o.driver_version.trim().is_empty())
+    .then_some(o)
+}
+
+#[test]
+fn last_run_requires_a_bounded_valid_session() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = path(dir.path()).with_file_name("vram-observed.json");
+    fs::create_dir_all(file.parent().unwrap()).unwrap();
+    let mut record = serde_json::to_value(crate::budget::vram::Settings::default()).unwrap();
+    record.as_object_mut().unwrap().extend(
+        serde_json::json!({
+            "schema": 1, "windows": 3, "gpu": "RTX 3070", "driverVersion": "1.2.3.4",
+            "peakUsedMb": 6700, "medianUsedMb": 6400, "medianBudgetMb": 6900,
+            "maxPressureLevel": 1, "overTargetSamples": 0, "totalSamples": 900
+        })
+        .as_object()
+        .unwrap()
+        .clone(),
+    );
+    fs::write(&file, format!("\u{feff}{record}")).unwrap();
+    assert_eq!(
+        load_vram_observed(dir.path()).unwrap().median_budget_mb,
+        6900
+    );
+    for bad in [
+        format!("{record}{}", " ".repeat(65536)),
+        "{".into(),
+        record.to_string().replace("\"windows\":3", "\"windows\":2"),
+    ] {
+        fs::write(&file, bad).unwrap();
+        assert!(load_vram_observed(dir.path()).is_none());
+    }
+}
+
 fn comment_only(line: &str) -> Option<String> {
     let (_, value) = line.split_once('=')?;
     let i = value.find([';', '#'])?;

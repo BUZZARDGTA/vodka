@@ -340,6 +340,10 @@ const CATEGORIES: usize = 10;
 static TITLE: OnceLock<Title> = OnceLock::new();
 /// The category-scaling target in bytes. Zero uses the automatic target.
 static ASKED: AtomicU64 = AtomicU64::new(0);
+
+pub(crate) fn requested_budget_mb() -> u64 {
+    ASKED.load(Relaxed) >> 20
+}
 /// Whether a storage read the layer serves, not finished, writes `[at, at +
 /// len)` (`larp_hle` dstorage `destination_in_flight`).
 static IN_FLIGHT: OnceLock<fn(usize, usize) -> bool> = OnceLock::new();

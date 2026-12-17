@@ -2230,6 +2230,9 @@ pub fn wait_until_all_made() {
     }
     set_worker_phase(&AT_PHASES, false);
     sync_driver_compiler_priority(false);
+    if let Some(h) = crate::host::host() {
+        crate::host::apply_background_mode(h);
+    }
     super::shed_dxil();
     let held_ms = began.elapsed().as_millis() as u64;
     super::blobs::report_cache_reuse("render phases");

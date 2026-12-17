@@ -353,6 +353,11 @@ pub(crate) fn selected() -> bool {
     HOST.get().is_some()
 }
 
+/// Whether the VRAM estimator should apply the non-tiled/uncompacted pool delta.
+pub(crate) fn vram_model_uncompacted_pool(arch: &str, observed_vendor: Option<u32>) -> bool {
+    arch.starts_with("rdna") || observed_vendor == Some(AMD)
+}
+
 fn publish_translator_facts(policy: &HostPolicy, wave: Option<u32>, null_slot: Option<u32>) {
     emit::set_host_nvidia(policy.vendor == Vendor::Nvidia);
     emit::set_host_amd(policy.vendor == Vendor::Amd);

@@ -7,7 +7,7 @@ import { launcherScript, modules, statements } from './launcher-source.mjs'
 import { defaultUpscalerMode, launchFields, outputSize, segmentedTitleControls } from '../src/controls.ts'
 
 const source = modules.find(m => m.fileName === 'graphics-presets.ts')
-const names = ['settingValue', 'dlssFgStackState', 'renderPresetRow', 'graphicsSummary', 'renderQuickGraphicsInner',
+const names = ['frameGenProvider', 'warnNeuralRendering', 'selectedFrameGenProvider', 'neuralRenderingWarning', 'settingValue', 'dlssFgStackState', 'renderPresetRow', 'graphicsSummary', 'renderQuickGraphicsInner',
   'applySetupFix', 'recommendedPreset',
   'renderConsoleProfileControl', 'renderChoices', 'renderSegmentedHtml', 'renderLaunchFieldRow', 'fields',
   'displayChoice', 'renderPlayProfiles', 'renderDlssRuntimeCallouts', 'defaultResolutionLabel', 'formatChoiceLabel']
@@ -45,6 +45,7 @@ function fixture(arch = 'ampere') {
 test('all four graphics tiers preserve the console profile and personal choices on both vendors', () => {
   for (const arch of ['blackwell', 'rdna3']) {
     const app = fixture(arch)
+    app.packages = [{ id: 'streamline', status: 'Verified' }]
     const personal = { ...app.values }
     const nvidia = arch === 'blackwell'
     app.applyConsoleProfile('ps5-pro')
@@ -159,9 +160,9 @@ test('smart 2x requires verified runtimes for older RTX, respects Linux pins and
     for (const status of ['Missing', 'Verified']) {
       app.packages = [{ id: 'streamline', status: 'Verified' }, { id: 'mfg', status }]
       const fg = app.smartFrameGeneration()
-      const unlock = status === 'Verified' && !['blackwell', 'rdna3'].includes(arch)
+      const unlock = status === 'Verified' && ['turing', 'ampere'].includes(arch)
       assert.equal(fg.launch.useMfgUnlocker, unlock)
-      assert.equal(fg.settings.frame_generator, unlock || arch === 'blackwell' ? 'dlss' : 'fsr')
+      assert.equal(fg.settings.frame_generator, unlock || ['ada', 'blackwell'].includes(arch) ? 'dlss' : 'fsr')
     }
     const off = app.smartFrameGeneration(false)
     assert.equal(off.launch.useMfgUnlocker, false)
@@ -173,6 +174,40 @@ test('smart 2x requires verified runtimes for older RTX, respects Linux pins and
     assert.equal(app.graphicsPresets().find(app.matchesPreset).id, 'quality')
     assert.match(app.graphicsSummary(), /FSR Balanced.*Frame Gen Off/)
   }
+})
+
+test('smart presets use Streamline and preserve neural rendering when choosing 2x', () => {
+  for (const arch of ['turing', 'ampere', 'ada', 'blackwell', 'rdna3', 'unknown']) {
+    const app = fixture(arch)
+    app.values.neural_rendering = 'on'
+    app.config.launch.useMfgUnlocker = true
+    app.packages = [{ id: 'mfg', status: 'Verified' }]
+    for (const mode of ['off', 'm-int8', 'auto-performance']) {
+      app.config.launch.dlssInt8 = mode
+      app.packages = app.packages.filter(pkg => pkg.id !== 'streamline')
+      assert.equal(app.smartFrameGeneration().settings.frame_generator, 'fsr')
+      app.packages.push({ id: 'streamline', status: 'Verified' })
+      const native = ['ada', 'blackwell'].includes(arch)
+      const int8 = ['turing', 'ampere'].includes(arch) && mode !== 'off'
+      const fg = app.smartFrameGeneration()
+      assert.equal(fg.settings.frame_generator, native || int8 ? 'dlss' : 'fsr', arch + mode)
+      assert.equal(fg.settings.frame_generation, '2x')
+      assert.equal(fg.launch.useMfgUnlocker, false)
+      app.applyGraphicsPreset('balanced')
+      assert.equal(app.config.launch.useMfgUnlocker, false)
+      assert.equal(app.values.neural_rendering, 'on')
+      assert.doesNotMatch(app.renderQuickGraphicsInner(), /openNR/)
+    }
+  }
+})
+
+test('Play warns about a manual DLSS conflict before launch and clears it at native 2x', () => {
+  const app = fixture('ada')
+  Object.assign(app.values, { neural_rendering: 'on', frame_generation: '3x' })
+  assert.match(app.renderQuickGraphicsInner(), /role="note".*openNR.*GPU hang/s)
+  app.values.frame_generation = '2x'
+  app.config.launch.useMfgUnlocker = true
+  assert.doesNotMatch(app.renderQuickGraphicsInner(), /openNR/)
 })
 
 test('Play shows five controls, honest Custom, gated Pro and a profile-scoped one-step Undo', () => {
@@ -244,6 +279,18 @@ test('console switch and Undo leave Quality, independent frame generation, and t
   app.applyConsoleProfile('ps5-pro')
   app.applyConsoleProfile('series-s')
   assert.equal(app.settingValue('reflex'), 'default')
+})
+
+test('INT8 install is offered once when DLSS uses it for both upscaling and frame generation', () => {
+  const app = fixture('ampere')
+  app.config.launch.dlssInt8 = 'auto-precision'
+  app.packages = [{ id: 'dlss-int8', status: 'Missing' }]
+  assert.match(app.renderDlssRuntimeCallouts(), /data-runtime="dlss-int8"/)
+  app.values.frame_generation = '2x'
+  assert.equal(app.renderDlssRuntimeCallouts(), '')
+  assert.ok(app.dlssFgStackState().missingIds.includes('dlss-int8'))
+  app.values.frame_generator = 'fsr'
+  assert.match(app.renderDlssRuntimeCallouts(), /data-runtime="dlss-int8"/)
 })
 
 test('experimental reset keeps curated Pro controls and targeted runtime installs track the GPU', () => {

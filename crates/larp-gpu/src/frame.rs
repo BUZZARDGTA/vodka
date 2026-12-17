@@ -11,7 +11,7 @@
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use crate::object::{HRESULT, S_FALSE, S_OK, This};
@@ -97,6 +97,12 @@ static CLOCK: Mutex<FrameClock> = Mutex::new(FrameClock {
     mip_sample: None,
 });
 static FRAME: AtomicU64 = AtomicU64::new(0);
+static INTERVAL_US: AtomicU32 = AtomicU32::new(0);
+
+/// Effective base interval at the last wait, or zero before the first wait.
+pub(crate) fn interval_us() -> u32 {
+    INTERVAL_US.load(Ordering::Relaxed)
+}
 
 /// Remember the effective setting at boot without starting the title's clock.
 pub fn configure_fps(fps: Option<u32>) {
@@ -285,6 +291,7 @@ pub(crate) extern "system" fn wait(
         let c = clock.timer.get_or_insert(Clock { start: now, interval: SIXTIETH, first: 0 });
         (c.start, now.saturating_duration_since(c.start), c.interval, c.first, last(kind).load(Ordering::Relaxed))
     };
+    INTERVAL_US.store(interval.as_micros().min(u128::from(u32::MAX)) as u32, Ordering::Relaxed);
     let limit = Duration::from_millis(u64::from(timeout_ms));
     #[cfg(feature = "replay")]
     let replay = unpaced();

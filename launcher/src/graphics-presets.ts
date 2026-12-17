@@ -102,15 +102,14 @@ export function presetOverrides() {
 
 export function smartFrameGeneration(enabled = true): GraphicsPreset {
   if (!enabled) return { launch: { useMfgUnlocker: false }, settings: { frame_generation: 'default' } }
-  const nvidia = isNvidiaGpu()
-  const native = nvidia && state.hardware?.arch === 'blackwell'
-  const stack = dlssFgStackState()
-  const unlock = nvidia && !native && stack.streamlineReady && stack.mfgReady &&
-    ['turing', 'ampere', 'ada'].includes(state.hardware?.arch ?? '') &&
-    state.config.launch.dlssInt8 === 'off' && !['off', 'default'].includes(state.config.linux?.pins.frame_generation ?? '2x')
+  const multiplier = state.config.linux?.pins.frame_generation ?? '2x'
+  const { provider, streamlineReady, mfgReady } = dlssFgStackState(multiplier, 'dlss')
+  // Never trade away the player's neural rendering preference in an automatic preset.
+  const unlock = provider === 'unlocker' && streamlineReady && mfgReady && settingValue('neural_rendering') !== 'on'
+  const dlss = streamlineReady && (provider === 'native' || provider === 'int8' || unlock)
   return {
     launch: { useMfgUnlocker: unlock },
-    settings: { frame_generator: native || unlock ? 'dlss' : 'fsr', frame_generation: '2x' },
+    settings: { frame_generator: dlss ? 'dlss' : 'fsr', frame_generation: '2x' },
   }
 }
 

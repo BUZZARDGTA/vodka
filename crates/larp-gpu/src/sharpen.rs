@@ -20,7 +20,8 @@
 //! title's `output` (`UAV`) with zero full-frame copy.
 
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::Ordering::{AcqRel, Acquire, Relaxed, Release};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64};
 use std::sync::{Mutex, OnceLock};
 
 use windows::Win32::Graphics::Direct3D12::*;
@@ -70,14 +71,35 @@ impl Mode {
 
 /// The strength asked for, 0 (off) to 1, as an `f32`'s bits.
 static ASKED: AtomicU32 = AtomicU32::new(0);
+static TRIM_DISABLED: AtomicBool = AtomicBool::new(false);
 
 /// Which sharpening filter is selected (`Mode::Rcas` by default).
 static MODE: AtomicU32 = AtomicU32::new(Mode::Rcas as u32);
 
 /// Asks for a strength, 0 (off) to 1; taken at the next dispatch.
 pub fn ask(strength: f64) {
-    let s = if strength.is_finite() { strength.clamp(0.0, 1.0) as f32 } else { 0.0 };
-    ASKED.store(s.to_bits(), Relaxed);
+    // Off always has zero bits, including for negative zero and values that round to zero.
+    let s = if strength.is_finite() && strength > 0.0 { strength.min(1.0) as f32 } else { 0.0 };
+    if ASKED.swap(s.to_bits(), AcqRel) != 0 && s == 0.0 {
+        TRIM_DISABLED.store(true, Release);
+    }
+}
+
+/// Retire the cache owner on present, keeping driver work out of settings
+/// callbacks. Recorded lists hold their own references (@NebulaeTUT, PR #3741).
+pub(crate) fn trim_disabled() {
+    if TRIM_DISABLED.load(Relaxed)
+        && TRIM_DISABLED.swap(false, AcqRel)
+        && let Some(Some(pass)) = PASS.get()
+    {
+        drop(take_disabled_copy(&ASKED, &pass.copy));
+    }
+}
+
+fn take_disabled_copy<T>(asked: &AtomicU32, copy: &Mutex<Option<T>>) -> Option<T> {
+    let mut copy = copy.lock().unwrap_or_else(|e| e.into_inner());
+    // Sharpening may have been re-enabled while the request was pending.
+    if asked.load(Acquire) == 0 { copy.take() } else { None }
 }
 
 /// The strength asked for, 0 (off) to 1.
@@ -514,8 +536,9 @@ unsafe impl Send for Pass {}
 // SAFETY: as above.
 unsafe impl Sync for Pass {}
 
+static PASS: OnceLock<Option<Pass>> = OnceLock::new();
+
 fn pass(device: &ID3D12Device) -> Option<&'static Pass> {
-    static PASS: OnceLock<Option<Pass>> = OnceLock::new();
     PASS.get_or_init(|| {
         Pass::new(device).map_err(|e| {
             for mode in [Mode::Rcas, Mode::Cas, Mode::Nis] {
@@ -670,6 +693,11 @@ impl Pass {
     /// Our scratch UAV texture matching `desc`'s size and format.
     fn copy(&self, device: &ID3D12Device, desc: &D3D12_RESOURCE_DESC, mode: Mode, hdr: bool) -> Option<ID3D12Resource> {
         let mut copy = self.copy.lock().unwrap_or_else(|e| e.into_inner());
+        // Off may have retired the cache since prepare_target checked the
+        // strength. Once redirected, the frame must still finish in record_from.
+        if ASKED.load(Acquire) == 0 {
+            return None;
+        }
         if desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || desc.DepthOrArraySize != 1 || desc.SampleDesc.Count != 1 {
             give_up(mode, format!("the output is no plain 2D texture ({desc:?})"));
             return None;
@@ -1054,10 +1082,16 @@ mod tests {
         assert!((strength() - 0.35).abs() < 1e-6);
         ask(2.0);
         assert_eq!(strength(), 1.0);
-        ask(-1.0);
-        assert_eq!(strength(), 0.0);
-        ask(f64::NAN);
-        assert_eq!(strength(), 0.0);
+        for off in [0.0, -0.0, -1.0, f64::NAN, f64::INFINITY, f64::NEG_INFINITY, f64::MIN_POSITIVE] {
+            ask(0.35);
+            ask(off);
+            assert_eq!(strength().to_bits(), 0);
+            assert!(TRIM_DISABLED.load(Acquire));
+            trim_disabled();
+            assert!(!TRIM_DISABLED.load(Relaxed));
+            ask(off);
+            assert!(!TRIM_DISABLED.load(Relaxed));
+        }
 
         ask_mode(1);
         assert_eq!(mode(), Mode::Cas);
@@ -1065,6 +1099,35 @@ mod tests {
         assert_eq!(mode(), Mode::Nis);
         ask_mode(0);
         assert_eq!(mode(), Mode::Rcas);
+    }
+
+    #[test]
+    fn disabling_drops_only_the_cached_scratch_owner() {
+        use std::sync::Arc;
+
+        let asked = AtomicU32::new(0.2f32.to_bits());
+        let recorded = Arc::new(1);
+        let weak = Arc::downgrade(&recorded);
+        let cache = Mutex::new(Some((recorded.clone(), Mode::Nis)));
+        assert!(take_disabled_copy(&asked, &cache).is_none());
+        asked.store(0, Release);
+        drop(take_disabled_copy(&asked, &cache));
+        assert!(cache.lock().unwrap().is_none());
+        assert!(weak.upgrade().is_some());
+        drop(recorded);
+        assert!(weak.upgrade().is_none());
+    }
+
+    #[test]
+    fn rapid_off_on_keeps_the_validated_scratch_until_the_next_off() {
+        let asked = AtomicU32::new(0.2f32.to_bits());
+        let cache = Mutex::new(Some((42, Mode::Cas)));
+        asked.store(0, Release);
+        asked.store(0.7f32.to_bits(), Release);
+        assert!(take_disabled_copy(&asked, &cache).is_none());
+        asked.store(0, Release);
+        assert_eq!(take_disabled_copy(&asked, &cache), Some((42, Mode::Cas)));
+        assert!(take_disabled_copy(&asked, &cache).is_none());
     }
 
     #[test]

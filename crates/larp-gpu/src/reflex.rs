@@ -61,7 +61,7 @@
 
 use std::collections::VecDeque;
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering::Relaxed};
 use std::sync::{Mutex, OnceLock, PoisonError};
 use std::time::Instant;
 
@@ -140,6 +140,7 @@ static API: OnceLock<Result<Api, String>> = OnceLock::new();
 /// first), and whether the driver has the mode on.
 static WANTED: AtomicU8 = AtomicU8::new(Mode::On as u8);
 static GIVEN: AtomicU8 = AtomicU8::new(NONE);
+static GIVEN_LIMIT: AtomicU32 = AtomicU32::new(u32::MAX);
 static ACTIVE: AtomicBool = AtomicBool::new(false);
 const NONE: u8 = u8::MAX;
 
@@ -211,17 +212,81 @@ fn wanted_now() -> u8 {
     effective_now().0
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Limit {
+    Off,
+    Base,
+    Output,
+    Fixed(u32),
+}
+
+fn parse_limit(value: &str) -> Limit {
+    match value.trim() {
+        "" | "0" | "off" => Limit::Off,
+        "base" => Limit::Base,
+        "output" => Limit::Output,
+        other => match other.parse::<u32>() {
+            Ok(us @ 1_000..=200_000) => Limit::Fixed(us),
+            _ => {
+                tracing::warn!(value, "Invalid LARP_SL_REFLEX_LIMIT, leaving the Streamline limit off");
+                Limit::Off
+            }
+        },
+    }
+}
+
+fn sl_limit_us(limit: Limit, on: bool, interval_us: u32, generated_each: u32) -> u32 {
+    if !on || interval_us == 0 {
+        return 0;
+    }
+    match limit {
+        Limit::Off => 0,
+        Limit::Base => interval_us,
+        Limit::Output => interval_us.div_ceil(generated_each.saturating_add(1)),
+        Limit::Fixed(us) => us,
+    }
+}
+
+fn limit_now(wanted: u8) -> u32 {
+    static LIMIT: OnceLock<Limit> = OnceLock::new();
+    let limit = *LIMIT.get_or_init(|| parse_limit(&std::env::var("LARP_SL_REFLEX_LIMIT").unwrap_or_default()));
+    if limit == Limit::Off {
+        return 0;
+    }
+    let generated_each = if limit == Limit::Output
+        && matches!(crate::dlssfg::running(), Some(crate::dlssfg::Generator::Dlss))
+    {
+        crate::dlssfg::generated_each()
+    } else {
+        0
+    };
+    sl_limit_us(limit, wanted != Mode::Off as u8, crate::frame::interval_us(), generated_each)
+}
+
+fn sl_sleep_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        let enabled = std::env::var_os("LARP_SL_REFLEX_SLEEP").is_none_or(|v| v != "0");
+        if !enabled {
+            tracing::warn!("LARP_SL_REFLEX_SLEEP=0 disables slReflexSleep for diagnostics only, keeping frame markers");
+        }
+        enabled
+    })
+}
+
 /// The calls while the mode is on. A change of what is asked for is given
 /// to the driver first.
 fn api() -> Option<Backend> {
     let wanted = wanted_now();
-    if GIVEN.load(Relaxed) != wanted {
-        give(wanted);
+    let streamline = crate::streamline::active();
+    let limit = if streamline { limit_now(wanted) } else { 0 };
+    if GIVEN.load(Relaxed) != wanted || GIVEN_LIMIT.load(Relaxed) != limit {
+        give(wanted, limit);
     }
     if !ACTIVE.load(Relaxed) {
         return None;
     }
-    if crate::streamline::active() {
+    if streamline {
         return Some(Backend::Streamline);
     }
     API.get()?.as_ref().ok().map(Backend::Nvapi)
@@ -242,10 +307,10 @@ pub(crate) fn presenting_frame() -> u64 {
 /// begins. NVAPI is loaded before that lock is taken, and the driver's sleep
 /// ([`tick_begin`]) never holds it. Lock order: this one, then [`Frames`].
 #[cold]
-fn give(wanted: u8) {
+fn give(wanted: u8, limit: u32) {
     static GIVING: Mutex<()> = Mutex::new(());
     let _one = GIVING.lock().unwrap_or_else(PoisonError::into_inner);
-    if GIVEN.load(Relaxed) == wanted {
+    if GIVEN.load(Relaxed) == wanted && GIVEN_LIMIT.load(Relaxed) == limit {
         return;
     }
     let on = wanted != Mode::Off as u8;
@@ -254,18 +319,21 @@ fn give(wanted: u8) {
         // sleep and no markers. DLSS-G, which needs them, has the mode
         // promoted to on ([`effective`]), so its markers keep going.
         let mut frames = frames();
-        let given = crate::streamline::reflex_mode(u32::from(wanted));
+        let given = crate::streamline::reflex_mode(u32::from(wanted), limit);
         if !given {
-            tracing::warn!("Reflex: Streamline refused the mode; no sleep and no markers");
+            tracing::warn!(limit_us = limit, "Reflex: Streamline refused the mode; no sleep and no markers");
         } else if on {
             tracing::info!(
                 mode = ?[Mode::Off, Mode::On, Mode::Boost][usize::from(wanted.min(2))],
-                "Reflex: through Streamline; the update thread sleeps before each game tick as it says"
+                limit_us = limit,
+                sleep = sl_sleep_enabled(),
+                "Reflex: through Streamline"
             );
         } else {
-            tracing::info!("Reflex: off through Streamline; no sleep and no markers");
+            tracing::info!(limit_us = limit, "Reflex: off through Streamline; no sleep and no markers");
         }
         set_active(&mut frames, active_after(wanted, given));
+        GIVEN_LIMIT.store(limit, Relaxed);
         GIVEN.store(wanted, Relaxed);
         return;
     }
@@ -311,6 +379,7 @@ fn give(wanted: u8) {
         }
     };
     set_active(&mut frames, active_after(wanted, active));
+    GIVEN_LIMIT.store(0, Relaxed);
     GIVEN.store(wanted, Relaxed);
 }
 
@@ -585,7 +654,7 @@ pub fn tick_begin() {
     let Some(activation) = frames().tick_activation() else { return };
     // Numbered first: Streamline's sleep is for the frame about to begin.
     let frame = number();
-    {
+    if !matches!(api, Backend::Streamline) || sl_sleep_enabled() {
         let _zone = larp_tracy::zone!("Reflex: the driver's sleep before the game tick");
         let before = Instant::now();
         let slept_ok = match api {
@@ -667,6 +736,7 @@ pub(crate) fn line() {
     let sleeps = SLEEPS.swap(0, Relaxed);
     let slept = SLEPT_US.swap(0, Relaxed);
     tracing::debug!(
+        limit_us = GIVEN_LIMIT.load(Relaxed),
         "Reflex since the last line: {} sleeps before a game tick, {:.1} ms on average, the longest {:.1} ms; presents with a tick's frame number {} and with one of their own {}; built frames the render thread did not begin {} and posted ones the submit thread did not {}; calls refused {}",
         sleeps,
         slept as f64 / 1e3 / sleeps.max(1) as f64,
@@ -682,6 +752,45 @@ pub(crate) fn line() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parse_limit_accepts_named_modes_and_bounded_microseconds() {
+        for value in ["", "0", "off", "999", "200001", "-1000", "4294967296", "other"] {
+            assert_eq!(parse_limit(value), Limit::Off, "{value}");
+        }
+        assert_eq!(parse_limit("base"), Limit::Base);
+        assert_eq!(parse_limit("output"), Limit::Output);
+        for us in [1_000, 16_667, 200_000] {
+            assert_eq!(parse_limit(&us.to_string()), Limit::Fixed(us));
+        }
+    }
+
+    #[test]
+    fn sl_limit_us_tracks_the_base_or_rounds_up_each_output_interval() {
+        for limit in [Limit::Off, Limit::Base, Limit::Output, Limit::Fixed(12_000)] {
+            assert_eq!(sl_limit_us(limit, false, 33_333, 1), 0);
+            assert_eq!(sl_limit_us(limit, true, 0, 1), 0);
+        }
+        assert_eq!(sl_limit_us(Limit::Off, true, 33_333, 1), 0);
+        assert_eq!(sl_limit_us(Limit::Base, true, 33_333, 1), 33_333);
+        assert_eq!(sl_limit_us(Limit::Fixed(12_000), true, 33_333, 1), 12_000);
+        assert_eq!(sl_limit_us(Limit::Output, true, 33_333, 0), 33_333);
+        assert_eq!(sl_limit_us(Limit::Output, true, 33_333, 1), 16_667);
+        assert_eq!(sl_limit_us(Limit::Output, true, 33_333, 3), 8_334);
+        assert_eq!(sl_limit_us(Limit::Output, true, 33_333, u32::MAX), 1);
+    }
+
+    #[test]
+    fn reapplying_an_active_mode_preserves_in_flight_frames() {
+        let mut s = Script::run(&["sleep", "tick", "flip", "end", "post", "sleep"]);
+        s.f.change(active_after(Mode::On as u8, true));
+        for step in ["tick", "submit", "present", "shown", "end"] {
+            s.step(step);
+        }
+        assert!(s.has(1, Kind::PresentEnd));
+        assert!(s.has(2, Kind::SimulationEnd));
+        consistent(&s.marks, "updated limit");
+    }
 
     #[test]
     fn fallback_applies_latest_request_and_keeps_streamline_promotion() {

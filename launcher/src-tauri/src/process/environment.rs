@@ -83,6 +83,7 @@ pub(super) const MANAGED_LARP_ENV_KEYS: &[&str] = &[
     "LARP_DLSS_PRESET",
     "LARP_DLSS_INT8",
     "LARP_DLSS_INT8_DIR",
+    "LARP_DLSS_INT8_FG",
     "LARP_OWNED",
     "LARP_RT",
     "LARP_SUBRENDER_WORKERS",
@@ -131,7 +132,29 @@ pub(super) fn prepare_command_for_adapter(
     kind: Kind,
     warp: Option<&std::ffi::OsStr>,
 ) -> Result<Command> {
-    build(&LaunchContext, config, root, kind, warp, true, None)
+    prepare_command_for_gpu(config, root, kind, warp, || Some("ampere".into()))
+}
+
+#[cfg(all(windows, test))]
+pub(super) fn prepare_command_for_gpu(
+    config: &Config,
+    root: &Path,
+    kind: Kind,
+    warp: Option<&std::ffi::OsStr>,
+    nvidia_arch: fn() -> Option<String>,
+) -> Result<Command> {
+    build_for_adapter(
+        &LaunchContext,
+        config,
+        root,
+        kind,
+        true,
+        LaunchAdapter {
+            warp,
+            display: None,
+            nvidia_arch,
+        },
+    )
 }
 
 #[cfg(target_os = "linux")]
@@ -161,6 +184,42 @@ pub(super) fn build(
     write: bool,
     display: Option<(u32, u32)>,
 ) -> Result<Command> {
+    build_for_adapter(
+        ctx,
+        config,
+        root,
+        kind,
+        write,
+        LaunchAdapter {
+            warp,
+            display,
+            nvidia_arch: || {
+                let hw = crate::hardware::detect();
+                (hw.vendor_id == Some(0x10de)).then_some(hw.arch)
+            },
+        },
+    )
+}
+
+struct LaunchAdapter<'a> {
+    warp: Option<&'a std::ffi::OsStr>,
+    display: Option<(u32, u32)>,
+    nvidia_arch: fn() -> Option<String>,
+}
+
+fn build_for_adapter(
+    ctx: &LaunchContext,
+    config: &Config,
+    root: &Path,
+    kind: Kind,
+    write: bool,
+    adapter: LaunchAdapter<'_>,
+) -> Result<Command> {
+    let LaunchAdapter {
+        warp,
+        display,
+        nvidia_arch,
+    } = adapter;
     let paths = &config.paths;
     config::validate_runner_target(&paths.larp_exe)?;
     if let Some(reason) = crate::cpu::incompatibility(&paths.larp_exe) {
@@ -304,49 +363,50 @@ pub(super) fn build(
             ctx.inherited("LARP_XESS_PATH")
                 .unwrap_or(xess_dir.as_os_str()),
         );
-    if let Some(ref dir) = streamline_dir {
-        child.env(
-            "LARP_STREAMLINE_DIR",
-            ctx.inherited("LARP_STREAMLINE_DIR")
-                .unwrap_or(dir.as_os_str()),
-        );
+    let streamline_dir = ctx
+        .inherited("LARP_STREAMLINE_DIR")
+        .or_else(|| streamline_dir.as_deref().map(Path::as_os_str));
+    if let Some(dir) = streamline_dir {
+        child.env("LARP_STREAMLINE_DIR", dir);
     }
     let saved_settings = if paths.data_dir.is_absolute() {
         settings::load(&paths.data_dir).unwrap_or_default()
     } else {
         Values::new()
     };
-    let xess_fg_mult = if saved_settings.get("frame_generator").map(String::as_str) == Some("xess")
-    {
-        match ctx
-            .inherited("LARP_FRAME_GENERATION")
-            .and_then(|s| s.to_str())
-            .or_else(|| saved_settings.get("frame_generation").map(String::as_str))
-        {
-            Some("2x") => Some("2"),
-            Some("3x") => Some("3"),
-            Some("4x") => Some("4"),
-            _ => None,
-        }
-    } else {
-        None
+    let generator = ctx
+        .inherited("LARP_FRAME_GENERATOR")
+        .and_then(|s| s.to_str())
+        .or_else(|| saved_settings.get("frame_generator").map(String::as_str))
+        .unwrap_or(DEFAULT);
+    let multiplier = ctx
+        .inherited("LARP_FRAME_GENERATION")
+        .and_then(|s| s.to_str())
+        .or_else(|| saved_settings.get("frame_generation").map(String::as_str))
+        .unwrap_or("off");
+    if kind == Kind::Play && generator == "xess" && matches!(multiplier, "2x" | "3x" | "4x") {
+        child.env("LARP_XESS_FG", multiplier.trim_end_matches('x'));
+    }
+    let runtime = dlss_fg_runtime(
+        launch,
+        streamline_dir.is_some(),
+        generator,
+        multiplier,
+        nvidia_arch,
+    );
+    let mfg = match resolve_mfg_unlocker(root, &paths.game_dir, launch, runtime) {
+        Ok(path) => path,
+        // A stale optional DLL path must not block offline preparation.
+        Err(error) if kind == Kind::Play => return Err(error),
+        Err(_) => None,
     };
-    if let Some(mult) = xess_fg_mult {
-        if kind == Kind::Play {
-            child.env("LARP_XESS_FG", mult);
+    if let Some(ref path) = mfg {
+        child.env("LARP_MFG_UNLOCKER", path);
+        if write && kind == Kind::Play {
+            mark_mfg_menu_seen(root);
         }
-    } else {
-        match resolve_mfg_unlocker(root, &paths.game_dir, launch, streamline_dir.is_some()) {
-            Ok(Some(mfg)) => {
-                child.env("LARP_MFG_UNLOCKER", mfg);
-                if write && kind == Kind::Play {
-                    mark_mfg_menu_seen(root);
-                }
-            }
-            // A stale optional DLL path must not block offline preparation.
-            Err(error) if kind == Kind::Play => return Err(error),
-            _ => {}
-        }
+    } else if runtime == DlssFg::Int8 {
+        child.env("LARP_DLSS_INT8_FG", "1");
     }
     let output = if launch.resolution == DEFAULT {
         crate::hardware::default_resolution(&launch.console, display)
@@ -359,7 +419,9 @@ pub(super) fn build(
         let resolution = SETTINGS.iter().find(|def| def.key == "resolution").unwrap();
         child.env(resolution.env.unwrap(), output);
     }
-    if launch.dlss_int8 != "off" {
+    // The INT8 proxy and Unlocker both hook NGX. Never load them together,
+    // including when the user selected INT8 upscaling with Ada 3x/4x.
+    if launch.dlss_int8 != "off" && mfg.is_none() {
         let dir = resolve_runtime_dir(root, &paths.game_dir, "dlss-int8", "dlssg_sm86.dll")
             .unwrap_or_else(|| root.join("dlss-int8"));
         child

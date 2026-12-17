@@ -11,6 +11,7 @@ import {
   formatDuration,
   formatChoiceLabel,
   isNvidiaGpu,
+  neuralRenderingWarning,
   renderResolutionSelectHtml,
   renderSegmentedHtml,
   replaceContent,
@@ -242,7 +243,7 @@ function renderQuickGraphicsInner(): string {
       </div>
       <div class="quick-pair">${control}</div>
     </div>`
-  return `${renderFitHint()}<div class="quick-grid">
+  return `${renderFitHint()}${neuralRenderingWarning()}<div class="quick-grid">
     ${row(t(consoleField.label), renderConsoleProfileControl(), t(consoleField.description))}
     ${renderPresetRow()}
     ${row(t('Resolution'), renderResolutionSelectHtml('quick-resolution'))}

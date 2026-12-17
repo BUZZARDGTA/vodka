@@ -7,7 +7,7 @@ import { ShaderStats } from '../src/shaderStats.ts'
 import { launcherScript, statements } from './launcher-source.mjs'
 
 // Exercise the actual page logic, mocking only the host, storage and queues.
-const names = ['getFieldDimState', 'runAction',
+const names = ['selectedFrameGenProvider', 'frameGenProvider', 'getFieldDimState', 'runAction',
   'showFirstRun', 'requiredSetupFailure', 'firstRunReady', 'firstRunPlayHint', 'firstRunSubtitle',
   'settingValue', 'formatChoiceLabel', 'beginPreparation', 'finishPreparation',
   'setPlayWhenDone', 'playWhenDone', 'preparationInputs', 'preparationPaths', 'shadersReady', 'isPlaying',
@@ -24,13 +24,13 @@ function fixture(nvidia = true) {
   const elements = {}
   const writes = []
   const state = {
-    hdrSliderFields, elements, writes,
+    hdrSliderFields, elements, writes, hardware: { arch: 'ada' },
     ready: true, hardwarePending: false, values: { frame_rate: '40' }, pendingSettingWrites: {},
     config: { launch: { console: 'series-s', resolution: '1920x1080' }, paths: { cacheDir: 'cache' } },
     shaderStats: new ShaderStats(), telemetry: { startedAt: 1000 }, Date: { now: () => 11000 },
     setupChecks: [], selectedRuntimes: () => ({ pending: [], recommended: [] }),
     isNvidiaGpu: () => nvidia, compactGpuName: () => 'GPU', refreshSettingsViewPreservingFocus() {},
-    el: id => elements[id], icons: { play: 'play', stop: 'stop' }, esc: String, tx: String,
+    el: id => elements[id], icons: { play: 'play', stop: 'stop' }, esc: String, tx: (...args) => state.t(...args),
     t: (key, ...values) => key.replace(/\{(\d+)\}/g, (_, index) => values[index]),
     pathsReady: () => true, getLanguage: () => 'en', formatDuration: ms => String(ms),
     saveConfig: async () => { writes.push('config') },
@@ -203,13 +203,36 @@ test('inline downloads require a known missing runtime and never offer DLSS on a
   assert.equal(s.runtimeNote('dlss'), '')
 })
 
+test('inline install targets only the active provider, including Auto and a custom unlocker', () => {
+  for (const [arch, multiplier, mode, custom, expected] of [
+    ['ada', '2x', 'off', '', []], ['blackwell', '4x', 'off', '', []],
+    ['ada', '3x', 'off', '', ['mfg']], ['turing', '2x', 'off', 'custom.dll', []],
+    ['ampere', '2x', 'm-perf', '', ['dlss-int8']], ['ampere', '2x', 'off', '', ['mfg']],
+  ]) {
+    const s = fixture()
+    s.runtimesChecked = true
+    s.hardware.arch = arch
+    s.values.frame_generation = multiplier
+    Object.assign(s.config.launch, { useMfgUnlocker: true, mfgUnlocker: custom, dlssInt8: mode })
+    s.packages = ['streamline', 'dlss', 'mfg', 'dlss-int8'].map(id =>
+      ({ id, status: ['dlss', 'streamline'].includes(id) ? 'Verified' : 'Missing' }))
+    assert.deepEqual([...s.dlssFgStackState().missingIds], expected)
+    assert.equal(s.runtimeNote('dlss').includes('MFG Unlocker'), expected.includes('mfg'))
+    assert.equal(s.runtimeNote('dlss').includes('DLSS INT8'), expected.includes('dlss-int8'))
+    s.packages[0].status = 'Missing'
+    assert.deepEqual([...s.dlssFgStackState().missingIds], ['streamline', ...expected])
+    s.values.frame_generator = 'fsr'
+    assert.equal(s.runtimeNote('dlss'), '')
+  }
+})
+
 test('Play and Settings install only missing components and preserve a custom graphics mix', async () => {
   for (const tab of ['Play', 'Settings']) {
     const s = fixture()
     s.tab = tab
     s.runtimesChecked = true
     s.packages = [{ id: 'dlss', status: 'Verified' }, { id: 'mfg', status: 'Installed' }, { id: 'streamline', status: 'Missing' }]
-    s.config.launch.useMfgUnlocker = false
+    s.config.launch.useMfgUnlocker = true
     Object.assign(s.values, {
       frame_generation: '3x', frame_generator: 'dlss', upscaler: 'fsr', upscaler_mode: 'performance', reflex: 'off',
     })
@@ -220,7 +243,7 @@ test('Play and Settings install only missing components and preserve a custom gr
       for (const pkg of s.packages) if (ids.includes(pkg.id)) pkg.status = 'Verified'
     }
     const note = s.runtimeNote('dlss')
-    assert.match(note, /Install Streamline and MFG-Unlocker/)
+    assert.match(note, /Install Streamline \+ MFG Unlocker/)
     assert.equal(note.match(/data-action="install-dlss-fg"/g)?.length, 1)
     await s.runAction('install-dlss-fg', { dataset: {} })
     assert.deepEqual(installs, ['streamline', 'mfg'])

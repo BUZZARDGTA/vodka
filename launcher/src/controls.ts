@@ -95,7 +95,7 @@ export const launchFields: LaunchFieldMeta[] = [
   {
     key: 'useMfgUnlocker',
     label: 'Frame generation unlocker',
-    description: 'Unlocks DLSS Frame Gen on RTX 20/30/40 GPUs.',
+    description: 'Enables DLSS Frame Generation on RTX 20/30 when DLSS INT8 is off and unlocks 3×/4× Multi Frame Generation on RTX 40. RTX 40 at 2× and all RTX 50 modes work without it.',
     control: 'toggle',
   },
   {
@@ -266,7 +266,7 @@ export const launchFields: LaunchFieldMeta[] = [
   {
     key: 'dlssInt8',
     label: 'DLSS INT8 Acceleration (RTX 20/30)',
-    description: 'Faster DLSS on RTX 20/30 GPUs. Disables the Frame Gen unlocker.',
+    description: 'Speeds up DLSS on RTX 20/30 and provides DLSS Frame Generation directly without MFG Unlocker.',
     control: 'select',
     choices: [
       ['off', 'Off (Stock FP16)'],

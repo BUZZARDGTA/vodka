@@ -368,9 +368,17 @@ fn wanted() -> (Generator, u32) {
 
 /// Whether DLSS Frame Generation through Streamline is currently requested.
 pub(crate) fn dlss_wanted() -> bool {
-    !crate::xefg::on() && {
-        let (generator, count) = wanted();
-        generator == Generator::Dlss && count != 0
+    dlss_wanted_count() != 0
+}
+
+/// Requested DLSS frames per real frame, limited to what the runtime offers.
+pub(crate) fn dlss_wanted_count() -> u32 {
+    if crate::xefg::on() {
+        return 0;
+    }
+    match wanted() {
+        (Generator::Dlss, count) => count,
+        (Generator::Fsr, _) => 0,
     }
 }
 
@@ -1410,6 +1418,12 @@ impl Presenting {
             crate::framewarp::finish_private(&self.fence, done.0);
         }
         retire_completed(&mut self.retiring, done);
+        if self.owner == Generator::Dlss {
+            crate::framewarp::trim_disabled();
+            if !crate::framewarp::active() {
+                self.warp_field = None;
+            }
+        }
         done.0
     }
 
@@ -2531,7 +2545,7 @@ fn streamline_frame(
         p.field_refused = true;
         crate::framewarp::note(crate::framewarp::WarpState::FieldRefused);
         tracing::warn!("frame warp: distortion field unavailable, leaving DLSS-G unwarped until resize");
-    } else {
+    } else if crate::framewarp::active() {
         p.warp_field = field;
     }
     if !ran || !tagged {

@@ -4,9 +4,10 @@ import { fitBadges, icons, launchFields, settingsTabs } from '../controls'
 import { currentFit, renderFitBar } from '../vram-fit'
 import { setNotice, updateSyncPill } from '../feedback'
 import { t } from '../i18n'
-import { flushSettingWrites, saveConfig } from '../persistence'
+import { flushSettingWrites, saveConfig, saveTitleSetting } from '../persistence'
 import {
-  el, focusPath, formatChoiceLabel, formatSliderReadout, launchChoiceLabel, replaceContent, settingValue, tx,
+  el, focusPath, formatChoiceLabel, formatSliderReadout, launchChoiceLabel, replaceContent,
+  selectedFrameGenProvider, settingValue, tx,
 } from '../render'
 import { state } from '../state'
 import type { LaunchOptions, SettingsTab } from '../types'
@@ -67,8 +68,25 @@ function refreshSettingsViewPreservingFocus(): void {
   drawSettingsTabContent()
 }
 
+// A manual multiplier/generator change selects its provider. Leave an explicit
+// unlocker opt-out alone when the player changes unrelated settings.
+function saveSegmentedSetting(key: string, value: string): void {
+  saveTitleSetting(key, value)
+  if (key !== 'frame_generation' && key !== 'frame_generator') return
+  if (state.hardwarePending || !state.hardware || state.hardware.arch === 'unknown') return
+  const unlock = selectedFrameGenProvider() === 'unlocker'
+  if (state.config.launch.useMfgUnlocker === unlock) return
+  state.config.launch.useMfgUnlocker = unlock
+  void saveConfig().catch(() => undefined)
+}
+
 function setLaunchOptionValue(key: keyof LaunchOptions, value: string | boolean | number | null): void {
+  const before = key === 'dlssInt8' ? selectedFrameGenProvider() : undefined
   Object.assign(state.config.launch, { [key]: value })
+  if (before) {
+    const after = selectedFrameGenProvider()
+    if (before !== after) state.config.launch.useMfgUnlocker = after === 'unlocker'
+  }
   const field = launchFields.find(f => f.key === key)
   const label = key === 'resolution' ? t('Resolution') : t(field?.label ?? key)
   const choice = field?.choices?.find(([id]) => id === String(value))
@@ -292,6 +310,7 @@ export {
   flushPendingWrites,
   handleLaunchInput,
   refreshSettingsViewPreservingFocus,
+  saveSegmentedSetting,
   setLaunchOptionValue,
   settingsPage,
   syncSliderInPlace,

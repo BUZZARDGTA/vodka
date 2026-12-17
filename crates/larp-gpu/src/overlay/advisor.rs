@@ -45,6 +45,10 @@ use std::time::{Duration, Instant};
 use super::{Band, Panel, Row, Span, Tone};
 use crate::console::Console;
 
+const VRAM_MODEL: &str = include_str!("../../../../launcher/src/vram-model.json");
+#[path = "../vram.rs"]
+pub(crate) mod vram;
+
 /// The key that dismisses an alert, as its text says. F8 is taken by the
 /// vehicle auto-center cycle (`larp_hle` mnk) and, in diagnostics builds,
 /// by the pass recorder; F5, F6, F7, F9 and F10 are VODKA's too.
@@ -169,9 +173,6 @@ pub struct Usage {
     pub budget: u64,
 }
 
-// Keep the configuration model and live usage on the same streaming margin.
-const STREAMING_MARGIN_GB: f64 = 0.55;
-
 impl Usage {
     fn from_group([budget, used]: [u64; 2]) -> Option<Self> {
         (budget != 0).then_some(Self { budget, used })
@@ -180,7 +181,7 @@ impl Usage {
     fn observed_fit(self) -> &'static str {
         if self.used >= self.budget {
             "over"
-        } else if gb(self.budget - self.used) <= STREAMING_MARGIN_GB {
+        } else if self.budget - self.used <= (vram::model().margin((self.budget >> 20) as i64) as u64) << 20 {
             "tight"
         } else {
             "fits"
@@ -418,55 +419,56 @@ struct Config {
     fg: u32,
     warp: bool,
     preset: Option<String>,
+    settings: vram::Settings,
 }
 
 impl Config {
     fn current() -> Option<Self> {
         let output = crate::dlss::output_size()?;
         let preset = crate::dlss::active_preset();
+        let mut settings = crate::cardmem::vram_settings(output).unwrap_or_default();
+        let fg = if let Some((_, each)) = crate::xefg::status() {
+            settings.frame_generator = "xess".into();
+            each
+        } else {
+            if let Some(generator) = crate::dlssfg::running() {
+                settings.frame_generator = generator.name().to_ascii_lowercase();
+            }
+            crate::dlssfg::generated_each() + 1
+        };
         Some(Self {
             console: crate::console::current(),
             output,
             // Switching to SR would be a change only if RR last succeeded.
             rr: preset.is_some() && crate::rr::ready() && crate::rr::switching(false),
             neural: crate::dlss::nr::epoch() != 0,
-            fg: crate::xefg::status().map_or_else(|| crate::dlssfg::generated_each() + 1, |(_, each)| each),
+            fg,
             warp: crate::framewarp::active(),
+            settings,
             preset,
         })
     }
 
-    fn estimate_gb(&self) -> f64 {
-        // RTX 3070 anchors in hundredths of a GiB. The 6.80 Series X
-        // measurement already includes the 1.10 cost of 4K output.
-        let base = match self.console {
-            Console::SeriesS => 540,
-            Console::SeriesX => 570,
-        };
-        let pixels = u64::from(self.output.0) * u64::from(self.output.1);
-        let resolution = if pixels >= 3840 * 2160 { 110 } else if pixels >= 2560 * 1440 { 50 } else { 0 };
-        let fg = match self.fg {
-            0 | 1 => 0,
-            2 => 45,
-            3 => 60,
-            _ => 75,
-        };
-        let extras = 90 * i32::from(self.rr) + 80 * i32::from(self.neural) + 25 * i32::from(self.warp);
-        f64::from(base + resolution + fg + extras) / 100.0
+    fn estimate_mib(&self, budget: u64, arch: &str) -> i64 {
+        let mut s = self.settings.clone();
+        s.console = if self.console == Console::SeriesX { "series-x" } else { "series-s" }.into();
+        s.resolution = format!("{}x{}", self.output.0, self.output.1);
+        if s.upscaler.is_empty() { s.upscaler = "default".into(); }
+        if s.dlss_int8.is_empty() { s.dlss_int8 = "off".into(); }
+        // Use live feature state for log triage. The last-run record keeps
+        // the running settings so the launcher can compare like with like.
+        s.ray_reconstruction = if self.rr { "on" } else { "off" }.into();
+        s.neural_rendering = if self.neural { "on" } else { "off" }.into();
+        s.frame_generation = format!("{}x", self.fg);
+        s.frame_warp = if self.warp { "on" } else { "off" }.into();
+        let uncompacted = crate::vendor::vram_model_uncompacted_pool(arch, crate::cardmem::observed_vendor());
+        let model = vram::model();
+        let budget = model.budget(0, (budget >> 20) as i64, s.card_budget);
+        model.costs(&s, budget, !uncompacted, uncompacted).total()
     }
 
     fn fit(&self, budget: u64, arch: &str) -> &'static str {
-        // DXGI already discounts physical VRAM. Allow another 0.55 GiB
-        // for streaming peaks, matching the launcher's headroom threshold.
-        let budget_gb = gb(budget);
-        let est_gb = self.estimate_gb();
-        if est_gb >= budget_gb {
-            "over"
-        } else if est_gb >= (budget_gb - STREAMING_MARGIN_GB).max(0.0) || self.heavy_preset(arch) {
-            "tight"
-        } else {
-            "fits"
-        }
+        vram::model().verdict(self.estimate_mib(budget, arch), (budget >> 20) as i64, self.heavy_preset(arch))
     }
 
     fn heavy_preset(&self, arch: &str) -> bool {
@@ -497,7 +499,7 @@ impl Config {
         }
         let FitFields { config_fit, observed_fit, budget_gb, used_gb } = fit_fields(Some(self), usage, arch);
         tracing::info!(
-            %config_fit, est_gb = format_args!("{:.2}", self.estimate_gb()),
+            %config_fit, est_gb = format_args!("{:.2}", self.estimate_mib(usage.budget, arch) as f64 / 1024.0),
             budget_gb = format_args!("{budget_gb:.2}"), %arch,
             observed_fit, used_gb = format_args!("{used_gb:.2}"),
             features = format_args!("[{}]", features.join(",")), "performance advisor: configuration estimate"
@@ -1106,7 +1108,7 @@ mod tests {
     fn observed_fit_uses_the_streaming_margin_and_skips_unknown_budgets() {
         assert_eq!(Usage::from_group([0, GB]), None);
         let budget = 8 * GB;
-        let margin = 55 * GB / 100;
+        let margin = GB / 2;
         let usage = Usage::from_group([budget, budget - margin]).unwrap();
         assert_eq!(usage.observed_fit(), "tight");
         assert_eq!(Usage { used: usage.used - 1, ..usage }.observed_fit(), "fits");
@@ -1136,34 +1138,21 @@ mod tests {
             preset: Some("K".into()),
             ..Default::default()
         };
-        assert_eq!(cfg.estimate_gb(), 5.4);
-        for budget in [68 * GB / 10, 7 * GB, 72 * GB / 10] {
-            assert_eq!(cfg.fit(budget, "ampere"), "fits");
-        }
+        let budget = 6900 << 20;
+        assert_eq!(cfg.estimate_mib(budget, "ampere"), 5650);
         cfg.rr = true;
-        assert_eq!(cfg.fit(7 * GB, "ampere"), "fits");
-        assert_eq!(cfg.fit(68 * GB / 10, "ampere"), "tight");
         cfg.fg = 2;
-        assert_eq!(cfg.fit(7 * GB, "ampere"), "tight");
-        assert_eq!(cfg.fit(145 * GB / 10, "ada"), "fits");
-        cfg.warp = true;
-        assert_eq!(cfg.estimate_gb(), 7.0);
-        assert_eq!(cfg.fit(7 * GB, "ampere"), "over");
-        assert_eq!(cfg.fit(7 * GB + 1, "ampere"), "tight");
-        assert_eq!(cfg.fit(101 * GB / 10, "ampere"), "fits");
-        assert_eq!(cfg.fit(145 * GB / 10, "ada"), "fits");
-
-        let mut x = Config { console: Console::SeriesX, output: (2560, 1440), ..Default::default() };
-        assert_eq!(x.estimate_gb(), 6.2);
-        assert_eq!(x.fit(7 * GB, "ampere"), "fits");
-        x.output = (3840, 2160);
-        assert_eq!(x.estimate_gb(), 6.8);
-        assert_eq!(x.fit(7 * GB, "ampere"), "tight");
-        x.neural = true;
-        for (fg, estimate) in [(1, 7.6), (2, 8.05), (3, 8.2), (4, 8.35)] {
-            x.fg = fg;
-            assert_eq!(x.estimate_gb(), estimate);
-        }
+        cfg.settings.dlss_int8 = "m-perf".into();
+        assert_eq!(cfg.estimate_mib(budget, "ampere"), 6220);
+        assert_eq!(cfg.fit(budget, "ampere"), "fits");
+        cfg.output = (2560, 1440);
+        cfg.settings.upscaler_mode = "performance".into();
+        assert_eq!(cfg.fit(budget, "ampere"), "tight");
+        cfg.console = Console::SeriesX;
+        cfg.settings.upscaler_mode = "quality".into();
+        assert_eq!(cfg.fit(budget, "ampere"), "over");
+        cfg.settings.pro_detail = true;
+        assert_eq!(cfg.fit(10814 << 20, "ada"), "fits");
     }
 
     #[test]
@@ -1192,14 +1181,14 @@ mod tests {
         ] {
             assert_eq!(architecture(name), arch, "{name}");
             let mut cfg = Config::default();
-            let base = cfg.estimate_gb();
+            let base = cfg.estimate_mib(101 * GB / 10, arch);
             for preset in ["K", "L", "M"] {
                 cfg.preset = Some(preset.into());
                 let heavy = preset != "K" && matches!(arch, "turing" | "ampere");
                 assert_eq!(cfg.heavy_preset(arch), heavy);
                 assert_eq!(cfg.fit(101 * GB / 10, arch), if heavy { "tight" } else { "fits" });
                 assert_eq!(cfg.fit(5 * GB, arch), "over");
-                assert_eq!(cfg.estimate_gb(), base);
+                assert_eq!(cfg.estimate_mib(101 * GB / 10, arch), base);
                 cfg.rr = true;
                 assert!(!cfg.heavy_preset(arch));
                 assert_eq!(cfg.fit(101 * GB / 10, arch), "fits");

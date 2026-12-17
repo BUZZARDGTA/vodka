@@ -36,6 +36,7 @@ class LauncherState {
   hardware: Hardware | undefined
   hardwarePending = true
   settingsLoaded = false
+  vramObserved?: import('./budget').VramObserved
   values: Values = {}
   definitions = new Map<string, Definition>()
   process: DiagnosticStatus | undefined

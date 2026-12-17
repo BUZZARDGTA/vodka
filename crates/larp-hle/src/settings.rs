@@ -537,7 +537,19 @@ pub fn load(path: PathBuf) {
             note_frame_cap(o.written());
         }
     }
+    larp_gpu::cardmem::observe_settings(&path, vram_choices);
     install(path, file, opts);
+}
+
+// Read the running choices, including environment pins and live F10 changes.
+// A saved restart-only choice must not relabel an earlier observation.
+fn vram_choices() -> Option<std::collections::BTreeMap<&'static str, String>> {
+    let lock = STATE.try_lock().ok()?;
+    let state = lock.as_ref()?;
+    Some(state.opts.iter().filter_map(|o| {
+        let value = o.written()?;
+        Some((o.def.key, o.number(value)))
+    }).collect())
 }
 
 /// The last valid file choice wins, with environment overrides taking

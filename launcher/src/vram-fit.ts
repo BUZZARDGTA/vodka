@@ -46,11 +46,11 @@ export function currentFit(): ConfigFit {
     if (dismissed && dismissed !== key) rememberDismissal(null)
     if (lastTrim && (lastTrim.signature !== key || lastTrim.dataDir !== state.config.paths.dataDir)) lastTrim = undefined
   }
-  return evaluateConfigFit(hardware, state.config, fitValues())
+  return evaluateConfigFit(hardware, state.config, fitValues(), state.vramObserved)
 }
 
 function number(value: number) {
-  return value.toLocaleString(getLanguage(), { maximumFractionDigits: 2 })
+  return value.toLocaleString(getLanguage(), { minimumFractionDigits: 1, maximumFractionDigits: 1 })
 }
 
 function reasonText({ key, params }: ConfigFit['reasons'][number]) {
@@ -59,25 +59,37 @@ function reasonText({ key, params }: ConfigFit['reasons'][number]) {
 
 export function renderFitBar(fit: ConfigFit): string {
   if (!fit.budget_gb) return ''
-  const scale = Math.max(fit.estimated_gb, fit.total_vram_gb)
+  const scale = Math.max(fit.estimated_gb, fit.total_vram_gb, fit.budget_gb)
+  const last = fit.observed
+  const uncertainty = last ? 0.15 : 0.3
+  const range = tx('About {0}-{1} GB of ~{2} GB', number(fit.estimated_gb - uncertainty),
+    number(fit.estimated_gb + uncertainty), number(fit.budget_gb))
+  const history = last && tx(last.maxPressureLevel <= 1 && last.overTargetSamples * 100 <= last.totalSamples
+    ? 'Last run: {0} GB peak of {1} GB (no memory slowdowns)'
+    : 'Last run: {0} GB peak of {1} GB (memory pressure seen)',
+    number(last.peakUsedMb / 1024), number(fit.budget_gb))
+  const detail = fitValues().texture_detail
+  const verdict = ['1 level down', '2 levels down'].includes(detail) ? tx('Fits.') : tx('Fits. Full texture detail.')
   const percent = (gb: number) => 100 * gb / scale
   // Keep all contributors visible even if the estimate exceeds physical memory.
-  const shade = (index: number) => '--shade:' + [78, 48, 100, 59, 90, 52, 100][index] + '%'
+  const shade = (index: number) => '--shade:' + [78, 48, 100, 59, 90, 52, 100, 66][index] + '%'
   const parts = fit.segments.map((part, index) =>
     `<i style="width:${percent(part.gb)}%;${shade(index)}"></i>`).join('')
   const legend = fit.segments.map((part, index) =>
     `<span style="${shade(index)}">${tx(part.labelKey)} <bdi>${number(part.gb)}</bdi></span>`).join('')
   return `<div class="fit-meter ${fit.verdict}">
     <div class="fit-summary"><strong>${tx('Approx. VRAM fit')}</strong>
-      <span>${tx('{0} / {1} GB usable', number(fit.estimated_gb), number(fit.budget_gb))}</span>
+      <span>${range}</span>
     </div>
     <div class="fit-track" aria-hidden="true" style="--limit:${percent(fit.budget_gb)}%">${parts}</div>
+    ${history ? `<div class="fit-history">${history}</div>` : ''}
+    ${fit.verdict === 'fits' ? `<div class="fit-reason">${verdict}</div>` : ''}
     <div class="fit-legend">${legend}</div>
     ${fit.reasons.map(reason => `<div class="fit-reason">${reasonText(reason)}</div>`).join('')}
   </div>`
 }
 
-// Try lower console profiles first. Keep the player's tier and frame generation
+// Try a smaller texture adjustment before changing profiles. Keep the tier and frame generation
 // whenever possible and commit the whole trim as one undoable settings batch.
 function lowerTier(fit: ConfigFit) {
   const presets = graphicsPresets()
@@ -88,10 +100,18 @@ function lowerTier(fit: ConfigFit) {
   const edit: GraphicsPreset = { launch: {}, settings: {} }
   const measure = () => evaluateConfigFit(state.hardware,
     { ...state.config, launch: { ...state.config.launch, ...edit.launch } },
-    { ...fitValues(), ...edit.settings })
+    { ...fitValues(), ...edit.settings }, state.vramObserved)
   let result = fit
+  for (const action of fit.trim_actions) {
+    if (action.key !== 'texture_detail') continue
+    edit.settings.texture_detail = action.value
+    if (measure().verdict !== 'over') return edit
+  }
+  delete edit.settings.texture_detail
   for (const id of profile === 'ps5-pro' ? ['series-x', 'series-s'] : profile === 'series-x' ? ['series-s'] : []) {
-    Object.assign(edit, consoleProfileEdit(id))
+    const profileEdit = consoleProfileEdit(id)
+    Object.assign(edit.launch, profileEdit.launch)
+    Object.assign(edit.settings, profileEdit.settings)
     result = measure()
     if (result.verdict !== 'over') return edit
   }

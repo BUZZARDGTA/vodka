@@ -22,7 +22,7 @@ import {
   type SegmentedOption,
 } from './controls'
 import { getLanguage, t } from './i18n'
-import { runtimePlan, vendor } from './runtimePlan'
+import { frameGenProvider, runtimePlan, vendor, warnNeuralRendering } from './runtimePlan'
 import { state } from './state'
 import { type Definition, type LaunchOptions, type Paths, type SetupCheck, type Values } from './types'
 import { esc, renderChoices, renderSwitch } from './ui'
@@ -130,7 +130,7 @@ function selectedRuntimes() {
   return runtimePlan(state.packages, state.hardware, {
     upscaler: settingValue('upscaler'), generator: settingValue('frame_generator'),
     generation: settingValue('frame_generation'), rr: settingValue('ray_reconstruction'),
-    int8: state.config.launch.dlssInt8 !== 'off', unlocker: state.config.launch.useMfgUnlocker,
+    int8: state.config.launch.dlssInt8 !== 'off', unlocker: state.config.launch.useMfgUnlocker && !state.config.launch.mfgUnlocker,
     frameWarp: settingValue('frame_warp'),
   }, state.boot?.platform?.agility)
 }
@@ -186,28 +186,31 @@ function isFieldModified(key: string): boolean {
   return isLaunchModified(key as keyof LaunchOptions)
 }
 
-function dlssFgStackState(): {
-  checked: boolean
-  dlssReady: boolean
-  streamlineReady: boolean
-  mfgReady: boolean
-  missingIds: string[]
-} {
-  if (!state.runtimesChecked || state.packages.length === 0) {
-    return { checked: false, dlssReady: false, streamlineReady: false, mfgReady: false, missingIds: [] }
+function selectedFrameGenProvider(multiplier = settingValue('frame_generation'), generator = settingValue('frame_generator')) {
+  const int8 = state.config.launch.dlssInt8
+  return frameGenProvider(isNvidiaGpu() ? state.hardware?.arch : undefined, !!int8 && int8 !== 'off', multiplier, generator)
+}
+
+function dlssFgStackState(multiplier = settingValue('frame_generation'), generator = settingValue('frame_generator')) {
+  const provider = selectedFrameGenProvider(multiplier, generator)
+  const checked = state.runtimesChecked && state.packages.length > 0
+  const ok = (id: string) => checked && state.packages.some(pkg => pkg.id === id && pkg.status === 'Verified')
+  const required = ['dlss', 'streamline']
+  const launch = state.config.launch
+  if (provider === 'int8') required.push('dlss-int8')
+  if (provider === 'unlocker' && launch.useMfgUnlocker && !launch.mfgUnlocker) required.push('mfg')
+  return {
+    provider, streamlineReady: ok('streamline'), mfgReady: ok('mfg'),
+    missingIds: checked && provider !== 'none' ? required.filter(id => !ok(id)) : [],
   }
-  const ok = (id: string) => {
-    const p = state.packages.find(pkg => pkg.id === id)
-    return p?.status === 'Verified'
-  }
-  const dlssReady = ok('dlss')
-  const streamlineReady = ok('streamline')
-  const mfgReady = ok('mfg')
-  const missingIds: string[] = []
-  if (!dlssReady) missingIds.push('dlss')
-  if (!streamlineReady) missingIds.push('streamline')
-  if (!mfgReady) missingIds.push('mfg')
-  return { checked: true, dlssReady, streamlineReady, mfgReady, missingIds }
+}
+
+function neuralRenderingWarning(): string {
+  if (state.config.linux || !warnNeuralRendering(settingValue('neural_rendering') === 'on',
+    selectedFrameGenProvider(), settingValue('frame_generation'), state.config.launch.useMfgUnlocker)) return ''
+  return `<div class="quick-runtime experimental-warning" role="note">
+    <span>${tx('With MFG Unlocker, openNR (DLSS 5) pauses automatically to prevent a known GPU hang. On RTX 40, use native 2×. On RTX 20/30, use DLSS INT8 or FSR Frame Generation.')}</span>
+  </div>`
 }
 
 function runtimeNote(id: 'dlss' | 'xess'): string {
@@ -219,11 +222,12 @@ function runtimeNote(id: 'dlss' | 'xess'): string {
       <button class="btn sm" type="button" data-runtime="xess" data-unavailable="${!state.config.paths.larpExe}">${tx('Install XeSS')}</button>
     </div>`
   }
-  if (settingValue('frame_generator') !== 'dlss' || getFieldDimState('frame_generator').disabled) return ''
-  const stack = dlssFgStackState()
-  if (!isNvidiaGpu() || state.hardware?.arch === 'blackwell' || !stack.checked || (stack.streamlineReady && stack.mfgReady)) return ''
+  if (getFieldDimState('frame_generator').disabled) return ''
+  const { missingIds } = dlssFgStackState()
+  if (!missingIds.length) return ''
+  const names: Record<string, string> = { dlss: 'DLSS', streamline: 'Streamline', mfg: 'MFG Unlocker', 'dlss-int8': 'DLSS INT8' }
   return `<div class="quick-runtime" role="note">
-    <span>${tx("Install Streamline and MFG-Unlocker for DLSS Frame Gen on RTX 20/30/40.")}</span>
+    <span>${tx('Install {0} to use this option.', missingIds.map(id => names[id]).join(' + '))}</span>
     <button class="btn sm" type="button" data-action="install-dlss-fg">${tx('Install')}</button>
   </div>`
 }
@@ -275,6 +279,8 @@ function getFieldDimState(key: string): { disabled: boolean; offHint?: string } 
   if (key === 'upscaler_mode' || key === 'upscaler_sharpening') {
     if (up === 'off') return { disabled: true, offHint: t('Choose DLSS, FSR or XeSS to adjust this.') }
   }
+  // INT8 can supply DLSS frame generation independently of the upscaler.
+  if (key === 'dlssInt8' && frameGenProvider(state.hardware?.arch, true, fg, gen) === 'int8') return { disabled: false }
   if (key === 'dlssPreset' || key === 'ray_reconstruction' || key === 'dlssInt8') {
     if (up === 'off' || up === 'fsr' || up === 'xess') {
       return { disabled: true, offHint: t('Only when Upscaler is set to DLSS or Auto.') }
@@ -297,6 +303,7 @@ function getFieldDimState(key: string): { disabled: boolean; offHint?: string } 
   if (key === 'useMfgUnlocker') {
     if (fgOff) return { disabled: true, offHint: t('Turn on Frame Generation above to use MFG-Unlocker.') }
     if (gen === 'fsr' || gen === 'xess') return { disabled: true, offHint: t('Only used with DLSS Frame Generation.') }
+    if (selectedFrameGenProvider() !== 'unlocker') return { disabled: true }
   }
   if (hdrSliderFields.includes(key) && settingValue('hdr') !== 'on') {
     return { disabled: true, offHint: t('Turn on HDR10 above to adjust this.') }
@@ -519,7 +526,7 @@ function renderTitleSettingRow(def: Definition): string {
           title="${tx('Reset {0}', t(label))}" aria-label="${tx('Reset {0}', t(label))}"${dim.disabled ? ' disabled' : ''}>${icons.revert}</button>
         ${controlHtml}
       </div>
-      ${def.key === 'frame_generator' ? runtimeNote('dlss') : ''}
+      ${def.key === 'frame_generator' ? neuralRenderingWarning() + runtimeNote('dlss') : ''}
     </div>`
 }
 
@@ -596,7 +603,8 @@ function renderLaunchFieldRow(field: LaunchFieldMeta, customControl?: string): s
         <span class="select-chevron">${icons.chevron}</span>
       </div>`
   } else if (field.control === 'toggle') {
-    controlHtml = renderSwitch('option', field.key, field.label, Boolean(val), dim.disabled)
+    const checked = Boolean(val) && !(field.key === 'useMfgUnlocker' && dim.disabled)
+    controlHtml = renderSwitch('option', field.key, field.label, checked, dim.disabled)
   } else {
     cellClass += field.key === 'mipBias' ? ' wide' : ' num-cell'
     controlHtml = `
@@ -737,6 +745,7 @@ export {
   isTitleModified,
   larpRootDir,
   launchChoiceLabel,
+  neuralRenderingWarning,
   pathIndicator,
   profileEditBlocked,
   renderFieldByKey,
@@ -748,6 +757,7 @@ export {
   renderUpscalerModeSelectHtml,
   replaceContent,
   runtimeNote,
+  selectedFrameGenProvider,
   selectedRuntimes,
   settingValue,
   tx,

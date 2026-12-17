@@ -182,6 +182,7 @@ async function savePath(key: keyof Paths | 'mfgUnlocker', value: string, edit?: 
     if (key === 'dataDir') {
       state.settingsRequest++
       state.settingsLoaded = false
+      state.vramObserved = undefined
       state.values = {}
       await refreshSettings()
       if (previous) {

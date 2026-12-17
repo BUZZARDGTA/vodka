@@ -193,9 +193,16 @@ async function refreshSettings(report = false): Promise<void> {
   if (state.savingCount > 0 || Object.keys(state.pendingSettingWrites).length > 0 || !state.config.paths.dataDir) return
   const request = ++state.settingsRequest
   try {
-    const snapshot = await invoke<Values>('load_settings', { dataDir: state.config.paths.dataDir })
+    const args = { dataDir: state.config.paths.dataDir }
+    const [snapshot, observed] = await Promise.all([
+      invoke<Values>('load_settings', args),
+      state.process?.active && state.process.kind === 'play' ? state.vramObserved
+        : invoke<import('./budget').VramObserved | null>('load_vram_observed', args).catch(() => null),
+    ])
     if (request !== state.settingsRequest) return
     const changed = !state.settingsLoaded || JSON.stringify(snapshot) !== JSON.stringify(state.values)
+      || JSON.stringify(observed ?? undefined) !== JSON.stringify(state.vramObserved)
+    state.vramObserved = observed ?? undefined
     state.settingsLoaded = true
     state.values = snapshot
     if (changed) {

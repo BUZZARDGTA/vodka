@@ -13,6 +13,25 @@ export function vendor(gpu?: Hardware): 'nvidia' | 'amd' | 'intel' | 'unknown' {
   return 'unknown'
 }
 
+// The provider describes which DLSS stack the selection needs, even before installation.
+export function frameGenProvider(arch: string | undefined, int8: boolean, multiplier: string,
+  generator = 'dlss'): 'native' | 'unlocker' | 'int8' | 'none' {
+  if (!['default', 'dlss'].includes(generator) || !['2x', '3x', '4x'].includes(multiplier)) return 'none'
+  switch (arch) {
+    case 'blackwell': case 'rtx50': return 'native'
+    case 'ada': case 'rtx40': return multiplier === '2x' ? 'native' : 'unlocker'
+    case 'ampere': case 'rtx30':
+    case 'turing': case 'rtx20': return int8 ? 'int8' : 'unlocker'
+    default: return 'none'
+  }
+}
+
+export function warnNeuralRendering(neuralRendering: boolean, provider: ReturnType<typeof frameGenProvider>,
+  multiplier: string, unlocker: boolean): boolean {
+  if (!neuralRendering || provider !== 'unlocker') return false
+  return unlocker || multiplier === '3x' || multiplier === '4x'
+}
+
 interface Selection {
   upscaler: string
   generator: string
@@ -43,7 +62,9 @@ export function runtimePlan(packages: Package[], gpu: Hardware | undefined, sele
     wanted.add(fg)
     if (fg === 'dlss') {
       wanted.add('streamline')
-      if (selected.unlocker) wanted.add('mfg')
+      const stack = frameGenProvider(gpu?.arch, selected.int8, selected.generation)
+      if (stack === 'int8') wanted.add('dlss-int8')
+      if (stack === 'unlocker' && selected.unlocker) wanted.add('mfg')
     }
   }
   const recommended = packages.filter(pkg => wanted.has(pkg.id))

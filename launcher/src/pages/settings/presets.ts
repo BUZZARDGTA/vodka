@@ -1,7 +1,7 @@
 import { icons, launchFields } from '../../controls'
 import { activeConsoleProfile, needsMoreVram, presetHistory } from '../../graphics-presets'
 import { t } from '../../i18n'
-import { getFieldDimState, isBusyProcess, isNvidiaGpu, renderSegmentedHtml, settingValue, tx } from '../../render'
+import { getFieldDimState, isBusyProcess, isNvidiaGpu, renderSegmentedHtml, selectedFrameGenProvider, settingValue, tx } from '../../render'
 import { state } from '../../state'
 import { esc } from '../../ui'
 
@@ -22,7 +22,7 @@ export function renderConsoleProfileControl(): string {
 
 function renderDlssRuntimeCallouts(): string {
   if (!state.runtimesChecked) return ''
-  const dlssAvailable = !getFieldDimState('dlssInt8').disabled
+  const dlssAvailable = !getFieldDimState('ray_reconstruction').disabled
   const fg = settingValue('frame_generation')
   const fgActive = fg !== 'default' && fg !== 'off'
   const wantsXess = settingValue('upscaler') === 'xess' || (fgActive && settingValue('frame_generator') === 'xess')
@@ -32,7 +32,9 @@ function renderDlssRuntimeCallouts(): string {
     { enabled: isNvidiaGpu() && settingValue('frame_warp') === 'on', id: 'dlss-latewarp', label: t('Reflex 2 Frame Warp') },
     { enabled: wantsXess, id: 'xess', label: 'Intel XeSS 3.0.2' },
     { enabled: dlssAvailable && settingValue('ray_reconstruction') === 'on', id: 'dlss-rr', label: t('DLSS Ray Reconstruction') },
-    { enabled: dlssAvailable && state.config.launch.dlssInt8 !== 'off', id: 'dlss-int8', label: t('DLSS INT8 Accelerator') },
+    // The frame generator row already offers a single install for its entire stack.
+    { enabled: dlssAvailable && state.config.launch.dlssInt8 !== 'off' && selectedFrameGenProvider() !== 'int8',
+      id: 'dlss-int8', label: t('DLSS INT8 Accelerator') },
   ]
   const unavailable = !state.config.paths.larpExe
   const disabled = unavailable || state.runtimeBusy || isBusyProcess() || state.updateInstalling

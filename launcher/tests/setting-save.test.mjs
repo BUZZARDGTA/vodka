@@ -10,7 +10,8 @@ import { vendor } from '../src/runtimePlan.ts'
 const names = [
   'saveTitleSetting', 'formatChoiceLabel', 'settingValue', 'frameGenerationOptions', 'isNvidiaGpu', 'isIntelGpu', 'neuralRenderingGpu',
   'detectHardware', 'compactGpuName', 'getFieldDimState', 'renderQuickGraphicsInner', 'renderTitleSettingRow', 'refreshSettings',
-  'formatSliderReadout',
+  'formatSliderReadout', 'selectedFrameGenProvider', 'frameGenProvider', 'warnNeuralRendering', 'neuralRenderingWarning',
+  'saveSegmentedSetting', 'setLaunchOptionValue',
 ]
 const variables = ['TITLE_CASE']
 const launcherState = statements.find(node => ts.isClassDeclaration(node) && node.name.text === 'LauncherState')
@@ -20,7 +21,7 @@ const parts = statements.filter(node =>
   (ts.isFunctionDeclaration(node) && names.includes(node.name?.text)) ||
   (ts.isVariableStatement(node) && variables.includes(node.declarationList.declarations[0].name.getText())))
 assert.equal(parts.length, names.length + variables.length)
-const script = new Script(launcherScript(parts.map(node => node.getText()).join('\n')), { filename: 'launcher:settings' })
+const script = new Script(launcherScript(parts.map(node => node.getText().replace(/^export /, '')).join('\n')), { filename: 'launcher:settings' })
 
 function launcher(hardware, saved) {
   const state = {
@@ -127,7 +128,11 @@ test('probe completion cannot edit an Auto profile loaded during startup or undo
 test('a debounced edit invalidates an older read and keeps its timer when detection settles', async () => {
   const app = detecting('Play', { frame_generation: '3x' })
   const read = Promise.withResolvers()
-  app.invoke = command => { assert.equal(command, 'load_settings'); return read.promise }
+  app.invoke = command => {
+    if (command === 'load_vram_observed') return Promise.resolve(null)
+    assert.equal(command, 'load_settings')
+    return read.promise
+  }
   const loading = app.refreshSettings()
   app.saveTitleSetting('gamma', '15', undefined, 180)
   read.resolve({ gamma: '1', frame_generation: '4x' })
@@ -167,6 +172,43 @@ test('Auto preserves the multiplier on NVIDIA and unknown GPUs, and valid choice
     app.saveTitleSetting('frame_generator', generator)
     assert.equal(app.settingValue('frame_generation'), amount)
     assert.deepEqual(app.batch, { frame_generator: generator })
+  }
+})
+
+test('manual multipliers and INT8 changes save only the effective unlocker and refresh its warning', () => {
+  for (const arch of ['ada', 'blackwell', 'ampere', 'turing']) {
+    const app = launcher({ ...nvidia, arch }, { neural_rendering: 'on' })
+    const launch = { useMfgUnlocker: true, dlssInt8: 'off' }
+    const writes = []
+    Object.assign(app, {
+      hardwarePending: false, config: { launch }, tx: String, launchFields: [],
+      saveConfig: async () => { writes.push({ ...launch }) }, refreshSettingsViewPreservingFocus() {},
+    })
+    const older = ['ampere', 'turing'].includes(arch)
+    for (const value of ['2x', '3x', '4x', '2x']) {
+      app.saveSegmentedSetting('frame_generation', value)
+      const unlock = older || (arch === 'ada' && value !== '2x')
+      assert.equal(launch.useMfgUnlocker, unlock)
+      assert.equal(app.getFieldDimState('useMfgUnlocker').disabled, !unlock)
+      assert.equal(app.neuralRenderingWarning().includes('openNR'), unlock)
+    }
+    app.values.upscaler = 'fsr'
+    assert.equal(app.getFieldDimState('dlssInt8').disabled, !older)
+    assert.equal(app.getFieldDimState('ray_reconstruction').disabled, true)
+    app.setLaunchOptionValue('dlssInt8', 'm-int8')
+    assert.equal(writes.at(-1).useMfgUnlocker, false)
+    assert.equal(app.getFieldDimState('useMfgUnlocker').disabled, true)
+    assert.equal(app.neuralRenderingWarning(), '')
+    app.setLaunchOptionValue('dlssInt8', 'off')
+    assert.equal(writes.at(-1).useMfgUnlocker, older)
+    app.saveSegmentedSetting('frame_generator', 'fsr')
+    assert.equal(app.getFieldDimState('dlssInt8').disabled, true)
+    assert.equal(launch.useMfgUnlocker, false)
+    assert.equal(app.neuralRenderingWarning(), '')
+    app.saveSegmentedSetting('frame_generator', 'dlss')
+    assert.equal(launch.useMfgUnlocker, older)
+    app.saveSegmentedSetting('frame_generation', 'default')
+    assert.equal(launch.useMfgUnlocker, false)
   }
 })
 

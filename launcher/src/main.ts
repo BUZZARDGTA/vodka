@@ -34,6 +34,7 @@ import {
   syncSettingsCounts,
   handleLaunchInput,
   refreshSettingsViewPreservingFocus,
+  saveSegmentedSetting,
   setLaunchOptionValue,
   syncSliderInPlace,
 } from './pages/settings'
@@ -169,7 +170,7 @@ function wireEvents(): void {
           if (state.tab === 'Play' && key === 'frame_generation') {
             if (state.hardwarePending || state.config.linux?.pins.frame_generation) return
             applyPreset(smartFrameGeneration(val === '2x'), t('Frame generation'))
-          } else saveTitleSetting(key, val)
+          } else saveSegmentedSetting(key, val)
           refreshSettingsViewPreservingFocus()
         } else if (key === 'console') {
           clearTrimUndo()
@@ -181,7 +182,7 @@ function wireEvents(): void {
         const kind = button.dataset.revertKind
         const key = button.dataset.revertKey
         if (kind === 'setting') {
-          saveTitleSetting(key, 'default')
+          saveSegmentedSetting(key, 'default')
           refreshSettingsViewPreservingFocus()
         } else if (key === 'console') {
           clearTrimUndo()

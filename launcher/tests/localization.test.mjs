@@ -863,7 +863,7 @@ test('save import results and option changes render localized, escaped labels', 
   const config = { paths: { dataDir: 'F:/Current' }, launch: {} }
   let notice
   const { renderSaves, setLaunchOptionValue } = runInNewContext(launcherScript(source), {
-    config, launchFields, getLanguage, t, esc, backendText, tx: (...args) => esc(t(...args)),
+    config, launchFields, getLanguage, t, esc, backendText, selectedFrameGenProvider: () => 'none', tx: (...args) => esc(t(...args)),
     icons: {}, saveSources: [{ label: 'Backup', dataDir: path, slots: 1 }], setupResults, setupBusy: false,
     saveConfig: async text => { notice = text }, refreshSettingsViewPreservingFocus() {},
   })

@@ -12,7 +12,7 @@ registerHooks({
     return next(specifier === './controls' ? specifier + '.ts' : specifier, context)
   },
 })
-const { evaluateConfigFit, fitSignature, trimEdits, presetAdvice, minimumVramAdvice } = await import('../src/budget.ts')
+const { evaluateConfigFit, fitSignature, trimEdits, presetAdvice } = await import('../src/budget.ts')
 const cases = JSON.parse(readFileSync(new URL('budget-cases.json', import.meta.url)))
 const config = (launch = {}) => ({
   launch: { console: 'series-s', resolution: 'default', dlssPreset: 'default', dlssInt8: 'off', ...launch },
@@ -21,23 +21,24 @@ const config = (launch = {}) => ({
 const ampere = { arch: 'ampere', vendorId: 0x10de, vramBytes: 8 * 2 ** 30 }
 const stacked = {
   frame_rate: '60', ray_reconstruction: 'on', neural_rendering: 'on', frame_warp: 'on',
-  frame_generation: '4x', upscaler_mode: 'native',
+  frame_generation: '4x', upscaler_mode: 'native', texture_detail: 'full',
 }
 
 for (const c of cases) {
   test('Shared GPU case - ' + c.name, () => {
-    const hw = { gpu: c.gpu, arch: c.arch, vramBytes: c.gb * 2 ** 30 }
+    const hw = { driverVersion: '1.0', gpu: c.gpu, arch: c.arch, vramBytes: c.gb * 2 ** 30 }
     const cfg = config(c.launch)
-    const fit = evaluateConfigFit(hw, cfg, c.settings)
-    assert.deepEqual(fit, evaluateConfigFit(hw, cfg, c.settings))
+    const observation = c.observed && { schema: 1, gpu: c.gpu, driverVersion: '1.0', windows: 3, medianBudgetMb: c.observed }
+    const fit = evaluateConfigFit(hw, cfg, c.settings, observation)
+    assert.deepEqual(fit, evaluateConfigFit(hw, cfg, c.settings, observation))
     assert.equal(fit.verdict, c.verdict, c.gpu)
-    assert.equal(fit.estimated_gb, c.estimate, c.gpu)
-    assert.equal(fit.budget_gb, c.budget, c.gpu)
+    assert.equal(fit.estimated_gb * 1024, c.estimate, c.gpu)
+    assert.equal(fit.budget_gb * 1024, c.budget, c.gpu)
     assert.deepEqual(fit.flagged_controls, c.flagged, c.gpu)
     assert.deepEqual(fit.trim_actions.map(a => a.key), c.trim, c.gpu)
     assert.ok(fit.reasons.length <= 3)
     assert.equal(fit.reasons.length === 0, c.verdict === 'fits')
-    assert.equal(Number(fit.segments.reduce((sum, s) => sum + s.gb, 0).toFixed(2)), c.estimate)
+    assert.equal(fit.segments.reduce((sum, s) => sum + s.gb * 1024, 0), c.estimate)
   })
 }
 
@@ -45,9 +46,9 @@ test('trim and undo contain only affected controls and skip inactive features an
   const cfg = config({ console: 'series-x', dlssPreset: 'M' })
   const values = Object.freeze({ ...stacked })
   const fit = evaluateConfigFit(ampere, cfg, values)
-  assert.equal(fit.estimated_gb, 9.95)
+  assert.equal(fit.estimated_gb * 1024, 11076)
   assert.deepEqual(fit.trim_actions.map(a => a.key), [
-    'neural_rendering', 'ray_reconstruction', 'frame_warp', 'dlssPreset', 'frame_generation', 'upscaler_mode',
+    'neural_rendering', 'ray_reconstruction', 'frame_warp', 'dlssPreset', 'texture_detail', 'texture_detail', 'frame_generation', 'upscaler_mode',
   ])
   const { apply, undo } = trimEdits(cfg, values, fit.trim_actions)
   assert.deepEqual(apply.launch, { dlssPreset: 'default' })
@@ -55,20 +56,37 @@ test('trim and undo contain only affected controls and skip inactive features an
   const after = evaluateConfigFit(ampere, config({ ...cfg.launch, ...apply.launch }), { ...values, ...apply.settings })
   assert.equal(after.verdict, 'tight')
   assert.deepEqual(after.trim_actions, [])
-  assert.deepEqual(after.reasons[0].params, ['0.55'])
+  assert.match(after.reasons[0].key, /Distant textures/)
   assert.deepEqual({ ...values, ...apply.settings, ...undo.settings }, values)
   for (const edit of [apply, undo]) assert.ok(!('frame_rate' in edit.settings))
   const linux = { ...cfg, linux: { pins: { frame_generation: '3x', upscaler_mode: 'quality' } } }
   const pinned = evaluateConfigFit(ampere, linux, values)
   assert.ok(!pinned.segments.some(s => s.id === 'neural_rendering'))
-  assert.equal(pinned.segments.find(s => s.id === 'frame_generation').gb, 0.6)
+  assert.equal(pinned.segments.find(s => s.id === 'frame_generation').gb * 1024, 620)
   assert.ok(!pinned.trim_actions.some(a => a.key in linux.linux.pins))
   const off = evaluateConfigFit(ampere, cfg, { ...values, upscaler: 'off', frame_generation: 'off' })
   assert.deepEqual(off.trim_actions, [])
   const fallback = evaluateConfigFit(ampere, config({ resolution: '3840x2160' }), { upscaler_mode: 'native' })
-  assert.equal(fallback.estimated_gb, 6.65)
+  assert.equal(fallback.estimated_gb * 1024, 8220)
   const disabled = evaluateConfigFit(ampere, cfg, { ...values, frame_generator: 'fsr' })
   assert.ok(!disabled.segments.some(s => s.id === 'frame_warp'))
+})
+
+test('the pool split, override rounding and render scales use integer MiB', () => {
+  const card = { ...ampere, vramBytes: 12 * 2 ** 30 }
+  const cost = (options, settings) => evaluateConfigFit(card, config(options), settings).estimated_gb * 1024
+  assert.equal(cost({ cardBudget: 10239 }, {}), 5650)
+  assert.equal(cost({ cardBudget: 10240 }, {}), 6150)
+  assert.equal(cost({ cardBudget: 10240, keptMipsMb: 416 }, {}), 6141)
+  assert.equal(cost({ cardBudget: 10240, streamBudget: 3972 }, {}), 6148)
+  assert.equal(cost({}, { upscaler: 'off', scaling_mode: '1/1' }), 6450)
+  for (const [scale, delta] of [['100%', 420], ['75%', 350], ['50%', 300], ['25%', 270]]) {
+    assert.equal(cost({}, { neural_rendering: 'on', neural_rendering_scale: scale }), 6150 + delta)
+  }
+  for (const upscaler of ['dlss', 'fsr', 'xess']) {
+    assert.equal(cost({}, { upscaler, upscaler_mode: 'ultra performance' }), 5970)
+    assert.equal(cost({}, { upscaler, upscaler_mode: 'native' }), 6450)
+  }
 })
 
 test('badges follow the selected profile, default output size and experimental preset', () => {
@@ -151,7 +169,7 @@ test('only over shows a hint, dismissal survives restart and unrelated changes, 
   assert.match(bar, /fit-meter fits/)
   assert.match(bar, /Approx. VRAM fit/)
   assert.match(bar, /Ray Reconstruction/)
-  assert.doesNotMatch(bar, /fit-reason/)
+  assert.match(bar, /Fits. Full texture detail./)
 })
 
 test('one click trim and Undo preserve intervening FPS edits and discard stale Undo', () => {
@@ -194,77 +212,66 @@ test('trim clears INT8 on the launch config, undo restores it and mode changes i
   assert.equal(app.values.ray_reconstruction, 'on')
 })
 
-test('trim restores inherited choices and never offers a no-op on a small GPU', () => {
+test('trim restores inherited texture detail and never offers a no-op at a low cap', () => {
   const app = fixture()
-  app.hardware = { ...ampere, vramBytes: 6.25 * 2 ** 30 }
-  app.config = config()
+  app.config = config({ cardBudget: 5350 })
   app.values = { frame_rate: '120' }
   assert.equal(app.currentFit().verdict, 'over')
   app.handleFitAction('trim-fit')
-  assert.equal(app.values.upscaler_mode, 'performance')
+  assert.equal(app.values.texture_detail, '2 levels down')
   app.handleFitAction('undo-fit')
   assert.deepEqual(app.values, { frame_rate: '120' })
-  assert.equal(app.writes.at(-1).upscaler_mode, 'default')
-  app.hardware = { ...ampere, vramBytes: 4 * 2 ** 30 }
+  assert.equal(app.writes.at(-1).texture_detail, 'default')
+  app.config.launch.cardBudget = 5000
+  app.values.texture_detail = '2 levels down'
   app.values.upscaler_mode = 'performance'
   assert.equal(app.currentFit().verdict, 'over')
   assert.doesNotMatch(app.renderFitHint(), /trim-fit/)
   assert.match(app.renderFitHint(), /dismiss-fit/)
 })
 
-test('6 GB stays over after Trim, explains the minimum in both views and keeps Undo', () => {
+test('only a matching run narrows the range and reports pressure', () => {
   const app = fixture()
-  app.hardware = { ...ampere, vramBytes: 6 * 2 ** 30 }
   app.config = config()
-  app.values = { texture_detail: '2 levels down' }
-  assert.match(app.renderFitHint(), /trim-fit/)
-  assert.ok(!app.renderFitHint().includes(minimumVramAdvice))
-  app.handleFitAction('trim-fit')
-  const fit = app.currentFit()
-  assert.equal(fit.verdict, 'over')
-  assert.equal(fit.estimated_gb, 5.4)
-  assert.equal(fit.budget_gb, 5.28)
-  assert.deepEqual(fit.trim_actions, [])
-  assert.ok(app.renderFitBar(fit).includes(minimumVramAdvice))
-  assert.match(app.renderFitBar(fit), /5\.4 \/ 5\.28 GB usable/)
-  assert.ok(app.renderFitHint().includes(minimumVramAdvice))
-  assert.doesNotMatch(app.renderFitHint(), /trim-fit/)
-  assert.match(app.renderFitHint(), /undo-fit/)
-  app.handleFitAction('undo-fit')
-  assert.deepEqual(app.values, { texture_detail: '2 levels down' })
-  assert.match(app.renderFitHint(), /trim-fit/)
-
-  app.values.upscaler_mode = 'performance'
-  assert.ok(app.renderFitHint().includes(minimumVramAdvice))
-  assert.doesNotMatch(app.renderFitHint(), /trim-fit|undo-fit/)
-  app.handleFitAction('trim-fit')
-  assert.equal(app.writes.length, 2)
-  app.handleFitAction('dismiss-fit')
-  assert.equal(app.renderFitHint(), '')
-  assert.ok(app.renderFitBar(app.currentFit()).includes(minimumVramAdvice))
-})
-
-test('minimum warning uses physical memory before rounding and only applies when over', () => {
-  const cfg = config({ resolution: '7680x4320' })
-  const values = { upscaler_mode: 'performance' }
-  for (const vramBytes of [7.5 * 2 ** 30 - 1, 7.5 * 2 ** 30, 8 * 2 ** 30]) {
-    const fit = evaluateConfigFit({ ...ampere, vramBytes }, cfg, values)
-    assert.equal(fit.verdict, 'over')
-    assert.deepEqual(fit.trim_actions, [])
-    assert.equal(fit.reasons[0].key === minimumVramAdvice, vramBytes < 7.5 * 2 ** 30)
+  app.values = {}
+  app.hardware = { ...ampere, gpu: 'RTX 3070', driverVersion: '1.2' }
+  const bar = () => app.renderFitBar(app.currentFit())
+  assert.match(bar(), /About 5\.2-5\.8 GB of ~7\.0 GB/)
+  const fields = JSON.parse(fitSignature(app.hardware, app.config, {})).at(-1)
+  app.vramObserved = { ...fields, schema: 1, windows: 3, gpu: 'RTX 3070', driverVersion: '1.2',
+    peakUsedMb: 6144, medianBudgetMb: 6900, maxPressureLevel: 1, overTargetSamples: 1, totalSamples: 100 }
+  assert.match(bar(), /About 5\.4-5\.7 GB of ~6\.7 GB/)
+  assert.match(bar(), /Last run: 6\.0 GB peak of 6\.7 GB \(no memory slowdowns\)/)
+  app.vramObserved.overTargetSamples++
+  assert.match(bar(), /memory pressure seen/)
+  app.vramObserved.overTargetSamples = 0
+  app.vramObserved.maxPressureLevel++
+  assert.match(bar(), /memory pressure seen/)
+  for (const key of ['texture_detail', 'bvh_quality', 'vehicle_max_texture_quality', 'neural_rendering_scale', 'scaling_mode']) {
+    app.values[key] = 'changed'
+    assert.doesNotMatch(bar(), /Last run/)
+    assert.equal(app.currentFit().budget_gb * 1024, 6900)
+    delete app.values[key]
   }
-  const tight = evaluateConfigFit({ ...ampere, vramBytes: 6.25 * 2 ** 30 }, config(), values)
-  assert.equal(tight.verdict, 'tight')
-  assert.notEqual(tight.reasons[0].key, minimumVramAdvice)
+  for (const key of ['streamBudget', 'keptMipsMb', 'cardBudget']) {
+    app.config.launch[key] = 6200
+    assert.doesNotMatch(bar(), /Last run/)
+    delete app.config.launch[key]
+  }
+  app.vramObserved.driverVersion = 'old'
+  assert.doesNotMatch(bar(), /Last run/)
+  assert.equal(app.currentFit().budget_gb * 1024, 7209)
 })
 
 test('VRAM labels and all structured reasons are translated across the 13 catalogs', async () => {
   const locales = new URL('../src/locales/', import.meta.url)
   const files = readdirSync(locales).filter(file => file.endsWith('.ts'))
   assert.equal(files.length, 13)
-  const keys = ['Approx. VRAM fit', '{0} / {1} GB usable', 'Heavy VRAM', 'Experimental', 'Trim to fit', 'Undo',
-    'Graphics settings trimmed.', 'Dismiss', presetAdvice, minimumVramAdvice,
-    'Estimated VRAM use meets or exceeds the usable budget of {0} GB.', 'At most {0} GB of VRAM headroom.',
+  const keys = ['Approx. VRAM fit', 'About {0}-{1} GB of ~{2} GB', 'Heavy VRAM', 'Experimental', 'Trim to fit', 'Undo',
+    'Graphics settings trimmed.', 'Dismiss', presetAdvice,
+    'Fits.', 'Fits. Full texture detail.', 'Fits. Distant textures may soften in busy areas.', 'PS5 Pro detail',
+    'Likely too much for this GPU. Expect stutter or softer textures.',
+    'Last run: {0} GB peak of {1} GB (no memory slowdowns)', 'Last run: {0} GB peak of {1} GB (memory pressure seen)',
     ...fixture().currentFit().segments.slice(1).map(s => s.labelKey)]
   for (const file of files) {
     const { default: catalog } = await import(new URL(file, locales))
@@ -329,6 +336,7 @@ test('Auto uses monitor pixels, prefers matching aspect, and feeds the same budg
 test('Series S at Max FPS still offers granular Trim and Undo when over budget', () => {
   const app = fixture()
   app.config = config()
+  app.config.launch.cardBudget = 6100
   app.values = { neural_rendering: 'on', ray_reconstruction: 'on' }
   app.applyGraphicsPreset('max-fps')
   const original = { ...app.values }
@@ -349,7 +357,7 @@ test('Trim simulates whole profile and tier steps and restores both with one Und
   for (const [gb, resolution, profile, tier] of [
     [9, 'default', 'series-x', 'quality'],
     [8, 'default', 'series-s', 'quality'],
-    [8, '3840x2160', 'series-s', 'performance'],
+    [8, '3840x2160', 'series-s', 'max-fps'],
   ]) {
     const app = fixture()
     app.values = {}

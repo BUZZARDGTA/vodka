@@ -19,13 +19,43 @@ pub(super) fn resolve_runtime_dir(
         .find(|dir| dir.join(marker).is_file())
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum DlssFg {
+    NoPlugin,
+    Int8,
+    Unlocker,
+}
+
+// Match frameGenProvider in runtimePlan.ts. The default generator tries DLSS
+// on RTX, but an absent multiplier means frame generation is off.
+pub(super) fn dlss_fg_runtime(
+    launch: &config::LaunchOptions,
+    streamline_present: bool,
+    generator: &str,
+    multiplier: &str,
+    nvidia_arch: impl FnOnce() -> Option<String>,
+) -> DlssFg {
+    if !streamline_present
+        || !matches!(generator, DEFAULT | "dlss")
+        || !matches!(multiplier, "2x" | "3x" | "4x")
+    {
+        return DlssFg::NoPlugin;
+    }
+    match nvidia_arch().as_deref() {
+        Some("turing" | "ampere") if launch.dlss_int8 != "off" => DlssFg::Int8,
+        Some("turing" | "ampere") if launch.use_mfg_unlocker => DlssFg::Unlocker,
+        Some("ada") if multiplier != "2x" && launch.use_mfg_unlocker => DlssFg::Unlocker,
+        _ => DlssFg::NoPlugin,
+    }
+}
+
 pub(super) fn resolve_mfg_unlocker(
     root: &Path,
     game_dir: &Path,
     launch: &config::LaunchOptions,
-    streamline_present: bool,
+    runtime: DlssFg,
 ) -> Result<Option<PathBuf>> {
-    if !launch.use_mfg_unlocker || !streamline_present {
+    if runtime != DlssFg::Unlocker {
         return Ok(None);
     }
     if !launch.mfg_unlocker.as_os_str().is_empty() {
