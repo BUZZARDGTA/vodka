@@ -659,8 +659,7 @@ static SINGLES_PEAK: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32
 static SINGLES_PEAK_EIGHTH: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
 /// The lifetime peak of single slots in use, and the capacity per heap.
-#[cfg(any(feature = "diagnostics", test))]
-fn singles_peak() -> (u32, u32) {
+pub(crate) fn singles_peak() -> (u32, u32) {
     (SINGLES_PEAK.load(std::sync::atomic::Ordering::Relaxed), SINGLES)
 }
 

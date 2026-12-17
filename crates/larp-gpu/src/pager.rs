@@ -1903,6 +1903,10 @@ fn title_use() -> (u64, u64) {
     unsafe { ((t.used as *const u64).read_volatile(), (t.budget as *const u64).read_volatile()) }
 }
 
+pub(crate) fn total_refusals() -> u64 {
+    REFUSED_FOR_BUDGET.load(Relaxed).saturating_add(REFUSED_FOR_SPACE.load(Relaxed))
+}
+
 /// Cumulative budget and space refusals, pool use and budget in bytes. `None`
 /// before the arena is open (the title's counters are not known yet).
 pub(crate) fn pressure_sample() -> Option<(u64, u64, u64, u64)> {

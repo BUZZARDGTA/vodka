@@ -406,6 +406,9 @@ pub(crate) fn load() {
     if MANIFEST.set(loaded).is_err() {
         return;
     }
+    if super::evidence::session().is_some() && found == "current" {
+        let _ = ORIGINAL_ENTRIES.set(count);
+    }
     let ms = began.elapsed().as_millis() as u64;
     if count > 0 {
         tracing::info!(
@@ -467,6 +470,14 @@ fn active() -> Option<&'static Loaded> {
     MANIFEST.get().filter(|loaded| {
         loaded.generation == larp_shader::emit::settings_generation() && crate::shader_cache::warm_index_allowed()
     })
+}
+
+// Never count entries built or published during this run as warm reuse.
+static ORIGINAL_ENTRIES: OnceLock<usize> = OnceLock::new();
+
+pub(super) fn original_entries() -> Option<usize> {
+    active()?;
+    ORIGINAL_ENTRIES.get().copied()
 }
 
 /// The mode of a loaded manifest; [`Mode::Off`] without one.

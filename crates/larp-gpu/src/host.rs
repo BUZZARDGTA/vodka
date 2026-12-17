@@ -1800,7 +1800,10 @@ fn card_clock_enabled() -> bool {
     static FORCE: OnceLock<bool> = OnceLock::new();
     // The automatic advisor also consumes GPU busy samples without F9 open.
     cfg!(feature = "diagnostics")
-        || *FORCE.get_or_init(|| std::env::var("LARP_CARD_CLOCK").is_ok_and(|v| v.trim() == "1"))
+        || *FORCE.get_or_init(|| {
+            crate::pipeline::evidence::session().is_some()
+                || std::env::var("LARP_CARD_CLOCK").is_ok_and(|v| v.trim() == "1")
+        })
         || crate::overlay::advisor::mode() != crate::overlay::advisor::Mode::Off
         || crate::overlay::shown()
 }
@@ -2146,6 +2149,17 @@ fn vkd3d_reports_faults() -> Option<String> {
 // Retain the first initialization failure. Optional consumers may decline
 // GPU work, but the title cannot run its mandatory texture readbacks.
 static HOST: OnceLock<Result<Host, String>> = OnceLock::new();
+
+// Preserve the labels from the original DXGI selection. Do not create a
+// device or repeat a driver query when the collector asks for its identity.
+static EVIDENCE_DEVICE: OnceLock<(String, String, u64, HostUse)> = OnceLock::new();
+
+pub(crate) fn evidence_device(requested: Option<u32>) -> Option<(String, String, u64, u32)> {
+    HOST.get()?.as_ref().ok()?;
+    let (name, driver, vram, usage) = EVIDENCE_DEVICE.get()?;
+    let backend = crate::dlss::evidence_upscaler(requested, *usage == HostUse::ShaderPreparation);
+    Some((name.clone(), driver.clone(), *vram, backend))
+}
 
 #[cfg(test)]
 pub(crate) fn hardware_host_attempted() -> bool {
@@ -2736,6 +2750,10 @@ fn create(usage: HostUse) -> Result<Host, DeviceFailure> {
             rdna2 = policy.family == crate::vendor::GpuFamily::Rdna2,
             "host device: selected hardware adapter"
         );
+        if crate::pipeline::evidence::session().is_some() && umd.is_some_and(|v| v != 0) {
+            let name = description.split('\0').next().unwrap_or_default().trim().to_owned();
+            let _ = EVIDENCE_DEVICE.set((name, driver_umd, (desc.DedicatedVideoMemory >> 20) as u64, usage));
+        }
         if let Some(max) = wave {
             tracing::info!(min = o1.WaveLaneCountMin, max, "host device: wave lanes");
         }
@@ -17749,6 +17767,13 @@ struct Meter {
     plots: Plots,
 }
 
+#[inline]
+pub(crate) fn evidence_sample(frames: u32, draws: u64, dropped: u64, indirect: u64, gpu_percent: f64) {
+    if let Some(session) = crate::pipeline::evidence::session() {
+        session.sample(frames, draws, dropped, indirect, gpu_percent);
+    }
+}
+
 impl Meter {
     fn new() -> Self {
         let now = std::time::Instant::now();
@@ -17879,10 +17904,12 @@ impl Meter {
             return;
         }
         let drawn = crate::draw::drawn();
-        let frames = f64::from(self.frames);
+        let interval_frames = self.frames;
+        let interval_draws = drawn - self.drawn;
+        let frames = f64::from(interval_frames);
         let fps = frames / elapsed.as_secs_f64();
         let ms = elapsed.as_secs_f64() * 1000.0 / frames;
-        let draws = (drawn - self.drawn) as f64 / frames;
+        let draws = interval_draws as f64 / frames;
         (self.since, self.frames, self.drawn) = (std::time::Instant::now(), 0, drawn);
         // Of a frame, ms preparing submissions and ms waiting for the GPU.
         let [cpu, gpu] = [0, 1].map(|i| {
@@ -18005,7 +18032,9 @@ impl Meter {
         crate::skinstat::line(frames);
         #[cfg(feature = "diagnostics")]
         crate::nullviews::line(frames);
-        crate::overlay::perf::second(card_clock_line(frames, ms), copy_mb);
+        let gpu_percent = card_clock_line(frames, ms);
+        evidence_sample(interval_frames, interval_draws, dropped_count, indirect_count, gpu_percent);
+        crate::overlay::perf::second(gpu_percent, copy_mb);
         crate::hostmem::second();
         crate::heaps::second();
         crate::heapfeed::line(frames);

@@ -23,12 +23,13 @@ struct Bridge {
     prepare: fn() -> (bool, u64),
 }
 
-// Replace this body when the GPU observer lands. Registration must precede
-// the first lookup. No guessed hardware, profile hits or missing counters.
 fn gpu_bridge() -> Result<Bridge> {
-    // use larp_gpu::pipeline::{install_evidence, evidence_device, evidence_prepare};
-    // Ok(Bridge { install: install_evidence, device: evidence_device, prepare: evidence_prepare })
-    bail!("runtime evidence requires the GPU evidence observer")
+    use larp_gpu::pipeline::{evidence_device, evidence_prepare, install_evidence};
+    Ok(Bridge {
+        install: install_evidence,
+        device: evidence_device,
+        prepare: evidence_prepare,
+    })
 }
 
 fn quote(value: &str) -> String {
@@ -647,6 +648,7 @@ mod tests {
                 bridge: Bridge {
                     install: |observer, force| {
                         assert!(force);
+                        (gpu_bridge().unwrap().install)(observer, force);
                         observer("render phases", &[("order_violations", 7)]);
                         observer("startup", READY);
                     },
@@ -660,7 +662,9 @@ mod tests {
             launch.install(false).unwrap();
             launch.device_ready().unwrap();
             startup_output(1920, 1080);
-            observe("end", &[]);
+            larp_gpu::dlss::nr::clean_exit(1);
+            assert!(!PLAY.get().unwrap().lock().unwrap().ended);
+            larp_gpu::dlss::nr::clean_exit(0);
             assert!(PLAY.get().unwrap().lock().unwrap().ended);
             end();
             return;

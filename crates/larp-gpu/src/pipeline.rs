@@ -811,6 +811,9 @@ pub fn shader_for_preparation(
         Ok(host) => (host, false),
         Err(e) => (untranslated(container, hash, None, None).ok_or(e)?.host, true),
     };
+    if let Some(session) = evidence::session() && !without {
+        session.prepared_shader(container, &host);
+    }
     if let Some(stage) = crate::shader_replace::stage_name(host.stage) {
         replace(container, hash, stage, &mut host, without)?;
     }
@@ -1405,6 +1408,8 @@ static FUNCTIONS: Table<24> = {
 };
 
 mod blobs;
+pub(crate) mod evidence;
+pub use evidence::{evidence_device, evidence_prepare, install_evidence};
 mod created;
 pub(crate) mod host;
 pub(crate) mod samplers;
