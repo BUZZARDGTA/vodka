@@ -280,7 +280,9 @@ pub fn run(
     // Which processors title threads run on, before anything starts one.
     larp_hle::modules::placement::start();
     // The settings file before the hooks that read it.
-    larp_hle::settings::load(larp_hle::runtime::title().settings_file());
+    let settings = larp_hle::runtime::title().settings_file();
+    let evidence = crate::evidence::begin(&settings, false)?;
+    larp_hle::settings::load(settings);
     larp_loader::report_crashes();
     if std::env::var_os("LARP_PARACHUTE_GUARD").is_some_and(|value| value == "1") {
         if larp_loader::enable_parachute_guard(&hash, image.base()) {
@@ -326,6 +328,9 @@ pub fn run(
     // textures, including the first water readback. Stop before spawn_main
     // with the original initialization error instead of aborting there.
     larp_gpu::require_gameplay_device().map_err(anyhow::Error::msg)?;
+    if let Some(launch) = evidence {
+        launch.device_ready()?;
+    }
     crate::translate::activate_startup_journal(temp.with_file_name("crashes.log"))?;
     apply_denoiser_patches(&hash, image.base(), rr_at_start);
     crate::hooks::view_pool_free(&hash, image.base());
@@ -365,6 +370,9 @@ pub fn run(
     // the loader's atexit handler ends the other threads.
     larp_hle::modules::lifecycle::drain_saves();
     larp_gpu::dlss::nr::clean_exit(code);
+    if code == 0 {
+        crate::evidence::end();
+    }
     println!("title exited with {code}");
     Ok(())
 }

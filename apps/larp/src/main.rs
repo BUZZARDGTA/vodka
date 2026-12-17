@@ -6,6 +6,7 @@
 mod agility;
 mod census;
 mod copyback;
+mod evidence;
 mod first_person_fov;
 mod heap_events;
 mod hooks;
@@ -207,6 +208,9 @@ enum Command {
     /// using the exact same host device limits and cache key as `larp run`.
     PrepareShaders {
         paths: Vec<PathBuf>,
+        /// Match the console selected for gameplay.
+        #[arg(long, value_enum, default_value_t = Console::SeriesX)]
+        console: Console,
         /// Also warm host D3D12 pipelines for each translated shader (alias for full).
         #[arg(long, conflicts_with = "prepare_mode")]
         pipelines: bool,
@@ -370,6 +374,7 @@ fn main() -> Result<()> {
         Command::ShaderKey { diff, require_equal } => shader_manifest::key(diff, require_equal),
         Command::PrepareShaders {
             paths,
+            console,
             pipelines,
             prepare_mode,
             jobs,
@@ -378,6 +383,9 @@ fn main() -> Result<()> {
             // Include the faulting module in the launcher's current-run diagnostics.
             larp_loader::report_unhandled_crashes();
             let mode = prepare_mode.unwrap_or(if pipelines { PrepareMode::Full } else { PrepareMode::Fast });
+            if matches!(console, Console::SeriesS) {
+                larp_gpu::console::set(larp_gpu::console::Console::SeriesS);
+            }
             translate::prepare_shaders(paths, mode, jobs)
         }
         Command::Run {

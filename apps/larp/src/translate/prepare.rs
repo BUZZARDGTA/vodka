@@ -441,7 +441,13 @@ pub fn prepare_shaders(paths: Vec<PathBuf>, mode: PrepareMode, jobs: Option<usiz
     let pipelines = mode != PrepareMode::Fast;
     let paths = crate::default_paths(paths)?;
     let cfg = larp_core::Config::load()?;
-    larp_hle::settings::prepare_screen_effects(&settings_path(&cfg, &paths));
+    let settings = settings_path(&cfg, &paths);
+    let evidence = if mode == PrepareMode::Full {
+        crate::evidence::begin(&settings, true)?
+    } else {
+        None
+    };
+    larp_hle::settings::prepare_screen_effects(&settings);
     let cache_dir = cfg.cache_subdir("shaders")?;
     d3d12x::use_shader_cache(cache_dir.clone());
     d3d12x::shader_replace::open().map_err(anyhow::Error::msg)?;
@@ -571,9 +577,14 @@ pub fn prepare_shaders(paths: Vec<PathBuf>, mode: PrepareMode, jobs: Option<usiz
     })?;
 
     let canaries = drain_canaries(larp_gpu::shader_cache::finish_canaries);
+    let failures = larp_gpu::shader_cache::store_failures().saturating_sub(failures_before);
     if total == 0 {
         canaries?;
         println!("prepared     0/0 shaders (no shader containers found)");
+        if let Some(launch) = evidence {
+            check_cache_writes(failures)?;
+            launch.finish_full(0, 0, failures)?;
+        }
         return Ok(());
     }
     let s = stats.into_inner().unwrap();
@@ -617,13 +628,16 @@ pub fn prepare_shaders(paths: Vec<PathBuf>, mode: PrepareMode, jobs: Option<usiz
     }
     // A usable shader in this process is not a warm entry for the next
     // launch. Finish all work and preserve the summary before failing.
-    let failures = larp_gpu::shader_cache::store_failures().saturating_sub(failures_before);
     let cache_result = check_cache_writes(failures);
     if let Some(journal) = journal {
         journal.finish()?;
     }
     canaries?;
-    cache_result
+    cache_result?;
+    if let Some(launch) = evidence {
+        launch.finish_full(s.pipelines, s.done - s.skipped, failures)?;
+    }
+    Ok(())
 }
 
 fn drain_canaries(finish: impl FnOnce() -> Result<usize, String>) -> Result<()> {

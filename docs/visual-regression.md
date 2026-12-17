@@ -211,7 +211,7 @@ data. Do not sample the world clock, weather simulation or changing render size.
 
 | v1 settings field | Source and wire value |
 | --- | --- |
-| width, height | LARP_RESOLUTION or resolution in settings.ini, then the resolved startup output size. Emit integer pixels before upscaling. |
+| width, height | Use LARP_RESOLUTION when valid, otherwise use the resolved startup output size. Emit integer pixels before upscaling. |
 | internalScale | Resolve upscalerScale from LARP_UPSCALER_SCALE (raw f64), then upscaler_mode in settings.ini, then dlss::default_scale(profile). Use the resolved ratio before tile rounding. Emit round(100 * ratio). Quality is 2/3 (0.6666666666666666), encoded as 67. Performance is 0.5, encoded as 50. |
 | quality | Match that same ratio to the lowercase upscaler_mode choice in larp-game settings.rs before rounding. Emit "custom" for an unmatched ratio. A raw 0.67 cannot claim "quality". |
 | preset | Use the graphics_quality_preset choice in settings.ini as a decimal string ("0" through "3"), or "default" for no override. |
