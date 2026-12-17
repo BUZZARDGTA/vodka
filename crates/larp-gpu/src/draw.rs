@@ -676,7 +676,7 @@ pub(crate) struct State {
     staged_memo: StagedMemo,
     transient_tables: TransientTableCache,
     /// Root UAVs bound as one-view tables in this list: (title heap, title
-    /// address; 0 for none, 0) → dynamic slot, and the host copy the slot
+    /// address; 0 for none, 0) -> dynamic slot, and the host copy the slot
     /// shows: later draws of the list bring that one up to date, whatever
     /// copy the address would find by then (`shadow.rs` `tails`).
     root_uav_slots: crate::host::FastMap<(usize, u64, u64), RootSlot>,
@@ -3074,7 +3074,12 @@ struct CompactStanding {
 }
 
 impl CompactStanding {
-    fn save(&mut self, b: &Built) {
+    fn save(&mut self, b: &Built, null: u32) {
+        // restore_into reconstructs every slot omitted from the compact copy.
+        debug_assert!((0..b.words.len()).all(|k| {
+            (b.words[k] == null && b.at[k] == 0)
+                || b.entries.iter().any(|&e| (e & crate::tablefill::INDEX) as usize == k)
+        }));
         (self.part, self.list, self.live, self.heap) = (b.part, b.list, b.live, b.heap);
         (self.counts, self.count, self.layout, self.revision) = (b.counts, b.count, b.layout, b.revision);
         (self.owed, self.lasts_mask, self.chunk, self.offset) = (b.owed, b.lasts_mask, b.chunk, b.offset);
@@ -3245,7 +3250,7 @@ impl TransientTableCache {
                 && words.iter().zip(records).all(|(a, b)| records_eq_nonzero(a, b))
         };
         match &mut self.storage {
-            TransientStorage::Compact(sets) => sets[index].find(self.generation, hash, |b| {
+            TransientStorage::Compact(sets) => sets.get_mut(index)?.find(self.generation, hash, |b| {
                 let n = usize::from(b.len);
                 b.layout == layout && b.count == count && matches(&b.entries[..n], &b.records[..n])
             }).map(TransientHit::Compact),
@@ -3261,12 +3266,18 @@ impl TransientTableCache {
         }
         let index = hash as usize & (TRANSIENT_SETS - 1);
         match &mut self.storage {
-            TransientStorage::Compact(sets) => sets[index].replace(self.generation, hash).save(built),
+            TransientStorage::Compact(sets) => {
+                if let Some(slot) = sets.get_mut(index) {
+                    slot.replace(self.generation, hash).save(built, null);
+                }
+            }
             TransientStorage::Legacy(sets) => {
                 if sets.is_empty() {
                     sets.resize_with(TRANSIENT_SETS, TransientSet::default);
                 }
-                sets[index].replace(self.generation, hash).copy_standing(built);
+                if let Some(slot) = sets.get_mut(index) {
+                    slot.replace(self.generation, hash).copy_standing(built);
+                }
             }
         }
     }
@@ -3750,9 +3761,9 @@ const LIST_MOST: u32 = 1 << 14;
 
 /// How many of the entries of `table`, a handle that lies in `heap`
 /// ([`crate::descriptor::Heap::index`]), lie in the heap: the first so
-/// many. Entry k, at `table` + 32·k, is at or past the heap's start as
+/// many. Entry k, at `table` + 32*k, is at or past the heap's start as
 /// `table` is, so it lies in the heap exactly when it is below the heap's
-/// end ([`crate::descriptor::Heap::end`]): when k < ceil((end − table) / 32).
+/// end ([`crate::descriptor::Heap::end`]): when k < ceil((end - table) / 32).
 /// Found once for a table, so that no entry's test divides; past these, an
 /// entry has no record (`State::list_entry` names the null slot).
 fn entries_in(heap: &crate::descriptor::Heap, table: u64) -> u32 {
@@ -5926,7 +5937,8 @@ impl State {
             at.built.prior |= at.built.made;
             // A ring refill can overwrite a table still bound through any
             // other slot, including the other graphics/compute root set.
-            self.staged_memo.invalidate();
+            // StagedMemo is keyed by record and carried words within its
+            // scope, so its answers are independent of the ring address.
             let cache = &mut self.promoted_stage_cache;
             cache.transient_fill_gen = cache.transient_fill_gen.wrapping_add(1);
             if cache.transient_fill_gen == 0 {
@@ -6755,7 +6767,7 @@ impl State {
             self.keep_unk(list, self.host_pipeline, p.pso_unk.as_ref());
         }
         // Hoist per-draw invariant view-heap, live-serial, and epoch setup once
-        // across all stages (VS/MS + PS) instead of repeating it 2–3× per draw.
+        // across all stages (VS/MS + PS) instead of repeating it 2-3 times per draw.
         let (mut any_lists, mut any_promoted_srvs, mut any_promoted_views, mut any_promoted_cbvs) =
             (false, false, false, false);
         for s in &p.stages {
@@ -10198,15 +10210,15 @@ impl State {
             inc_promoted_table_srv(if is_raw_srv { 2 } else { 4 });
             return Some((e.slot, if is_raw_view { e.bias() } else { 0 }));
         }
-        // Fast path 2: staged descriptor in `HostHeap` (`stage::quick` 1-load check).
+        // Fast path 2: reuse a named slot and its metadata from one snapshot.
         if let Some((base, slots)) = staged_here
-            && let Some(q) = stage::quick(&r)
+            && let Some(q) = stage::quick_meta(&r)
             && let Some(n) = stage::numbered_in(base, slots, q.index)
             && self.seen.named.test(n)
             && self.seen.ready(list, n, kind, q.texture).is_some()
         {
-            let actual = host.slot_shape(q.index);
-            let shift = host.slot_shift(q.index);
+            let actual = q.shape;
+            let shift = q.shift;
             self.staged_memo.insert(&r, q.index, q.texture, actual, shift);
             if actual == base_shape {
                 let bias = if is_raw_view { u32::from(shift) } else { 0 };
@@ -11356,6 +11368,7 @@ impl State {
             && let Some((base, slots)) = staged_here
             && let Some(n) = stage::numbered_in(base, slots, word)
         {
+            debug_assert!(!q.carried || !q.texture, "only buffer slots are carried directly");
             if self.seen.named.test(n)
                 && let Some(lasts) = self.seen.ready(list, n, kind, q.texture)
             {
@@ -11528,7 +11541,7 @@ impl State {
     ///
     /// A staged slot the list named already whose view the list made
     /// readable with nothing left to do ([`Seen`]) is named with no more
-    /// work via the live list's memo or `crate::descriptor::stage::quick`.
+    /// work via the live list's memo or `crate::descriptor::stage::quick_meta`.
     /// Otherwise the view is taken
     /// (found, or made now; nothing is held for it, [`State::live`]) and
     /// made readable.
@@ -11598,18 +11611,15 @@ impl State {
         }
         if let Some((base, slots)) = staged_here
             && let Some(r) = &record
-            && let Some(q) = stage::quick(r)
+            && let Some(q) = stage::quick_meta(r)
             && let Some(n) = stage::numbered_in(base, slots, q.index)
             && self.seen.named.test(n)
         {
             let ready = self.seen.ready(list, n, kind, q.texture);
             if ready.is_some() || !read {
-                // A diagnostic note prevents made_ready. Do not memoize
-                // an unread quick answer that might still carry such a note.
+                // Keep the diagnostic readiness check before memoizing.
                 if self.staged_memo.enabled && (!cfg!(feature = "diagnostics") || ready.is_some()) {
-                    self.staged_memo.insert(
-                        r, q.index, q.texture, host.slot_shape(q.index), host.slot_shift(q.index),
-                    );
+                    self.staged_memo.insert(r, q.index, q.texture, q.shape, q.shift);
                 }
                 #[cfg(feature = "diagnostics")]
                 self.repeat_checked(list, r, read && !q.texture);
@@ -14186,7 +14196,7 @@ mod tests {
     }
 
     #[test]
-    fn staged_memo_resets_on_fill_rollback_and_list_release() {
+    fn staged_memo_survives_transient_fill_but_resets_on_invalidation() {
         let mut state = State::default();
         state.staged_memo.enabled = true;
         let mut seen = Seen::default();
@@ -14195,10 +14205,15 @@ mod tests {
         let mut hit = |s: &mut State| {
             s.staged_memo.repeat(&r, (10, 1), &mut seen, false, None, |_, _, _| None).is_some()
         };
+        state.staged_memo.insert(&r, 10, false, 0, 0);
+        assert!(hit(&mut state));
+        state.set_table_noted(false, 0, 0x1000, Some(1));
+        assert!(hit(&mut state));
+
         let resets: [fn(&mut State); 4] = [
             State::tables_done,
             State::clear,
-            |s| s.set_table_noted(false, 0, 0x1000, Some(1)),
+            State::invalidate_bundle_views,
             |s| { assert!(s.try_table_slots(|_| None).is_none()); },
         ];
         for reset in resets {
