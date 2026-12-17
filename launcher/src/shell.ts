@@ -75,7 +75,61 @@ const pages: Record<Tab, { label: string; icon: string; page: Page }> = {
 }
 
 const app = document.querySelector<HTMLDivElement>('#app')!
-let brandAnimated = false
+let splashStartedAt: number | null = null
+let splashDismissRequested = false
+let splashDismissed = false
+
+function dismissSplashNow(): void {
+  if (splashDismissed) return
+  splashDismissed = true
+  const splash = el('boot-splash')
+  if (!splash) return
+  if (window.matchMedia?.('(prefers-reduced-motion: reduce)').matches) {
+    splash.remove()
+    return
+  }
+  splash.classList.add('is-leaving')
+  const cleanup = () => splash.remove()
+  splash.addEventListener('transitionend', cleanup, { once: true })
+  window.setTimeout(cleanup, 360)
+}
+
+function scheduleSplashDismiss(): void {
+  if (!splashDismissRequested || splashDismissed) return
+  if (window.matchMedia?.('(prefers-reduced-motion: reduce)').matches) {
+    dismissSplashNow()
+    return
+  }
+  if (splashStartedAt === null) return
+  // Let Dawn complete its 80ms delay + 483ms animation + ~220ms hold before dissolving.
+  const remaining = Math.max(0, 780 - (performance.now() - splashStartedAt))
+  window.setTimeout(dismissSplashNow, remaining)
+}
+
+function startBootSplash(): void {
+  const splash = el('boot-splash')
+  if (!splash || splashDismissed || splashStartedAt !== null) return
+  if (window.matchMedia?.('(prefers-reduced-motion: reduce)').matches) {
+    splashStartedAt = performance.now()
+    scheduleSplashDismiss()
+    return
+  }
+  const begin = () => {
+    if (splashDismissed || splashStartedAt !== null) return
+    splash.classList.add('is-playing')
+    splashStartedAt = performance.now()
+    scheduleSplashDismiss()
+    window.setTimeout(dismissSplashNow, 2500)
+  }
+  const kick = () => requestAnimationFrame(() => requestAnimationFrame(begin))
+  if (document.visibilityState === 'hidden') {
+    document.addEventListener('visibilitychange', () => {
+      if (document.visibilityState !== 'hidden') kick()
+    }, { once: true })
+  } else {
+    kick()
+  }
+}
 
 function getPageTitleHtml(): string {
   return esc(state.tab === 'Play' ? playHeading()[0] : t(state.tab))
@@ -816,7 +870,7 @@ function mountShell(): void {
   state.tab = normalizeTab(state.tab)
   window.addEventListener('resize', positionMarks)
   void document.fonts.ready.then(positionMarks)
-  const brandMark = `<svg class="brand-mark${brandAnimated ? '' : ' is-pending'}" xmlns="http://www.w3.org/2000/svg" viewBox="588 545 360 363" width="40" height="40" aria-hidden="true" data-tauri-drag-region><g class="mark" fill="var(--accent, #ff7412)"><mask id="dawn-brand-cut" maskUnits="userSpaceOnUse" x="588" y="545" width="360" height="363"><rect x="588" y="545" width="360" height="363" fill="white"/><path fill="black" class="dawn-feather" d="M622 644Q615 621 636 621H690Q708 621 715 640L766 780L825 655Q852 585 916 612Q929 619 922 632Q858 618 835 671Q882 637 907 666Q868 655 814 716Q865 681 893 696Q853 696 798 766Q830 734 875 732L818 841Q807 861 790 861H749Q721 861 708 831Z"/><path fill="black" class="dawn-water" d="M578 912H958V919H578ZM578 912H583V926H578ZM953 912H958V926H953ZM578 926H958V933.5H578ZM578 926H583V940H578ZM953 926H958V940H953Z"/></mask><path mask="url(#dawn-brand-cut)" class="dawn-sky" d="M588 630Q588 545 673 545H863Q948 545 948 630V823Q948 908 863 908H673Q588 908 588 823Z"/></g></svg>`
+  const brandMark = `<svg class="brand-mark" xmlns="http://www.w3.org/2000/svg" viewBox="588 545 360 363" width="40" height="40" aria-hidden="true" data-tauri-drag-region><g class="mark" fill="var(--accent, #ff7412)"><mask id="dawn-brand-cut" maskUnits="userSpaceOnUse" x="588" y="545" width="360" height="363"><rect x="588" y="545" width="360" height="363" fill="white"/><path fill="black" class="ink" d="M622 644Q615 621 636 621H690Q708 621 715 640L766 780L825 655Q852 585 916 612Q929 619 922 632Q858 618 835 671Q882 637 907 666Q868 655 814 716Q865 681 893 696Q853 696 798 766Q830 734 875 732L818 841Q807 861 790 861H749Q721 861 708 831Z"/></mask><path mask="url(#dawn-brand-cut)" d="M588 630Q588 545 673 545H863Q948 545 948 630V823Q948 908 863 908H673Q588 908 588 823Z"/></g></svg>`
   app.innerHTML = `
     <div class="app-frame" id="app-frame">
       <div class="titlebar" data-tauri-drag-region>
@@ -902,26 +956,9 @@ function mountShell(): void {
 }
 
 function playBrandIntro(): void {
-  if (brandAnimated) return
-  brandAnimated = true
-  const schedule = () => {
-    const mark = document.querySelector<SVGSVGElement>('.brand .brand-mark')
-    if (!mark) return
-    mark.classList.remove('is-pending')
-    if (window.matchMedia?.('(prefers-reduced-motion: reduce)').matches) return
-    mark.classList.add('is-intro')
-    const done = () => mark.classList.remove('is-intro')
-    mark.querySelector('.dawn-sky')?.addEventListener('animationend', done, { once: true })
-    window.setTimeout(done, 1200)
-  }
-  const kick = () => requestAnimationFrame(() => requestAnimationFrame(schedule))
-  if (document.visibilityState === 'hidden') {
-    document.addEventListener('visibilitychange', () => {
-      if (document.visibilityState !== 'hidden') kick()
-    }, { once: true })
-  } else {
-    kick()
-  }
+  splashDismissRequested = true
+  startBootSplash()
+  scheduleSplashDismiss()
 }
 
 async function changeLanguage(value: string): Promise<void> {
@@ -970,6 +1007,7 @@ export {
   runAction,
   selectTab,
   setPaletteOpen,
+  startBootSplash,
   syncWindowMaxState,
   updateChrome,
   updatePaletteTrigger,
