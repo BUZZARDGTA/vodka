@@ -49,6 +49,9 @@ pub(crate) struct HostHeap {
     /// Cleared to 0 under `made` lock before mutating a slot and stored with
     /// `Release` only after the D3D12 descriptor and `kept` state are committed.
     made_ready: Box<[std::sync::atomic::AtomicU64]>,
+    // A hold can preserve made_ready but still require record_as_made on
+    // the next write. Revoked before every locked judgement of the slot.
+    write_ready: Box<[WriteReady]>,
     /// RAM copy of the write-combined strides and membership of the buffer set.
     mirror: Option<Box<crate::renderopt::Mirror>>,
     /// Sampler keys published only after the corresponding host slot is made.
@@ -100,6 +103,36 @@ pub(crate) struct HostHeap {
 /// and no record of another kind can: their generations carry the kind's
 /// bits), and not 0, which is a slot that shows nothing.
 const REMADE_AWAY: u64 = u32::MAX as u64;
+
+#[derive(Default)]
+struct WriteReady(std::sync::atomic::AtomicU64);
+
+impl WriteReady {
+    #[inline]
+    fn revoke(&self) {
+        // Paired RMWs order a copy against a maker that might otherwise
+        // read the previous record, stall, then replace a skipped write.
+        self.0.swap(0, std::sync::atomic::Ordering::AcqRel);
+    }
+
+    #[inline]
+    fn publish(&self, key: u64) {
+        self.0.store(key, std::sync::atomic::Ordering::Release);
+    }
+
+    #[inline]
+    fn matches(&self, ready: &std::sync::atomic::AtomicU64, [tag, i, generation]: [u32; 3]) -> bool {
+        use std::sync::atomic::Ordering::{AcqRel, Acquire, Relaxed};
+        let key = u64::from(generation) << 32 | u64::from(i);
+        // If the CAS comes first, the maker acquires our completed record
+        // before reading it. Otherwise we miss unless the maker published
+        // this very key again, after all slot and hold updates. No resource
+        // pointer escapes this check. A later revoke owns the next change.
+        tag == VIEW_TAG && key != 0 && ready.load(Acquire) == key
+            && self.0.compare_exchange(key, key, AcqRel, Relaxed).is_ok()
+            && super::view_alive(i, generation)
+    }
+}
 
 /// Who makes a title slot's host slot ([`HostHeap::mirror_by`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -863,6 +896,11 @@ impl HostHeap {
             heap_view: Default::default(),
             made: crate::renderopt::Made::new(count as usize),
             made_ready: (0..count).map(|_| std::sync::atomic::AtomicU64::new(0)).collect(),
+            write_ready: if super::fast_write_enabled() {
+                (0..count).map(|_| WriteReady::default()).collect()
+            } else {
+                Box::default()
+            },
             mirror: (!sampler).then(|| {
                 let words = if strides.is_some() {
                     count.min(larp_shader::emit::SLOT_STRIDES_COUNT) as usize
@@ -1838,6 +1876,7 @@ impl HostHeap {
     /// make_null clears the shift and retires the old resource via keep.
     /// note_buffer also invalidates the stride and the cached buffer picks.
     fn clear_stale(&self, made: &mut crate::renderopt::MadeSlot<'_>, index: u32) {
+        self.revoke_write(index);
         let old_key = made.get();
         made.set(0);
         self.made_ready[index as usize].store(0, std::sync::atomic::Ordering::Release);
@@ -1874,7 +1913,15 @@ impl HostHeap {
                 self.made.lock(index)
             }
         };
+        self.revoke_write(index);
         f()
+    }
+
+    #[inline]
+    fn revoke_write(&self, index: u32) {
+        if let Some(slot) = self.write_ready.get(index as usize) {
+            slot.revoke();
+        }
     }
 
     /// Resets host slot `index` to a neutral 2D texture or a matching null view.
@@ -1883,6 +1930,7 @@ impl HostHeap {
         if key == 0 {
             return;
         }
+        self.revoke_write(index);
         made.set(0);
         if let Some(slot) = self.made_ready.get(index as usize) {
             slot.store(0, std::sync::atomic::Ordering::Release);
@@ -2586,7 +2634,7 @@ impl HostHeap {
     pub(super) fn remake(&self, index: u32, handle: u64, by: By, batch: Option<&mut RemakeBatch>) {
         #[cfg(feature = "diagnostics")]
         super::RECORDS[super::REMADE].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let _ = self.make_from(index, handle, by, true, batch);
+        let _ = self.make_from(index, handle, by, true, batch, None);
     }
 
     /// [`HostHeap::mirror_by`] for a draw (`for_draw`), else as at the
@@ -2600,13 +2648,17 @@ impl HostHeap {
     /// views are made only for draws ([`By::Draw`] and [`By::HeapPass`]),
     /// which also copy their data: a host copy is made on first use.
     pub(crate) fn mirror_by(&self, index: u32, handle: u64, by: By) -> Option<View> {
-        self.make_from(index, handle, by, false, None).recorded_view()
+        self.make_from(index, handle, by, false, None, None).recorded_view()
+    }
+
+    pub(super) fn mirror_copy(&self, index: u32, handle: u64, copied: Option<[u32; 3]>) {
+        let _ = self.make_from(index, handle, By::Write, false, None, copied);
     }
 
     /// Report the hold under the same slot lock that judged the record.
     /// A second check after unlocking could race the return to the pool.
     pub(crate) fn mirror_for_heap_pass(&self, index: u32, handle: u64) -> Mirrored {
-        self.make_from(index, handle, By::HeapPass, false, None)
+        self.make_from(index, handle, By::HeapPass, false, None, None)
     }
 
     /// [`HostHeap::mirror_by`]; `again`: the record is taken for changed
@@ -2624,7 +2676,10 @@ impl HostHeap {
     /// another texture now (kept on it by a hold, `crate::texevents::hold`):
     /// any making of the record makes the slot, and a record of no view
     /// makes it null.
-    fn make_from(&self, index: u32, handle: u64, by: By, again: bool, batch: Option<&mut RemakeBatch>) -> Mirrored {
+    fn make_from(
+        &self, index: u32, handle: u64, by: By, again: bool,
+        batch: Option<&mut RemakeBatch>, copied: Option<[u32; 3]>,
+    ) -> Mirrored {
         let _zone = larp_tracy::zone_fine!("views: mirror a title slot");
         let for_draw = matches!(by, By::Draw | By::HeapPass);
         // Diagnostics: the title slots device calls write (they must lie
@@ -2649,6 +2704,12 @@ impl HostHeap {
                     "host view heap: a title slot past its end, not made"
                 );
             }
+            return Mirrored::Resolved(None);
+        }
+        let write_ready = self.write_ready.get(index as usize);
+        if by == By::Write && !again && let Some(slot) = write_ready
+            && slot.matches(&self.made_ready[index as usize], copied.unwrap_or_else(|| super::read_record(handle)))
+        {
             return Mirrored::Resolved(None);
         }
         // Original VODKA lock-free fast path for already-published draw slots:
@@ -2684,6 +2745,11 @@ impl HostHeap {
                 self.made.lock(index)
             })
         };
+        // Leave ineligible on every early return, including Keep, Held
+        // and Unchanged. A copied header is never used to make a descriptor.
+        if let Some(slot) = write_ready {
+            slot.revoke();
+        }
         let [tag, i, generation] = super::read_record::<3>(handle);
         // Generations start at 1, so a made slot's key is never 0.
         let key = u64::from(generation) << 32 | u64::from(i);
@@ -2797,6 +2863,9 @@ impl HostHeap {
             // slot for another record is over.
             if !for_draw {
                 crate::texevents::record_as_made(handle);
+                if let Some(slot) = write_ready {
+                    slot.publish(key);
+                }
             }
         } else {
             // A record of `crate::texevents` whose texture's copy may not
@@ -2990,7 +3059,10 @@ impl HostHeap {
             {
                 slot.store(made.get(), std::sync::atomic::Ordering::Release);
             }
-            // The descriptor, its hold and both fast paths are now published.
+            if let Some(slot) = write_ready && matches!(publication, Ok(k) if k != 0 && k != REMADE_AWAY) {
+                slot.publish(key);
+            }
+            // The descriptor, its hold and fast paths are now published.
             // Keep the old reference locally until after unlocking, so neither
             // the retirement queue nor a final COM release blocks this stripe.
             drop(made);
@@ -3446,6 +3518,12 @@ unsafe impl Sync for Shifts<ID3D12Resource> {}
 static SHIFTS_SET: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
 
 impl<B> Shifts<B> {
+    pub(super) fn slot_meta(&self, index: u32) -> (u8, u8) {
+        use std::sync::atomic::Ordering::Relaxed;
+        let i = index as usize;
+        (self.shape.get(i).map_or(0, |v| v.load(Relaxed)), self.held.get(i).map_or(0, |v| v.load(Relaxed)))
+    }
+
     #[cfg(test)]
     pub(super) fn held_for_test(&self, index: u32) -> u8 {
         self.held[index as usize].load(std::sync::atomic::Ordering::Relaxed)
@@ -5537,6 +5615,93 @@ pub(super) fn null_view(at: D3D12_CPU_DESCRIPTOR_HANDLE) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fast_write_rejects_held_released_and_reused_views() {
+        use crate::descriptor::{VIEWS, fast_write_enabled, forget, view_alive};
+        use std::sync::atomic::AtomicU64;
+        if crate::descriptor::stage::tests::run_isolated(
+            "descriptor::host::tests::fast_write_rejects_held_released_and_reused_views",
+        ) {
+            return;
+        }
+        let slot = WriteReady::default();
+        let [i, generation] = VIEWS.lock().unwrap().entry(View::Unordered(100, 200, None));
+        let key = u64::from(generation) << 32 | u64::from(i);
+        let ready = AtomicU64::new(key);
+        let record = [VIEW_TAG, i, generation];
+        assert!(!slot.matches(&ready, record));
+        slot.publish(key);
+        assert_eq!(slot.matches(&ready, record), fast_write_enabled());
+        assert!(!slot.matches(&ready, [0, i, generation]));
+        assert!(!slot.matches(&AtomicU64::new(0), record));
+        // Hold::Keep can leave the old made_ready key intact.
+        slot.revoke();
+        assert!(!slot.matches(&ready, record));
+        slot.publish(key);
+        let start = std::sync::Barrier::new(4);
+        std::thread::scope(|scope| {
+            for _ in 0..3 {
+                scope.spawn(|| {
+                    start.wait();
+                    for _ in 0..10_000 {
+                        let _ = slot.matches(&ready, record);
+                    }
+                    start.wait();
+                    assert!(!slot.matches(&ready, record));
+                    assert!(!view_alive(i, generation));
+                });
+            }
+            start.wait();
+            forget(200);
+            let [new_i, next] = VIEWS.lock().unwrap().entry(View::Shader(300, None));
+            start.wait();
+            assert_eq!(new_i, i);
+            assert_ne!(next, generation);
+            assert_eq!(view_alive(new_i, next), fast_write_enabled());
+            forget(100);
+            assert_eq!(view_alive(new_i, next), fast_write_enabled());
+            forget(300);
+            assert!(!view_alive(new_i, next));
+        });
+        let mut views = VIEWS.lock().unwrap();
+        let [old, v] = views.entry_kept(View::Constant(16, 16), 1);
+        assert_eq!(view_alive(old, v), fast_write_enabled());
+        views.entry_kept(View::Constant(32, 16), 1);
+        assert!(!view_alive(old, v));
+    }
+
+    #[test]
+    fn fast_write_and_locked_maker_cannot_both_miss_each_other() {
+        use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+        let slot = WriteReady::default();
+        let generation = super::super::CONSTANT << super::super::KIND_SHIFT;
+        let key = u64::from(generation) << 32 | 17;
+        let ready = AtomicU64::new(key);
+        let record = AtomicU64::new(0);
+        let observed = AtomicU64::new(0);
+        let step = std::sync::Barrier::new(2);
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                for _ in 0..2000 {
+                    step.wait();
+                    slot.revoke();
+                    observed.store(record.load(Relaxed), Relaxed);
+                    step.wait();
+                }
+            });
+            for _ in 0..2000 {
+                slot.publish(key);
+                record.store(0, Relaxed);
+                step.wait();
+                record.store(key, Relaxed);
+                let skipped = slot.matches(&ready, [VIEW_TAG, 17, generation]);
+                step.wait();
+                assert!(!skipped || observed.load(Relaxed) == key);
+                assert!(!slot.matches(&ready, [VIEW_TAG, 17, generation]));
+            }
+        });
+    }
 
     #[test]
     fn raw_srv_writes_visible_directly_or_publishes_from_shadow() {

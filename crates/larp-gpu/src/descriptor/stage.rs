@@ -1030,7 +1030,11 @@ impl Drop for Kept {
 /// The kept views of table entries, by the entry's index, in pages made at
 /// their first use.
 #[derive(Default)]
+#[repr(align(64))]
 struct Entry {
+    version: AtomicU64,
+    words: AtomicU64,
+    meta: AtomicU32,
     /// The record words it answers and its slot: the generation (with
     /// [`TEXTURE`] for what it views) above, the heap slot below; 0 none.
     key: AtomicU64,
@@ -1048,6 +1052,67 @@ struct Entry {
     /// current generation after a release seen by this page (0 until then).
     generation: AtomicU32,
 }
+const _: () = assert!(std::mem::size_of::<Entry>() == 64);
+const HAS_WHY: u32 = 1 << 16;
+
+#[inline]
+pub(crate) fn quick_meta_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| crate::draw::opt_flag("LARP_STAGE_QUICK_META"))
+}
+
+impl Entry {
+    // Only the kept lock holder can replace a payload. Independent invalidators
+    // (left, forgot, range changes) only revoke the key, never publish a new
+    // payload. They cannot take kept or act as a second seqlock writer.
+    fn publish(&self, view: *mut Kept, words: u64, meta: u32, key: u64) -> u64 {
+        let v = self.version.load(Relaxed);
+        // Permanently fall back on exhaustion rather than admit an ABA.
+        self.version.store(v.saturating_add(1), Relaxed);
+        std::sync::atomic::fence(Release);
+        self.words.store(words, Relaxed);
+        self.meta.store(meta, Relaxed);
+        self.view.store(view, Release);
+        let old = self.key.swap(key, AcqRel);
+        self.version.store(v.saturating_add(2), Release);
+        old
+    }
+
+    fn detach(&self) {
+        // The key was revoked before taking the payload away.
+        if quick_meta_enabled() {
+            self.publish(std::ptr::null_mut(), 0, 0, 0);
+        } else {
+            self.view.store(std::ptr::null_mut(), Release);
+        }
+    }
+
+    // An acquire of the even version bounds all loads below from the past.
+    // Any load seeing a later payload pairs the writer's release fence with
+    // our acquire fence, forcing the final version to see at least its odd
+    // store. A concurrent key-only revocation can only turn a hit into a miss.
+    #[inline]
+    fn snapshot(&self, generation: u32, words: Option<u64>) -> Option<(u64, u32, *const Kept)> {
+        let v = self.version.load(Acquire);
+        if v & 1 != 0 {
+            return None;
+        }
+        let record = self.words.load(Relaxed);
+        let meta = self.meta.load(Relaxed);
+        let view = self.view.load(Relaxed).cast_const();
+        let key = self.key.load(Acquire);
+        let current = self.generation.load(Acquire);
+        std::sync::atomic::fence(Acquire);
+        if self.version.load(Relaxed) != v || !answers(key, generation)
+            || (current != 0 && current != generation)
+            || !words.map_or((record >> 32) as u32 == generation, |w| w == record)
+        {
+            return None;
+        }
+        Some((key, meta, view))
+    }
+}
+
 const PAGE: usize = 1 << 12;
 const PAGES: usize = 1 << 10;
 
@@ -1415,6 +1480,55 @@ pub(crate) fn quick(r: &Record) -> Option<Quick> {
     }
 }
 
+/// As for `quick`, the caller must already have named the slot on a live list.
+#[derive(Clone, Copy)]
+#[allow(dead_code)] // Consumed by the drawing path in the next integration.
+pub(crate) struct QuickMeta {
+    pub(crate) index: u32,
+    pub(crate) texture: bool,
+    pub(crate) carried: bool,
+    pub(crate) shape: u8,
+    pub(crate) shift: u8,
+}
+
+fn slot_meta(index: u32) -> (u8, u8) {
+    heap().and_then(|h| h.shifts.as_deref()).map_or((0, 0), |s| s.slot_meta(index))
+}
+
+/// On a miss use the normal take path. With the optimization disabled the
+/// caller can continue using quick and the host's slot tables.
+#[allow(dead_code)]
+#[inline]
+pub(crate) fn quick_meta(r: &Record) -> Option<QuickMeta> {
+    if !quick_meta_enabled() {
+        return None;
+    }
+    let (e, generation, words) = match r.generation >> KIND_SHIFT {
+        0 => (entry_made(r.i)?, r.generation, None),
+        PLACED | MIP if r.carried[3] == ENTRY => {
+            let (i, generation) = carried_entry(r)?;
+            (PLACED_TABLE.made(i)?, generation, Some(u64::from(r.generation) << 32 | u64::from(r.i)))
+        }
+        // Frame sets have no Entry. Keep the original owner check and read
+        // the immutable slot under Live. Diagnostics also needs Framed::why.
+        #[cfg(not(feature = "diagnostics"))]
+        PLACED => {
+            let c = carried(r)?;
+            let (shape, shift) = slot_meta(c.index);
+            return Some(QuickMeta { index: c.index, texture: false, carried: true, shape, shift });
+        }
+        _ => return None,
+    };
+    let (key, meta, _) = e.snapshot(generation, words)?;
+    (meta & HAS_WHY == 0).then_some(QuickMeta {
+        index: key as u32,
+        texture: (key >> 32) as u32 & TEXTURE != 0,
+        carried: false,
+        shape: meta as u8,
+        shift: (meta >> 8) as u8,
+    })
+}
+
 /// A slot carried in a record ([`carry`]).
 struct Carried {
     index: u32,
@@ -1670,7 +1784,7 @@ pub(crate) fn find(r: &Record, live: &Live) -> Option<Taken> {
     match r.generation >> KIND_SHIFT {
         0 => {
             let e = entry_made(r.i)?;
-            let kept = kept_answering(e, e.key.load(Acquire), r.generation, None)?;
+            let kept = kept_answering(e, r.generation, None)?;
             Some(Taken { shows: Shows::Kept(kept), found: Found::Table, made: false })
         }
         PLACED => match carried(r).and_then(|c| take_carried(&c)) {
@@ -1735,11 +1849,17 @@ fn kept_answers(k: &Kept, key: u64, generation: u32, words: Option<u64>) -> bool
         }
 }
 
-/// The kept view entry `e` answers with, its key being `key`, as
+/// The kept view entry `e` answers with, as
 /// [`kept_answers`]: read from the entry's place for it ([`Entry::view`])
 /// with no lock. For a live list's look ([`take`], [`find`]): a view whose
 /// place it read is let go only after it ends.
-fn kept_answering(e: &Entry, key: u64, generation: u32, words: Option<u64>) -> Option<*const Kept> {
+#[inline]
+fn kept_answering(e: &Entry, generation: u32, words: Option<u64>) -> Option<*const Kept> {
+    if quick_meta_enabled() {
+        let (_, _, kept) = e.snapshot(generation, words)?;
+        return (!kept.is_null()).then_some(kept);
+    }
+    let key = e.key.load(Acquire);
     if !answers(key, generation) {
         return None;
     }
@@ -1756,9 +1876,19 @@ fn put_kept(page: &Page, e: &Entry, held: &mut Option<Arc<Kept>>, kept: &Arc<Kep
     if old.is_none() {
         page.live.fetch_add(1, AcqRel);
     }
-    e.view.store(Arc::as_ptr(kept).cast_mut(), Release);
-    mark_published(&e.used);
-    let was = e.key.swap(new, AcqRel);
+    let view = Arc::as_ptr(kept).cast_mut();
+    let was = if quick_meta_enabled() {
+        let (shape, shift) = slot_meta(kept.staged.index);
+        let meta = u32::from(shape) | u32::from(shift) << 8;
+        #[cfg(feature = "diagnostics")]
+        let meta = meta | if kept.staged.why != 0 { HAS_WHY } else { 0 };
+        mark_published(&e.used);
+        e.publish(view, kept.key, meta, new)
+    } else {
+        e.view.store(view, Release);
+        mark_published(&e.used);
+        e.key.swap(new, AcqRel)
+    };
     if was != 0 && was != new {
         moved_now();
     }
@@ -1792,7 +1922,7 @@ fn entry_turn(e: &Entry, generation: u32, words: Option<u64>) -> EntryTurn<'_> {
             Err(std::sync::TryLockError::WouldBlock) => {}
         }
         // The maker stores the place before publishing the key.
-        if let Some(kept) = kept_answering(e, e.key.load(Acquire), generation, words) {
+        if let Some(kept) = kept_answering(e, generation, words) {
             return EntryTurn::Answered(kept);
         }
         if spin == ENTRY_SPINS / 2 {
@@ -1833,7 +1963,7 @@ fn take_kept(i: u32, generation: u32) -> Got {
             None => Got::Gone,
         };
     };
-    if let Some(kept) = kept_answering(e, e.key.load(Acquire), generation, None) {
+    if let Some(kept) = kept_answering(e, generation, None) {
         return table_answer(e, kept);
     }
     // A generation names one immutable view. Prefetch before taking the
@@ -1918,7 +2048,7 @@ fn take_entry(r: &Record, make: bool) -> Got {
         return take_placed(r.i, r.generation, make);
     };
     let words = u64::from(r.generation) << 32 | u64::from(r.i);
-    if let Some(kept) = kept_answering(e, e.key.load(Acquire), generation, Some(words)) {
+    if let Some(kept) = kept_answering(e, generation, Some(words)) {
         return table_answer(e, kept);
     }
     // A generation names one immutable view. Prefetch before taking the
@@ -2503,7 +2633,7 @@ fn forgot_in(
     clear_answer(Some(e), generation);
     e.used.store(0, Relaxed);
     // Its key cleared, then its place: it answers no more, and ends.
-    e.view.store(std::ptr::null_mut(), Release);
+    e.detach();
     let kept = held.take()?;
     page.live.fetch_sub(1, AcqRel);
     if kept.range.is_some()
@@ -2660,7 +2790,7 @@ pub(crate) fn sweep() {
                 e.used.store(0, Relaxed);
                 // Its key cleared, then its place: it answers no more, and
                 // ends.
-                e.view.store(std::ptr::null_mut(), Release);
+                e.detach();
                 let mut had_range = false;
                 if let Some(kept) = held.take() {
                     page.live.fetch_sub(1, AcqRel);
@@ -3116,8 +3246,98 @@ pub(crate) fn line(frames: f64) {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
+
+    #[test]
+    fn quick_meta_preserves_all_shape_and_shift_bits_and_rejects_null_reasons() {
+        if run_isolated("descriptor::stage::tests::quick_meta_preserves_all_shape_and_shift_bits_and_rejects_null_reasons") {
+            return;
+        }
+        let e = TABLE.entry(11).unwrap();
+        let _held = e.kept.lock().unwrap();
+        let r = Record { i: 11, generation: 5, carried: [0; 5] };
+        let words = 5u64 << 32 | 11;
+        let key = u64::from(5 | TEXTURE) << 32 | 99;
+        e.publish(std::ptr::null_mut(), words, 0xfe47, key);
+        if quick_meta_enabled() {
+            let q = quick_meta(&r).unwrap();
+            assert_eq!((q.index, q.texture, q.carried, q.shape, q.shift), (99, true, false, 0x47, 0xfe));
+        } else {
+            assert!(quick_meta(&r).is_none());
+            assert_eq!(quick(&r).unwrap().index, 99);
+        }
+        e.publish(std::ptr::null_mut(), words, HAS_WHY | 0xfe47, key);
+        assert!(quick_meta(&r).is_none());
+    }
+
+    #[test]
+    fn snapshot_rejects_odd_versions_revocation_reuse_and_exhaustion() {
+        let e = Entry::default();
+        let _held = e.kept.lock().unwrap();
+        let key = 3u64 << 32 | 7;
+        e.publish(std::ptr::null_mut(), key, 0x1234, key);
+        assert_eq!(e.snapshot(3, None).unwrap().1, 0x1234);
+        assert!(e.snapshot(3, Some(key + 1)).is_none());
+        e.version.store(3, Release);
+        assert!(e.snapshot(3, None).is_none());
+        e.version.store(4, Release);
+        e.generation.store(4, Release);
+        assert!(e.snapshot(3, None).is_none());
+        e.key.store(0, Release);
+        assert!(e.snapshot(4, None).is_none());
+        e.version.store(u64::MAX - 1, Release);
+        e.publish(std::ptr::null_mut(), 4 << 32, 1, 4 << 32);
+        assert!(e.snapshot(4, None).is_none());
+        assert_eq!(e.version.load(Acquire), u64::MAX);
+    }
+
+    #[test]
+    fn snapshot_never_mixes_a_republished_slot_with_another_payload() {
+        let e = Entry::default();
+        let start = std::sync::Barrier::new(5);
+        let publish = |n: u32| {
+            let _held = e.kept.lock().unwrap();
+            let key = 9u64 << 32 | u64::from(n);
+            let ptr = std::ptr::without_provenance_mut::<Kept>(n as usize);
+            e.publish(ptr, 9u64 << 32 | u64::from(!n), n.rotate_left(11), key);
+        };
+        publish(1);
+        std::thread::scope(|scope| {
+            for lane in 0..2 {
+                let start = &start;
+                let e = &e;
+                let publish = &publish;
+                scope.spawn(move || {
+                    start.wait();
+                    for i in 1..30_000 {
+                        publish(i * 2 + lane);
+                        if i % 7 == 0 {
+                            // As in left: revoke without the payload lock.
+                            e.key.swap(0, AcqRel);
+                        }
+                    }
+                });
+            }
+            for _ in 0..3 {
+                scope.spawn(|| {
+                    start.wait();
+                    for _ in 0..100_000 {
+                        if let Some((key, meta, ptr)) = e.snapshot(9, None) {
+                            let n = key as u32;
+                            assert_eq!(meta, n.rotate_left(11));
+                            assert_eq!(ptr.addr(), n as usize);
+                        }
+                        if let Some((key, _, _)) = e.snapshot(9, Some(9u64 << 32 | u64::from(!1u32))) {
+                            assert_eq!(key as u32, 1);
+                        }
+                    }
+                });
+            }
+        });
+        publish(42);
+        assert_eq!(e.snapshot(9, None).unwrap().0 as u32, 42);
+    }
 
     #[test]
     fn numbered_in_checks_both_ends_without_overflow() {
@@ -3170,7 +3390,7 @@ mod tests {
         }
         let (page, e) = TABLE.entry_with_page(7).unwrap();
         let mut held = e.kept.lock().unwrap();
-        assert!(kept_answering(e, e.key.load(Acquire), 3, None).is_none());
+        assert!(kept_answering(e, 3, None).is_none());
         // Publish after the fast miss but keep the maker lock through the retry.
         let key = 3u64 << 32;
         let kept = fake_kept(key | 7, None);
@@ -3213,7 +3433,26 @@ mod tests {
         assert!(put_kept(page, e, &mut held, &kept, key).is_none());
         drop(held);
         assert_eq!(quick(&record).unwrap().index, 42);
+        assert_eq!(quick_meta_enabled(), crate::draw::opt_flag("LARP_STAGE_QUICK_META"));
+        if quick_meta_enabled() {
+            let q = quick_meta(&record).unwrap();
+            assert_eq!((q.index, q.texture, q.carried, q.shape, q.shift), (42, true, false, 0, 0));
+            let mut wrong = record;
+            wrong.i ^= 1;
+            wrong.carried = entry_words(&wrong, index, at);
+            assert!(quick_meta(&wrong).is_none());
+            e.version.fetch_add(1, AcqRel);
+            assert!(quick_meta(&record).is_none());
+            // An odd version falls through to the ordinary locked answer.
+            assert!(matches!(take(&record, &live), Got::Staged(t) if t.index() == 42));
+            e.version.fetch_add(1, Release);
+        } else {
+            assert!(quick_meta(&record).is_none());
+        }
         assert!(matches!(take(&record, &live), Got::Staged(t) if t.index() == 42 && t.view() == &view));
+        left(0x20000, 0x20001);
+        assert!(quick_meta(&record).is_none());
+        assert!(quick(&record).is_none());
         live.end();
     }
 
@@ -3803,7 +4042,7 @@ mod tests {
     }
 
     // Production table, range index, staging heap and list order are process globals.
-    fn run_isolated(test: &str) -> bool {
+    pub(in crate::descriptor) fn run_isolated(test: &str) -> bool {
         const CHILD: &str = "TEST_LARP_STAGE_ISOLATED";
         if std::env::var_os(CHILD).is_none() {
             use std::io::Read;
