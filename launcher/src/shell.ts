@@ -630,6 +630,8 @@ async function runAction(name: string, triggerBtn?: HTMLButtonElement): Promise<
       break
     case 'setup-recheck':
     case 'setup-pagefile':
+    case 'setup-review':
+    case 'setup-restore':
     case 'setup-fix':
     case 'setup-apply-all':
       await runSetupAction(name, triggerBtn)

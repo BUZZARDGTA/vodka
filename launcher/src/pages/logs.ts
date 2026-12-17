@@ -83,11 +83,11 @@ function refineFailureNotice({ kind, message: raw, startupError, total }: Proces
 
   if (isPagefileOom) {
     const pf = state.setupChecks.find(c => c.id === 'pagefile')
-    if (pf?.fix) {
+    if (pf?.review) {
       return {
-        text: t('Windows ran out of virtual memory (os error 1455). {0} Click below to set your pagefile to System Managed, then restart Windows.', backendText(pf.detail)),
+        text: t('Windows ran out of virtual memory (os error 1455). {0} Review the suggested pagefile change below, then restart Windows.', backendText(pf.detail)),
         actions: [
-          { label: 'Set Pagefile to System Managed', action: 'setup-pagefile', primary: true },
+          { label: 'Review pagefile fix', action: 'setup-pagefile', primary: true },
           { label: 'Open System', action: 'notice-open-setup' },
           { label: 'Open Logs Folder', action: 'open-logs' },
         ],

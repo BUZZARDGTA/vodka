@@ -62,7 +62,7 @@ pub fn probe<T>(root: &Path, check: impl FnOnce() -> Option<T>) -> Option<T> {
 }
 
 pub fn lock_setup(id: &str, root: &Path, config: &crate::Config) -> Result<Option<Installation>> {
-    if !matches!(id, "nvprofile" | "gpupref" | "shaders") {
+    if !matches!(id, "nvprofile" | "gpupref" | "shaders" | "dxr") {
         return Ok(None);
     }
     // An update can temporarily remove the executable. In that case the

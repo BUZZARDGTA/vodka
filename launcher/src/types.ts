@@ -257,6 +257,42 @@ export interface SetupCheck {
   fix?: string | null
   admin: boolean
   reboot: boolean
+  /** Label of a button that opens the exact preview of a reversible change. */
+  review?: string | null
+  /** VODKA's earlier change is still in place and can be undone. */
+  restore?: boolean
+  /** A change waits for a restart of Windows. */
+  pendingRestart?: boolean
+  /** Key of the manual steps for this row. */
+  guide?: string | null
+}
+
+export interface PagefilePreview {
+  token: string
+  kind: 'append' | 'convert' | 'restore'
+  target: string
+  targetFreeGb: string | null
+  /** `null`: the registry value does not exist. */
+  before: string[] | null
+  after: string[] | null
+  changed: number[]
+  notes: string[]
+}
+
+export interface DxrPreview {
+  token: string
+  kind: 'apply' | 'restore'
+  app: string
+  exe: string
+  profile: string
+  prior: 'localOff' | 'inherited'
+}
+
+export type SetupPreview = PagefilePreview | DxrPreview
+
+export interface SetupOutcome {
+  outcome: string
+  code: number | null
 }
 
 export interface SaveSource {

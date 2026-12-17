@@ -984,6 +984,44 @@ test('catalogs cover launcher controls, messages and runtime descriptions', asyn
   }
 })
 
+test('PC Setup guides and reviewed-change details are translated in every catalog', async () => {
+  // Guide steps reach tx() through a lookup table, so the literal scan above cannot see them.
+  const file = ts.createSourceFile('setup-review.ts', read('../src/pages/setup-review.ts'), ts.ScriptTarget.Latest, true)
+  const table = file.statements.filter(ts.isVariableStatement)
+    .flatMap(s => s.declarationList.declarations).find(d => d.name.getText() === 'guides')
+  assert.ok(table?.initializer, 'setup-review.ts guides table')
+  const strings = []
+  const visit = node => {
+    if (ts.isStringLiteral(node) || ts.isNoSubstitutionTemplateLiteral(node)) {
+      const parent = node.parent
+      // Skip property keys; keep intro and step text.
+      if (!(ts.isPropertyAssignment(parent) && parent.name === node)) strings.push(node.text)
+    }
+    ts.forEachChild(node, visit)
+  }
+  visit(table.initializer)
+  assert.ok(strings.length >= 15, 'guide text found')
+  const samples = [
+    ['System managed, but only 7 GB free on C:. Windows needs about 20 GB free to grow the pagefile, or the game can crash with os error 1455.', ['7', 'C:']],
+    ['Configured with a system-managed pagefile on D:. Restart Windows to apply it.', ['D:']],
+    ['The NVIDIA driver profile "Example Profile" turns DXR off for vodka.exe, so the game cannot use ray tracing.', ['Example Profile', 'vodka.exe']],
+    ['Could not be checked (feature query: 0x887A0004).', ['887A0004']],
+  ]
+  for (const code of languages) {
+    const catalog = (await import('../src/locales/' + code + '.ts')).default
+    assert.deepEqual(strings.filter(key => !Object.hasOwn(catalog, key) || !catalog[key].trim()), [], code)
+    await setLanguage(code, null)
+    for (const [message, kept] of samples) {
+      const translated = backendText(message)
+      assert.notEqual(translated, message, code + ' ' + message)
+      for (const value of kept) assert.ok(translated.includes(value), code + ' keeps ' + value)
+      assert.ok(!translated.includes('\u2014'), code + ' em dash')
+    }
+    assert.ok(backendText('Could not be checked (feature query: 0x887A0004).').includes(t('feature query')), code)
+  }
+  await setLanguage('en', null)
+})
+
 test('Play: repeated zero reads have a distinct localized archive hint', async () => {
   const hint = 'The game read only zeros from a compressed archive entry twice. Verify your game files and check the storage drive.'
   const packs = 'The game could not read packs.rpf. Verify your game files and try again.'

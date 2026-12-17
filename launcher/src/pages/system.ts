@@ -16,9 +16,10 @@ import {
   tx,
 } from '../render'
 import { state } from '../state'
-import { type Package, type SetupCheck } from '../types'
+import { type Package, type SetupCheck, type SetupOutcome, type SetupPreview } from '../types'
 import { esc } from '../ui'
 import { type Page, views } from '../views'
+import { confirmSetupPreview, renderSetupGuide, setupOutcomeText } from './setup-review'
 import { invoke } from '@tauri-apps/api/core'
 import { open } from '@tauri-apps/plugin-dialog'
 
@@ -388,6 +389,53 @@ async function applySetupFix(id: string): Promise<boolean> {
   }
 }
 
+/**
+ * Previews a reviewed change (`pagefile`, `dxr`) or its restore, applies it
+ * only after an explicit Apply, and reports the outcome. A canceled Windows
+ * prompt is reported neutrally.
+ */
+async function reviewSetupChange(id: string, restore: boolean): Promise<void> {
+  if (state.setupBusy || state.setupLoading) return
+  const revision = state.setupRevision
+  const config = JSON.stringify(state.config)
+  let preview: SetupPreview
+  state.setupBusy = id
+  if (state.tab === 'System') views.renderPane()
+  try {
+    preview = await invoke<SetupPreview>('pc_setup_preview', { config: state.config, id, restore })
+  } catch (error) {
+    state.setupResults[id] = String(error)
+    setNotice(backendText(String(error)), true)
+    return
+  } finally {
+    state.setupBusy = null
+    if (state.tab === 'System') views.renderPane()
+  }
+  if (!await confirmSetupPreview(id, preview)) {
+    el(`setup-${restore ? 'restore' : 'review'}-${id}`)?.focus({ preventScroll: true })
+    return
+  }
+  // Settings or the selected core changed while the dialog was open.
+  if (revision !== state.setupRevision || config !== JSON.stringify(state.config) || state.setupBusy) {
+    setNotice(t('Something changed since the preview, so nothing was changed. Review it again.'), true)
+    return
+  }
+  state.setupBusy = id
+  if (state.tab === 'System') views.renderPane()
+  let message: { text: string, error: boolean }
+  try {
+    const result = await invoke<SetupOutcome>('pc_setup_apply', { config: state.config, id, restore, token: preview.token })
+    message = setupOutcomeText(id, restore, result)
+  } catch (error) {
+    message = { text: backendText(String(error)), error: true }
+  } finally {
+    state.setupBusy = null
+  }
+  state.setupResults[id] = message.text
+  await refreshPcChecks()
+  setNotice(message.text, message.error)
+}
+
 async function applyAllSetupFixes(): Promise<void> {
   const fixable = state.setupChecks.filter(isBulkSetupFix)
   const errors: string[] = []
@@ -425,6 +473,19 @@ function renderSetupRow(check: SetupCheck): string {
   const busy = state.setupBusy === check.id
   const result = state.setupResults[check.id]
   const flags = [check.admin ? t('Admin') : '', check.reboot ? t('Restart') : ''].filter(Boolean)
+  const locked = state.setupBusy || state.setupLoading ? ' disabled' : ''
+  const id = esc(check.id)
+  const actions = [
+    check.fix ? `<button type="button" class="btn sm ${check.status === 'bad' ? 'primary' : ''}" data-action="setup-fix" data-fix="${id}"${locked}>
+          ${busy ? icons.refresh : ''}<span>${busy ? tx('Applying…') : tx(check.fix)}</span>
+        </button>` : '',
+    check.review ? `<button type="button" class="btn sm ${check.status === 'bad' ? 'primary' : ''}" id="setup-review-${id}" data-action="setup-review" data-fix="${id}"${locked}>
+          ${busy ? icons.refresh : icons.search}<span>${busy ? tx('Checking…') : tx(check.review)}</span>
+        </button>` : '',
+    check.restore ? `<button type="button" class="btn sm ghost" id="setup-restore-${id}" data-action="setup-restore" data-fix="${id}"${locked}>
+          ${icons.revert}<span>${tx('Restore previous')}</span>
+        </button>` : '',
+  ].filter(Boolean)
   return `
     <article class="runtime-row setup-row" data-status="${esc(check.status)}">
       <div class="runtime-info">
@@ -433,15 +494,15 @@ function renderSetupRow(check: SetupCheck): string {
           <h3 class="runtime-title">${tx(check.title)}</h3>
           ${check.status === 'bad' ? `<span class="runtime-tag setup-tag-bad">${tx('Fix needed')}</span>` : ''}
           ${check.status === 'info' ? `<span class="runtime-tag">${tx('Info')}</span>` : ''}
+          ${check.pendingRestart ? `<span class="runtime-tag setup-tag-restart">${tx('Restart needed')}</span>` : ''}
         </div>
         ${check.detail && check.detail !== check.title ? `<p class="runtime-detail">${esc(backendText(check.detail))}</p>` : ''}
         ${result ? `<p class="runtime-files-note">${esc(backendText(result))}</p>` : ''}
+        ${renderSetupGuide(check)}
       </div>
-      ${check.fix ? `<div class="runtime-actions" role="group" aria-label="${tx(check.title)}">
-        ${flags.map(flag => `<span class="runtime-tag">${esc(flag)}</span>`).join('')}
-        <button type="button" class="btn sm ${check.status === 'bad' ? 'primary' : ''}" data-action="setup-fix" data-fix="${esc(check.id)}"${state.setupBusy || state.setupLoading ? ' disabled' : ''}>
-          ${busy ? icons.refresh : ''}<span>${busy ? tx('Applying…') : tx(check.fix)}</span>
-        </button>
+      ${actions.length ? `<div class="runtime-actions" role="group" aria-label="${tx(check.title)}">
+        ${check.fix || check.review ? flags.map(flag => `<span class="runtime-tag">${esc(flag)}</span>`).join('') : ''}
+        ${actions.join('')}
       </div>` : ''}
     </article>`
 }
@@ -499,12 +560,15 @@ async function runSetupAction(name: string, triggerBtn?: HTMLButtonElement): Pro
       await Promise.all([refreshPcChecks(), refreshRuntimes()])
       break
     case 'setup-pagefile':
-      if (state.setupChecks.some(c => c.id === 'pagefile' && c.fix)) {
-        const ok = await applySetupFix('pagefile')
-        await refreshPcChecks()
-        setNotice(state.setupResults.pagefile, !ok)
-      }
+      // The 1455 notice opens the same reviewed preview as the System row.
+      if (state.setupChecks.some(c => c.id === 'pagefile' && c.review)) await reviewSetupChange('pagefile', false)
       break
+    case 'setup-review':
+    case 'setup-restore': {
+      const id = triggerBtn?.dataset.fix ?? ''
+      if (id === 'pagefile' || id === 'dxr') await reviewSetupChange(id, name === 'setup-restore')
+      break
+    }
     case 'setup-fix': {
       const id = triggerBtn?.dataset.fix ?? ''
       if (id) {
@@ -528,6 +592,7 @@ export {
   openRuntimeFolder,
   refreshPcChecks,
   refreshRuntimes,
+  reviewSetupChange,
   runRuntimeAction,
   runSetupAction,
   systemPage,

@@ -2,6 +2,11 @@ use super::*;
 
 pub(super) const RAW_MOUSE_THREAD: &str = "LARP_MOUSE_RAW_THREAD";
 
+/// The ray tracing mode every launch passes as `LARP_RT`, whatever the stored
+/// `launch.rt` says (the config loader normalizes it to this too). PC Setup
+/// reads it to describe the mode the game actually runs with.
+pub(crate) const LAUNCH_RT: &str = "hardware";
+
 // A manual uninstall can leave the backup and INI beside the restored
 // loader. Only read contents when the two nonempty files are the same size.
 pub(super) fn different_loaders(game_dir: &Path) -> std::io::Result<bool> {
@@ -353,7 +358,7 @@ pub(super) fn build(
             .env("LARP_DLSS_INT8_DIR", dir);
     }
     child
-        .env("LARP_RT", "hardware")
+        .env("LARP_RT", LAUNCH_RT)
         .env("LARP_ULTRAWIDE", if launch.ultrawide { "1" } else { "0" });
     // Optional mods never block shader preparation or Play. A missing
     // custom folder is reported in Mods and can be cleared there.

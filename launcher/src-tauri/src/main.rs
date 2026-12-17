@@ -569,6 +569,47 @@ async fn pc_fix(state: State<'_, Launcher>, config: Config, id: String) -> Reply
     .map_err(|error| error.to_string())?
 }
 
+/// The exact change a reviewed PC Setup fix would make (`pagefile`, `dxr`),
+/// or its restore. Read-only.
+#[tauri::command]
+async fn pc_setup_preview(state: State<'_, Launcher>, config: Config, id: String, restore: bool) -> Reply<serde_json::Value> {
+    let state = state.inner().clone();
+    async_runtime::spawn_blocking(move || {
+        let (_operation, settings) =
+            begin_operation(&state, "Another launcher operation is in progress")?;
+        drop(settings);
+        reply(platform::setup_preview(&id, restore, &config))
+    })
+    .await
+    .map_err(|error| error.to_string())?
+}
+
+/// Applies a previewed change by its token (one UAC prompt). Only tokens the
+/// preview issued are accepted, once.
+#[tauri::command]
+async fn pc_setup_apply(
+    state: State<'_, Launcher>,
+    config: Config,
+    id: String,
+    restore: bool,
+    token: String,
+) -> Reply<pcsetup::pagefile::Outcome> {
+    let state = state.inner().clone();
+    async_runtime::spawn_blocking(move || {
+        let (_operation, settings) =
+            begin_operation(&state, "Another launcher operation is in progress")?;
+        drop(settings);
+        if state.runner.busy() {
+            return Err("Stop the game or shader preparation before changing PC settings.".into());
+        }
+        let root = runtime_root(&state, &config);
+        let _installation = reply(instance::lock_setup(&id, &root, &config))?;
+        reply(platform::setup_apply(&id, restore, &token, &config))
+    })
+    .await
+    .map_err(|error| error.to_string())?
+}
+
 #[tauri::command]
 fn find_saves(data_dir: PathBuf, extra: Option<PathBuf>) -> Vec<pcsetup::SaveSource> {
     pcsetup::find_saves(&data_dir, extra.as_deref())
@@ -683,6 +724,13 @@ fn setup_launcher(app: &AppHandle) -> Result<()> {
 }
 
 fn main() {
+    // The narrow elevated helper of PC Setup, before any window or
+    // single-instance forwarding.
+    #[cfg(windows)]
+    if std::env::args_os().nth(1).as_deref() == Some(platform::review::HELPER_ARG.as_ref()) {
+        let args: Vec<_> = std::env::args_os().skip(2).collect();
+        std::process::exit(platform::review::helper_main(&args));
+    }
     #[cfg(windows)]
     if std::env::args_os().nth(1).as_deref() == Some("--playtest-plan".as_ref()) {
         if let Err(error) = process::export_playtest_plan() {
@@ -763,6 +811,8 @@ fn main() {
             open_link,
             pc_checks,
             pc_fix,
+            pc_setup_preview,
+            pc_setup_apply,
             find_saves,
             save_import::commands::import_saves,
             save_import::commands::current_saves,

@@ -24,6 +24,17 @@ pub(crate) fn run_nvprofile_elevated(_: &Path, _: &Path) -> bool {
     false
 }
 pub(crate) fn ensure_nvprofile(_: &Path, _: &Path, _: &mut crate::process::Output) {}
+pub(crate) fn setup_preview(_: &str, _: bool, _: &crate::config::Config) -> anyhow::Result<serde_json::Value> {
+    anyhow::bail!("Reviewed PC changes are available on Windows only")
+}
+pub(crate) fn setup_apply(
+    _: &str,
+    _: bool,
+    _: &str,
+    _: &crate::config::Config,
+) -> anyhow::Result<crate::pcsetup::pagefile::Outcome> {
+    anyhow::bail!("Reviewed PC changes are available on Windows only")
+}
 
 use crate::config::Config;
 pub(crate) fn host_facts(
