@@ -13,6 +13,8 @@ import {
   isBinarySwitchDef,
   launchFields,
   pathFields,
+  outputSize,
+  resolutionChoices,
   renderDimensions,
   segmentedTitleControls,
   titleSwitchOff,
@@ -158,8 +160,6 @@ function isBusyProcess(): boolean {
   return state.starting || !!state.process?.active
 }
 
-// Profile edits and whole-file settings changes (the PS5 Pro preset) share
-// these guards. Kept here so settings pages can check them without a cycle.
 function profileEditBlocked(): boolean {
   return state.editingProfile || isBusyProcess() || state.stopping || state.runtimeBusy || state.modsBusy ||
     !!state.setupBusy || state.updateInstalling || !!state.boot.platform?.importPath
@@ -221,9 +221,9 @@ function runtimeNote(id: 'dlss' | 'xess'): string {
   }
   if (settingValue('frame_generator') !== 'dlss' || getFieldDimState('frame_generator').disabled) return ''
   const stack = dlssFgStackState()
-  if (!isNvidiaGpu() || !stack.checked || (stack.streamlineReady && stack.mfgReady)) return ''
+  if (!isNvidiaGpu() || state.hardware?.arch === 'blackwell' || !stack.checked || (stack.streamlineReady && stack.mfgReady)) return ''
   return `<div class="quick-runtime" role="note">
-    <span>${tx("RTX 20/30/40 needs Streamline and MFG-Unlocker for DLSS Frame Generation. Until they're installed, the game uses FSR.")}</span>
+    <span>${tx("Install Streamline and MFG-Unlocker for DLSS Frame Gen on RTX 20/30/40.")}</span>
     <button class="btn sm" type="button" data-action="install-dlss-fg">${tx('Install')}</button>
   </div>`
 }
@@ -381,17 +381,15 @@ function formatSliderReadout(
 }
 
 function defaultResolutionLabel(): string {
-  return isSeriesS()
-    ? t('Default ({0} · {1})', '1920×1080', 'Series S')
-    : t('Default ({0} · {1})', '3840×2160', 'Series X')
+  return t('Auto ({0})', outputSize(state.config.launch.console, 'default', state.hardware))
 }
 
 function renderResolutionSelectHtml(id: string): string {
   const resDef = state.definitions.get('resolution')
-  const choices = resDef?.choices ?? ['1280x720', '1600x900', '1920x1080', '2560x1440', '3840x2160']
+  const choices = resDef?.choices ?? resolutionChoices
   const current = state.config.launch.resolution
   const opts: [string, string][] = [
-    ['default', state.boot?.platform?.runnerChoices.length ? t('Inherit') : defaultResolutionLabel()],
+    ['default', defaultResolutionLabel()],
     ...choices.map(c => [c, formatChoiceLabel(c)] as [string, string]),
   ]
   return `
@@ -408,7 +406,7 @@ function isSeriesS(): boolean {
 }
 
 function nativeAvailable(): boolean {
-  return allowsNative(state.config.launch.console, state.config.launch.resolution, settingValue('upscaler'), isNvidiaGpu())
+  return allowsNative(state.config.launch.console, state.config.launch.resolution, settingValue('upscaler'), isNvidiaGpu(), state.hardware)
 }
 
 // Keep a saved Native preference when changing profile or resolution. Display
@@ -430,7 +428,7 @@ function renderUpscalerModeSelectHtml(id: string, disabled = false): string {
   const { console: profile, resolution } = state.config.launch
   const backend = settingValue('upscaler')
   const opts = ['default', ...choices].map(mode => {
-    const size = renderDimensions(profile, resolution, mode, backend, isNvidiaGpu())
+    const size = renderDimensions(profile, resolution, mode, backend, isNvidiaGpu(), state.hardware)
     const label = mode === 'default' && size
       ? t('Auto ({0})', formatChoiceLabel(defaultUpscalerMode(profile))) : formatChoiceLabel(mode)
     return [mode, size ? `${label} · \u2066${size}\u2069` : label]
@@ -510,6 +508,10 @@ function renderTitleSettingRow(def: Definition): string {
           <span class="mod-dot" title="${esc(t('Modified from default'))}"></span>
         </div>
         ${desc ? '<p class="setting-desc">' + tx(desc) + '</p>' : ''}
+        ${def.key === 'draw_scale' && settingValue('lod_scale') !== 'default' ? `<p class="setting-desc">
+          ${tx('Object distance is pinned in Experimental.')}
+          <button type="button" class="link-btn" data-revert-kind="setting" data-revert-key="lod_scale">${tx('Reset')}</button>
+        </p>` : ''}
       </div>
       <div class="${cellClass}">
         <button type="button" class="btn sm icon-only ghost revert-btn"
@@ -527,7 +529,7 @@ function launchChoiceLabel(label: string): string {
   return label === 'Native input' && getLanguage() === 'en' ? 'Native' : t(label)
 }
 
-function renderLaunchFieldRow(field: LaunchFieldMeta): string {
+function renderLaunchFieldRow(field: LaunchFieldMeta, customControl?: string): string {
   const id = field.control === 'dll' ? 'path-mfgUnlocker' : 'option-' + field.key
   const val = state.config.launch[field.key]
   const modified = isLaunchModified(field.key)
@@ -539,7 +541,7 @@ function renderLaunchFieldRow(field: LaunchFieldMeta): string {
     desc = t('Other controllers pause while a PlayStation controller is connected.')
   }
   if (field.key === 'dsInput' && val === 'sdl') {
-    desc = t('SDL requires SDL3.dll. Trigger and light bar settings are saved for Auto or Native. USB haptics remain available.')
+    desc = t('SDL mode disables adaptive triggers and light bar. USB haptics still work.')
     // Runtime checks cover the executable folder only. A custom LARP_SDL_PATH
     // can still work, and a missing license alone does not prevent SDL loading.
     const sdl = state.runtimesChecked && state.packages.find(pkg => pkg.id === 'sdl')
@@ -577,7 +579,7 @@ function renderLaunchFieldRow(field: LaunchFieldMeta): string {
   let cellClass = 'setting-control-cell'
 
   if (field.control === 'segmented' && field.choices) {
-    controlHtml = renderSegmentedHtml(
+    controlHtml = customControl ?? renderSegmentedHtml(
       'option',
       field.key,
       String(val),

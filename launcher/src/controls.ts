@@ -1,4 +1,4 @@
-import type { Definition, LaunchOptions, PathCheckState, Paths, ProcessKind, SettingsTab } from './types'
+import type { Definition, Hardware, LaunchOptions, PathCheckState, Paths, ProcessKind, SettingsTab } from './types'
 
 const requiredPaths: Record<ProcessKind, (keyof Paths)[]> = {
   play: ['gameDir', 'larpExe', 'dataDir', 'cacheDir'],
@@ -83,18 +83,19 @@ const pairChoices = (...values: string[]): [string, string][] => values.map(v =>
 export const launchFields: LaunchFieldMeta[] = [
   {
     key: 'console',
-    label: 'Console Profile',
-    description: 'Series S uses less video memory. Series X shows more detail.',
+    label: 'Console profile',
+    description: 'Series S saves VRAM. Series X adds detail. PS5 Pro maxes visuals (12 GB+ VRAM).',
     control: 'segmented',
     choices: [
       ['series-s', 'Series S'],
       ['series-x', 'Series X'],
+      ['ps5-pro', 'PS5 Pro'],
     ],
   },
   {
     key: 'useMfgUnlocker',
     label: 'Frame generation unlocker',
-    description: 'Enables DLSS frame generation on RTX 20, 30 and 40 series cards.',
+    description: 'Unlocks DLSS Frame Gen on RTX 20/30/40 GPUs.',
     control: 'toggle',
   },
   {
@@ -106,13 +107,13 @@ export const launchFields: LaunchFieldMeta[] = [
   {
     key: 'hidePipelineBanner',
     label: 'Hide shader progress',
-    description: 'Hide the progress bar while shaders and pipelines are prepared.',
+    description: 'Hides the on-screen shader loading bar.',
     control: 'toggle',
   },
   {
     key: 'dsInput',
     label: 'PlayStation input',
-    description: 'Auto keeps your input overrides. Try SDL if your controller does not respond.',
+    description: 'Auto works for most pads. Try SDL if yours is not detected.',
     control: 'select',
     choices: [
       ['auto', 'Auto'],
@@ -168,7 +169,7 @@ export const launchFields: LaunchFieldMeta[] = [
   {
     key: 'allowTearing',
     label: 'Allow tearing',
-    description: 'Reduces input delay. Turn off if you see horizontal lines.',
+    description: 'Lower input lag. Turn off if the screen tears.',
     control: 'toggle',
   },
   {
@@ -220,38 +221,38 @@ export const launchFields: LaunchFieldMeta[] = [
   {
     key: 'rainFix',
     label: 'Rain Fix (Experimental)',
-    description: 'Restores missing rain in free roam on build 1.0.2.1. Missions and cutscenes keep their own weather.',
+    description: 'Restores missing rain in free roam without changing mission weather.',
     control: 'toggle',
   },
   {
     key: 'asyncCompute',
     label: 'Async Compute Queue',
-    description: 'Can improve smoothness. Turn off if your graphics driver crashes.',
+    description: 'Boosts GPU performance. Turn off if your driver crashes.',
     control: 'toggle',
   },
   {
     key: 'prepareMode',
     label: 'Shader preparation',
-    description: 'Full prepares the most before play. Balanced uses your play history. Fast saves time but may cause more stutter in new areas.',
+    description: 'Full prevents stutter best. Balanced is quicker. Fast skips ahead with more stutter.',
     control: 'select',
     choices: [['full', 'Full'], ['balanced', 'Balanced'], ['fast', 'Fast']],
   },
   {
     key: 'gpuCrashDiagnostics',
     label: 'GPU crash details',
-    description: 'Save extra details in launcher.log after a GPU crash. May reduce performance.',
+    description: 'Logs extra crash info for bug reports. Slightly lowers FPS.',
     control: 'toggle',
   },
   {
     key: 'lazyPipelines',
     label: 'Lazy Pipeline Compilation',
-    description: 'Loads faster but new areas may stutter the first time.',
+    description: 'Starts faster, but new areas stutter the first time.',
     control: 'toggle',
   },
   {
     key: 'subrenderWorkers',
     label: 'Rendering threads',
-    description: 'Choose Auto to match your CPU or select 5 to 8 rendering threads.',
+    description: 'CPU threads for rendering. Leave on Auto unless testing.',
     control: 'select',
     choices: [['0', 'Auto'], ...pairChoices('5', '6', '7', '8')],
   },
@@ -265,7 +266,7 @@ export const launchFields: LaunchFieldMeta[] = [
   {
     key: 'dlssInt8',
     label: 'DLSS INT8 Acceleration (RTX 20/30)',
-    description: 'Speeds up DLSS on RTX 20 and 30 series cards. Replaces the frame generation unlocker when active.',
+    description: 'Faster DLSS on RTX 20/30 GPUs. Disables the Frame Gen unlocker.',
     control: 'select',
     choices: [
       ['off', 'Off (Stock FP16)'],
@@ -280,14 +281,14 @@ export const launchFields: LaunchFieldMeta[] = [
   {
     key: 'mipBias',
     label: 'Texture Mip Bias',
-    description: "Leave blank to use the game's default bias. Try -0.5 or -1.0 to sharpen upscaled textures. Stronger sharpening may cause shimmer.",
+    description: "Negative values (-0.5 to -1.0) sharpen textures. Too low causes shimmer.",
     control: 'decimal',
     placeholder: 'Default (off)',
   },
   {
     key: 'streamBudget',
     label: 'Stream Budget',
-    description: "A number can only lower the game's streaming limits per category. On Windows with 12 to 24 GB of VRAM, leave blank to keep the full native pool.",
+    description: "Caps texture streaming memory in MB. Leave blank for best quality.",
     control: 'integer',
     min: 1,
     placeholder: 'Default',
@@ -305,7 +306,7 @@ export const launchFields: LaunchFieldMeta[] = [
   {
     key: 'keptMipsMb',
     label: 'Texture cache',
-    description: 'Keeps textures in video memory to reduce reloading. Leave blank for Auto.',
+    description: 'Extra VRAM reserved for textures. Leave blank for Auto.',
     control: 'integer',
     min: 1,
     placeholder: 'Auto',
@@ -390,7 +391,7 @@ export const autoCenterOptions: SegmentedOption[] = [
 export const autoPadLayoutControl = {
   key: 'autoPadLayout',
   label: 'Automatic controller layout',
-  description: 'Match on-foot keyboard controls to the in-game controller layout. Turn off to use your button bindings directly.',
+  description: 'Matches keyboard keys to your in-game controller layout.',
 } as const
 
 export const keybindGroups: KeybindGroupMeta[] = [
@@ -430,8 +431,8 @@ export const keybindGroups: KeybindGroupMeta[] = [
   {
     title: 'Combat & Actions',
     actions: [
-      { key: 'RT', label: 'Fire / Attack', pad: 'RT', description: 'Fire or increase throttle. Hold O for 50% in detected trigger minigames. Elsewhere (including single-axis throttle or missed prompts), also hold RightStickMouse (default Alt). With O held, use top-row 9/0 for less/more pressure. Release digits to maintain pressure, O to reset. Bound keys keep their actions.' },
-      { key: 'LT', label: 'Aim / Brake', pad: 'LT', description: 'Aim or brake. Hold U for 50% in detected trigger minigames. Elsewhere (including single-axis throttle or missed prompts), also hold RightStickMouse (default Alt). With U held, use top-row 7/8 for less/more pressure. Release digits to maintain pressure, U to reset. Bound keys keep their actions.' },
+      { key: 'RT', label: 'Fire / Attack', pad: 'RT', description: 'Fire or accelerate. Hold O (+ 9/0) for partial trigger pressure.' },
+      { key: 'LT', label: 'Aim / Brake', pad: 'LT', description: 'Aim or brake. Hold U (+ 7/8) for partial trigger pressure.' },
       { key: 'A', label: 'Run / Sprint / Confirm', pad: 'A', description: 'Shift sprints. Enter confirms menus.' },
       { key: 'B', label: 'Reload / Cancel / Melee', pad: 'B', description: '' },
       { key: 'X', label: 'Jump / Climb / Boat Jump', pad: 'X', description: '' },
@@ -446,7 +447,7 @@ export const keybindGroups: KeybindGroupMeta[] = [
     title: 'Menus & D-Pad',
     actions: [
       { key: 'Menu', label: 'Pause Menu', pad: 'Menu', description: '' },
-      { key: 'View', label: 'Map / View', pad: 'View', description: 'Sends the View button to open the map. For Quick Navigation, hold D-Pad Down and press Space to cycle cameras. Press F7 for first-person view.' },
+      { key: 'View', label: 'Map / View', pad: 'View', description: 'Opens the map. Hold D-Pad Down + Space to cycle cameras.' },
       { key: 'DpadUp', label: 'D-Pad Up / Phone', pad: 'D-Up', description: 'Opens phone / navigates up.' },
       { key: 'DpadDown', label: 'D-Pad Down', pad: 'D-Down', description: 'Hold for Quick Navigation. Press Space while holding to cycle cameras.' },
       { key: 'DpadLeft', label: 'D-Pad Left', pad: 'D-Left', description: 'Left contextual action / radio.' },
@@ -457,7 +458,7 @@ export const keybindGroups: KeybindGroupMeta[] = [
     title: 'Minigame Right-Stick Controls',
     collapsible: true,
     actions: [
-      { key: 'RightStickMouse', label: 'Hold for Mouse Right-Stick', pad: '360° RS', description: 'Hold Alt to steer the 360° Right Stick with mouse during hotwiring, lockpicking, or fishing (auto-activates in detected minigames).' },
+      { key: 'RightStickMouse', label: 'Hold for Mouse Right-Stick', pad: '360\u00b0 RS', description: 'Hold to steer the right stick with mouse during minigames.' },
       { key: 'LookUp', label: 'Right Stick Up', pad: 'RS Up', description: 'Keyboard Right Stick up fallback (I by default).' },
       { key: 'LookDown', label: 'Right Stick Down', pad: 'RS Down', description: 'Keyboard Right Stick down fallback (K by default).' },
       { key: 'LookLeft', label: 'Right Stick Left', pad: 'RS Left', description: 'Keyboard Right Stick left fallback (J by default).' },
@@ -533,11 +534,12 @@ export const upscalingTabFields: string[] = [
 ]
 
 /** Game & everyday paths tab (launch preference + core user directories). */
-export const gameTabLaunchFields: string[] = ['gameLanguage', 'autoMinimize', 'skipIntro', 'weatherFix', 'rainFix', 'rain_fix']
+export const gameTabLaunchFields: string[] = ['gameLanguage', 'autoMinimize', 'skipIntro', 'weatherFix', 'rainFix']
 export const gameTabPathKeys: (keyof Paths)[] = ['gameDir', 'larpExe', 'dataDir', 'cacheDir', 'bindings']
 
 /** Advanced tuning fields moved cleanly out of everyday tabs. */
 export const advancedEngineFields: string[] = [
+  'rain_fix',
   'dlssPreset',
   'dlssInt8',
   'upscaler_sharpener',
@@ -562,49 +564,52 @@ export const advancedOverrideFields: string[] = ['mfgUnlocker', 'ultimateEdition
 
 /** Friendly player-facing description overrides for common settings.ini fields. */
 export const friendlyDescriptions: Record<string, string> = {
-  rain_fix: 'Auto follows the launcher toggle. On or Off overrides it and is saved by F10.',
+  perf_alerts: 'Shows a top warning when VRAM or shaders slow FPS. Press F11 to hide.',
+  first_person: 'First-person camera on foot and in vehicles. Press F7 to toggle.',
+  first_person_fov: 'Wider or narrower camera view in first person.',
+  rain_fix: 'Overrides Rain Fix live in game (Auto follows launcher).',
   display_mode: 'Press Alt+Enter to switch between windowed and borderless.',
   hdr: 'Turn on HDR in your display settings first.',
   hdr_peak_brightness: 'Set this to the peak brightness of your display.',
-  hdr_black_level: 'Lower gives deeper blacks. Raise it if shadows lose detail.',
+  hdr_black_level: 'Lower for deeper blacks, raise if shadows look crushed.',
   hdr_brightness: 'Overall brightness of the picture in HDR.',
   hdr_paper_white: 'Brightness of the HUD, menus and overlays in HDR.',
   resolution: '',
   frame_rate: '',
   upscaler: '',
-  upscaler_mode: 'Auto selects Quality on Series S and Performance on Series X.',
-  ray_reconstruction: 'Uses DLSS to reduce noise in reflections and lighting.',
-  neural_rendering: 'Experimental DLSS 5 lighting and detail, off by default. Requires native Windows, a current driver and an active upscaler. Get Runtimes under System. RTX 50 uses NVIDIA-signed dlss/nvngx_dlssnr.dll. RTX 20/30/40 uses unsigned openNR dlss-nr-compat/nvngx_dlssnr.dll, verified by SHA-256. Reduces FPS and uses more VRAM.',
-  neural_rendering_scale: 'At 25%, the model processes fewer pixels, but lighting and fine detail may look softer. Display resolution stays the same.',
+  upscaler_mode: 'Higher quality looks sharper. Performance gives more FPS.',
+  ray_reconstruction: 'Uses AI to make ray-traced reflections and shadows cleaner.',
+  neural_rendering: 'Experimental AI lighting boost for RTX GPUs. Heavy on FPS and VRAM.',
+  neural_rendering_scale: 'Lower values boost FPS with softer AI lighting.',
   upscaler_sharpening: '',
-  upscaler_sharpener: 'RCAS reduces halos. CAS (DLSS) brings out fine detail. NIS sharpens edges.',
+  upscaler_sharpener: 'RCAS looks natural, CAS (DLSS) boosts detail, NIS sharpens edges.',
   frame_generation: 'Adds extra frames for smoother motion.',
   frame_generator: 'DLSS needs an RTX card. FSR works on most GPUs.',
-  reflex: 'Reduces the delay between input and what you see.',
-  frame_warp: 'Experimental. Adjusts the camera just before display without moving the HUD. Requires an NVIDIA RTX GPU, nvngx_latewarp.dll (install via Get Runtimes under System) and an active upscaler. Works without Frame Generation or with DLSS Frame Generation. FSR and XeSS Frame Generation are unsupported. Off by default.',
-  frame_warp_reach: 'Limits how far Frame Warp can rotate each frame. The default of 1.9° matches the NGX single-pass gather kernel. Higher values may cause artifacts at the edges of the screen.',
-  texture_detail: 'Lower this if you run out of video memory.',
-  decoration_resolution_shift: '0 keeps tattoos and decals at full resolution. Each step halves the resolution, down to 1/8 at 3. Restart the game to apply.',
+  reflex: 'Lowers input lag. Boost keeps GPU clocks high.',
+  frame_warp: 'Experimental RTX camera warp for snappier aim. Needs an upscaler.',
+  frame_warp_reach: 'Max camera shift per frame. Above 1.9 deg may blur screen edges.',
+  texture_detail: 'Lower this if you run out of VRAM.',
+  decoration_resolution_shift: 'Controls tattoo and decal sharpness (0 = full, 3 = 1/8). Restart required.',
   motion_blur: '',
   depth_of_field: 'Blurs objects outside the focus area.',
   vignette: 'Darkens the corners of the screen.',
   aim_vignette: 'Darkens corners when aiming or driving fast.',
-  dark_edges: 'Turn back on if you see blocky edges.',
+  dark_edges: 'Removes dark screen borders. Turn back on if edges look blocky.',
   heat_haze: 'Adds a shimmer above hot surfaces.',
   draw_scale: 'Lower this to show fewer distant objects and improve FPS.',
   crowd_density: 'Fewer pedestrians can improve FPS in busy areas.',
   traffic_density: 'Fewer vehicles can improve FPS in busy areas.',
-  panel_scale: 'Size of the F9 performance overlay. Smaller covers less of the HUD.',
-  left_stick_sensitivity: 'Controller only. Below 100%, a full push no longer reaches full speed.',
-  left_stick_curve: 'Controller only. Quadratic softens small movements and keeps full speed at the edge.',
-  right_stick_sensitivity: 'Controller only. Below 100%, a full push no longer reaches full speed.',
-  right_stick_curve: 'Controller only. Quadratic softens small movements and keeps full speed at the edge.',
+  panel_scale: 'Scales the F9 FPS overlay.',
+  left_stick_sensitivity: 'Adjusts left stick speed. Below 100% caps movement speed.',
+  left_stick_curve: 'Quadratic gives finer precision on small stick movements.',
+  right_stick_sensitivity: 'Adjusts right stick speed. Below 100% caps turn speed.',
+  right_stick_curve: 'Quadratic gives finer precision on small stick movements.',
   gamma: '',
   scaling_mode: 'Sets the render resolution when upscaling is off.',
   taa: 'Smooths jagged edges over several frames.',
   motion_blur_limit: '',
   motion_blur_scale: '',
-  sync_interval: 'How many screen refreshes each frame stays visible.',
+  sync_interval: 'VSync frame divider (1 = full refresh rate, 2 = half).',
 }
 
 export const decorationResolution = {
@@ -796,12 +801,31 @@ export const icons = {
 // verified memory budgets for the output that the game actually creates.
 const seriesSNative = new Set(['1280x720', '1280x800', '1664x936', '1680x1050', '1920x1080', '1920x1200', '2560x1440'])
 
-export function outputSize(profile: string, resolution: string): string {
+type Display = Pick<Hardware, 'displayWidth' | 'displayHeight'>
+
+export const resolutionChoices = [
+  '3840x2400', '3840x2160', '3440x1440', '2560x1600', '2560x1440', '1920x1200',
+  '1920x1080', '1680x1050', '1664x936', '1280x800', '1280x720',
+]
+
+// Same ranking as hardware::default_resolution. Choices descend by pixel count.
+export function outputSize(profile: string, resolution: string, display?: Display): string {
   if (resolution !== 'default') return resolution
-  return profile === 'series-s' ? '1920x1080' : '3840x2160'
+  const { displayWidth: width, displayHeight: height } = display ?? {}
+  const x = profile === 'series-x'
+  if (width == null || height == null) return x ? '3840x2160' : '1920x1080'
+  const cap = x ? 3840 * 2400 : 2560 * 1440
+  let largest: string | undefined
+  for (const size of resolutionChoices) {
+    const [w, h] = size.split('x').map(Number)
+    if (w > width || h > height || w * h > cap) continue
+    if (w * height === h * width) return size
+    largest ??= size
+  }
+  return largest ?? '1280x720'
 }
 
-export function fitBadges(key: string, launch: LaunchOptions): string[] {
+export function fitBadges(key: string, launch: LaunchOptions, display?: Display): string[] {
   switch (key) {
     case 'ray_reconstruction':
     case 'neural_rendering': return ['Experimental', 'Heavy VRAM']
@@ -810,17 +834,17 @@ export function fitBadges(key: string, launch: LaunchOptions): string[] {
     case 'frame_generation': return ['Heavy VRAM']
     case 'console': return launch.console === 'series-x' ? ['Heavy VRAM'] : []
     case 'resolution': {
-      const [w, h] = outputSize(launch.console, launch.resolution).split('x').map(Number)
+      const [w, h] = outputSize(launch.console, launch.resolution, display).split('x').map(Number)
       return h >= 1440 || w * h >= 2560 * 1440 ? ['Heavy VRAM'] : []
     }
     default: return []
   }
 }
 
-export function allowsNative(profile: string, resolution: string, upscaler: string, nvidia: boolean): boolean {
+export function allowsNative(profile: string, resolution: string, upscaler: string, nvidia: boolean, display?: Display): boolean {
   if (profile !== 'series-s') return true
   return nvidia && (upscaler === 'dlss' || upscaler === 'default')
-    && seriesSNative.has(outputSize(profile, resolution))
+    && seriesSNative.has(outputSize(profile, resolution, display))
 }
 
 const renderScales = new Map([
@@ -833,11 +857,11 @@ export function defaultUpscalerMode(profile: string): string {
 }
 
 // Preview the requested size. F9 reports the actual dispatch after any backend fallback.
-export function renderDimensions(profile: string, resolution: string, mode: string, upscaler: string, nvidia: boolean): string {
-  const output = outputSize(profile, resolution)
+export function renderDimensions(profile: string, resolution: string, mode: string, upscaler: string, nvidia: boolean, display?: Display): string {
+  const output = outputSize(profile, resolution, display)
   const backend = upscaler === 'default' ? (nvidia ? 'dlss' : 'fsr') : upscaler
   const effective = mode === 'default' || mode === 'auto' ? defaultUpscalerMode(profile)
-    : mode === 'native' && !allowsNative(profile, resolution, upscaler, nvidia) ? 'quality' : mode
+    : mode === 'native' && !allowsNative(profile, output, upscaler, nvidia) ? 'quality' : mode
   const scale = renderScales.get(effective)
   if (!scale || !/^\d+x\d+$/.test(output) || !['dlss', 'fsr', 'xess'].includes(backend)) return ''
   const unit = backend === 'dlss' && scale === 1 ? 1 : 16

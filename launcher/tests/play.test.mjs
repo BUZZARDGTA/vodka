@@ -2,18 +2,18 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 import { runInNewContext } from 'node:vm'
 import ts from 'typescript'
-import { advancedEngineFields, graphicsTabFields, hdrSliderFields, postfxFields, upscalingTabFields, worldFields } from '../src/controls.ts'
+import { hdrSliderFields } from '../src/controls.ts'
 import { ShaderStats } from '../src/shaderStats.ts'
 import { launcherScript, statements } from './launcher-source.mjs'
 
 // Exercise the actual page logic, mocking only the host, storage and queues.
-const names = ['getFieldDimState', 'runAction', 'upscalingPresetLabel', 'applyGraphicsPreset', 'applyBestPreset', 'applyPreset', 'presetOverrides', 'upscalingPreset', 'graphicsPresets',
+const names = ['getFieldDimState', 'runAction',
   'showFirstRun', 'requiredSetupFailure', 'firstRunReady', 'firstRunPlayHint', 'firstRunSubtitle',
-  'matchesPreset', 'graphicsSnapshot', 'settingValue', 'formatChoiceLabel', 'beginPreparation', 'finishPreparation',
+  'settingValue', 'formatChoiceLabel', 'beginPreparation', 'finishPreparation',
   'setPlayWhenDone', 'playWhenDone', 'preparationInputs', 'preparationPaths', 'shadersReady', 'isPlaying',
   'playHeading', 'statusText', 'updateTopbarLiveChip', 'updateActionbar', 'updateShaderDrawer', 'runtimeNote', 'dlssFgStackState',
   'requestPlayAfterFocus', 'renderFactsBarInner']
-const variables = ['TITLE_CASE', 'profiles', 'snapshotKey', 'snapshot', 'activeInputs', 'preparedInputs', 'launchAfter', 'focusAfterStart']
+const variables = ['TITLE_CASE', 'activeInputs', 'preparedInputs', 'launchAfter', 'focusAfterStart']
 const parts = statements.filter(node =>
   (ts.isFunctionDeclaration(node) && names.includes(node.name?.text)) ||
   (ts.isVariableStatement(node) && variables.includes(node.declarationList.declarations[0].name.getText())))
@@ -24,7 +24,7 @@ function fixture(nvidia = true) {
   const elements = {}
   const writes = []
   const state = {
-    advancedEngineFields, graphicsTabFields, hdrSliderFields, postfxFields, upscalingTabFields, worldFields, elements, writes,
+    hdrSliderFields, elements, writes,
     ready: true, hardwarePending: false, values: { frame_rate: '40' }, pendingSettingWrites: {},
     config: { launch: { console: 'series-s', resolution: '1920x1080' }, paths: { cacheDir: 'cache' } },
     shaderStats: new ShaderStats(), telemetry: { startedAt: 1000 }, Date: { now: () => 11000 },
@@ -39,61 +39,6 @@ function fixture(nvidia = true) {
   runInNewContext(script, state)
   return state
 }
-
-test('presets use one batch, preserve resolution and cap, and describe actual GPU choices', () => {
-  for (const nvidia of [true, false]) {
-    const s = fixture(nvidia)
-    for (const [id, mode, draw, density] of [
-      ['performance', 'performance', '80%', '65%'], ['balanced', 'quality', '100%', '100%'],
-      ['quality', 'native', '125%', '100%'],
-    ]) {
-      s.applyGraphicsPreset(id)
-      const [config, batch] = s.writes.splice(0)
-      assert.equal(config, 'config')
-      assert.equal(s.writes.length, 0)
-      assert.equal(batch.frame_generation, '2x')
-      assert.equal(batch.frame_generator, nvidia ? 'dlss' : 'fsr')
-      assert.equal(batch.upscaler, batch.frame_generator)
-      assert.equal(batch.upscaler_mode, mode)
-      assert.equal(batch.draw_scale, draw)
-      assert.equal(batch.crowd_density, density)
-      assert.equal(batch.traffic_density, density)
-      assert.equal(batch.reflex, nvidia ? 'on' : undefined)
-      assert.equal(s.config.launch.useMfgUnlocker, nvidia ? true : undefined)
-      assert.equal(s.config.launch.console, id === 'quality' ? 'series-x' : 'series-s')
-      assert.equal(s.config.launch.resolution, '1920x1080')
-      assert.equal(s.values.frame_rate, '40')
-      const selected = s.graphicsPresets().find(s.matchesPreset)
-      assert.equal(selected.id, id)
-      assert.match(selected.description, nvidia ? /DLSS FG 2×/ : /FSR FG 2×/)
-      assert.ok(selected.description.includes(draw) && selected.description.includes(density))
-      assert.doesNotMatch(selected.description, /Gi?B/)
-      if (!nvidia) assert.doesNotMatch(selected.description, /Reflex|DLAA|MFG/)
-    }
-  }
-})
-
-test('individual changes clear the preset and the Settings shortcut remains limited to upscaling', () => {
-  const s = fixture()
-  s.hardwarePending = true
-  s.applyGraphicsPreset('quality')
-  assert.deepEqual(s.writes, [])
-  s.hardwarePending = false
-  s.applyGraphicsPreset('balanced')
-  for (const [target, key, value] of [[s.config.launch, 'resolution', 'default'], [s.config.launch, 'console', 'series-x'],
-    [s.values, 'frame_rate', '60'], [s.values, 'upscaler', 'fsr'], [s.values, 'motion_blur', 'off'], [s.values, 'taa', '0']]) {
-    const previous = target[key]
-    target[key] = value
-    assert.equal(s.graphicsPresets().find(s.matchesPreset), undefined, key)
-    if (previous == null) delete target[key]
-    else target[key] = previous
-    assert.equal(s.graphicsPresets().find(s.matchesPreset).id, 'balanced')
-  }
-  s.applyBestPreset()
-  assert.deepEqual(s.writes.at(-1), {
-    upscaler: 'dlss', upscaler_mode: 'quality', frame_generator: 'dlss', frame_generation: '2x', reflex: 'on',
-  })
-})
 
 test('Play when done is consumed once and only a successful current run establishes readiness', () => {
   const s = fixture()
@@ -275,45 +220,12 @@ test('Play and Settings install only missing components and preserve a custom gr
       for (const pkg of s.packages) if (ids.includes(pkg.id)) pkg.status = 'Verified'
     }
     const note = s.runtimeNote('dlss')
-    assert.match(note, /Until they're installed, the game uses FSR/)
+    assert.match(note, /Install Streamline and MFG-Unlocker/)
     assert.equal(note.match(/data-action="install-dlss-fg"/g)?.length, 1)
     await s.runAction('install-dlss-fg', { dataset: {} })
     assert.deepEqual(installs, ['streamline', 'mfg'])
     assert.deepEqual([s.config, s.values], before)
     assert.deepEqual(s.writes, [])
     assert.equal(s.runtimeNote('dlss'), '')
-    await s.runAction('apply-best-preset')
-    assert.equal(s.config.launch.useMfgUnlocker, true)
-    assert.equal(s.values.frame_generation, '2x')
-    assert.equal(s.writes.length, 2)
-  }
-})
-
-test('N05 presets describe, write and match the effective values with pinned frame generation', () => {
-  for (const nvidia of [true, false]) {
-    const s = fixture(nvidia)
-    s.config.linux = { pins: { frame_generation: 'off' } }
-    s.definitions = new Map([['frame_generation', { label: 'Frame generation' }]])
-    const feedback = []
-    const flush = s.flushSettingWrites
-    s.flushSettingWrites = label => { feedback.push(label); flush() }
-    s.applyBestPreset()
-    s.applyGraphicsPreset('balanced')
-    const selected = s.graphicsPresets().find(s.matchesPreset)
-    assert.equal(selected.id, 'balanced')
-    for (const text of [selected.description, ...feedback]) {
-      assert.doesNotMatch(text, /2[×x]/)
-      assert.match(text, /Unchanged by preset · Frame generation: Off/)
-    }
-    assert.equal(feedback.length, 2)
-    for (const changes of s.writes.filter(write => typeof write === 'object')) {
-      assert.equal('frame_generation' in changes, false)
-      assert.equal(changes.upscaler, nvidia ? 'dlss' : 'fsr')
-    }
-    assert.equal(s.settingValue('frame_generation'), 'off')
-    delete s.config.linux.pins.frame_generation
-    s.applyBestPreset()
-    assert.equal(s.settingValue('frame_generation'), '2x')
-    assert.match(feedback.at(-1), /2×/)
   }
 })

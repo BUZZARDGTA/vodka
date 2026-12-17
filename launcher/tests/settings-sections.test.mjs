@@ -12,7 +12,6 @@ import { LAUNCHER_LANGUAGES, setLanguage, t } from '../src/i18n.ts'
 import {
   actionContexts, bindingChanged, bindingConflicts, bindingDefaults, defaultKeys, resetBinding,
 } from '../src/pages/settings/bindings.ts'
-
 registerHooks({
   resolve(specifier, context, next) {
     return next(specifier.startsWith('.') && !specifier.endsWith('.ts') ? specifier + '.ts' : specifier, context)
@@ -54,13 +53,19 @@ test('each editable launcher, title, path and binding setting has exactly one se
   ].sort())
 })
 
-test('Game pairs the experimental rain toggle with its live F10 override', () => {
+test('Display offers all three console profiles and Advanced holds the live rain override', () => {
   const game = settingsSections(definitions).find(s => s.id === 'game')
   const toggle = launchFields.find(f => f.key === 'rainFix')
   assert.equal(toggle.label, 'Rain Fix (Experimental)')
   assert.equal(toggle.control, 'toggle')
   assert.ok(game.keys.includes('rainFix'))
-  assert.ok(game.keys.includes('rain_fix'))
+  assert.ok(!game.keys.includes('rain_fix'))
+  const advanced = settingsSections(definitions).find(s => s.id === 'advanced')
+  assert.ok(advanced.keys.includes('rain_fix') && !advanced.keys.includes('console'))
+  assert.ok(settingsSections(definitions).find(s => s.id === 'graphics').keys.includes('console'))
+  const field = launchFields.find(f => f.key === 'console')
+  assert.equal(field.label, 'Console profile')
+  assert.deepEqual(field.choices.map(([id]) => id), ['series-s', 'series-x', 'ps5-pro'])
   assert.equal(regular.find(m => m[1] === 'rain_fix')[3], 'Now')
 })
 
@@ -114,36 +119,11 @@ test('percentage sliders round-trip all runtime choices, including irregular ste
   }
 })
 
-test('all 13 catalogs and English fallback cover the eight stick messages', async () => {
-  globalThis.document = { documentElement: {} }
-  const messages = new Set(stickKeys.flatMap(key => [
-    regular.find(m => m[1] === key)[0].match(/label: "([^"]+)"/)[1],
-    friendlyDescriptions[key],
-    ...(segmentedTitleControls[key] ?? []).map(o => o.label),
-  ]))
-  assert.equal(messages.size, 8)
-  const locales = LAUNCHER_LANGUAGES.map(([code]) => code).filter(code => code !== 'auto' && code !== 'en')
-  assert.equal(new Set(locales).size, 13)
-  try {
-    for (const code of locales) {
-      const catalog = (await import('../src/locales/' + code + '.ts')).default
-      await setLanguage(code, null)
-      for (const message of messages) {
-        assert.ok(catalog[message]?.trim(), code + ' missing ' + message)
-        assert.equal(t(message), catalog[message], code + ' ' + message)
-      }
-    }
-  } finally {
-    await setLanguage('en', null)
-  }
-  for (const message of messages) assert.equal(t(message), message)
-})
-
 test('search combines translated and source hints, keys, raw settings, and safely highlighted punctuation', async () => {
   globalThis.document = { documentElement: {} }
   await setLanguage('de', null)
-  const translated = t('Console Profile')
-  assert.notEqual(translated, 'Console Profile')
+  const translated = t('Console profile')
+  assert.notEqual(translated, 'Console profile')
   assert.ok(matchesTerms(searchAliases('console'), searchTerms(translated + ' Series S')))
   const rawSetting = { key: 'bvh_quality', label: 'Ray-tracing structure quality', description: 'Ray detail', choices: ['high'] }
   assert.ok(matchesTerms(searchAliases(rawSetting.key, rawSetting), searchTerms('BVH_ detail high')))
@@ -245,6 +225,7 @@ function resetFixture() {
     values: { frame_rate: '30', draw_scale: '85%', bvh_quality: 'high' }, pendingSettingWrites: { frame_rate: '60' },
     bindingChanged, bindingsState: { ...bindingDefaults, invertY: true, keys: defaultKeys },
     hasCustomTokenOverrides: () => false, detectActivePreset: () => 'ember', readUiScale: () => 'auto',
+    activeConsoleProfile: () => 'series-x', clearPresetHistory() {},
     confirmSection: async () => false, saveConfig: () => calls.push('config'),
     flushSettingWrites: () => calls.push({ ...state.pendingSettingWrites }), drawSettingsTabContent() {},
   }
@@ -264,6 +245,23 @@ test('Changed combines live edits, optional paths, bindings and raw settings wit
   assert.deepEqual(changed(), ['bvh_quality', 'console', 'draw_scale', 'language', 'theme', 'uiScale'])
   state.config.rememberWindowState = false
   assert.deepEqual(changed(), ['bvh_quality', 'console', 'draw_scale', 'language', 'rememberWindowState', 'theme', 'uiScale'])
+})
+
+test('Display reset clears active Pro detail in the same batch and preserves the graphics tier', async () => {
+  const { state, calls } = resetFixture()
+  state.confirmSection = async () => true
+  state.activeConsoleProfile = () => 'ps5-pro'
+  state.consoleProfileEdit = id => {
+    assert.equal(id, 'series-s')
+    return { settings: { bvh_quality: 'default', ray_reconstruction: 'default', reflex: 'on' } }
+  }
+  Object.assign(state.values, { bvh_quality: 'ultra', ray_reconstruction: 'on', reflex: 'boost' })
+  await state.resetActiveSettingsTab({})
+  assert.deepEqual(calls, [
+    { frame_rate: 'default', bvh_quality: 'default', ray_reconstruction: 'default', reflex: 'on' }, 'config',
+  ])
+  assert.equal(state.config.launch.console, 'series-s')
+  assert.deepEqual(state.values, { draw_scale: '85%', reflex: 'on' })
 })
 
 test('section reset requires confirmation, cannot run through filters and only resets that section', async () => {

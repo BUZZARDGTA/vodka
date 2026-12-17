@@ -46,14 +46,14 @@ function outputCost(output: string): number {
 function measure(hw: Hardware | undefined, launch: LaunchOptions, values: Values, linux: boolean): ConfigFit {
   const arch = hw?.arch ?? 'unknown'
   const x = launch.console === 'series-x'
-  const output = outputSize(launch.console, launch.resolution)
+  const output = outputSize(launch.console, launch.resolution, hw)
   const nvidia = hw?.vendorId === 0x10de || ['turing', 'ampere', 'ada', 'blackwell'].includes(arch)
   const up = values.upscaler ?? 'default'
   const dlss = nvidia && (up === 'dlss' || up === 'default')
   const rr = dlss && values.ray_reconstruction === 'on'
   const mode = values.upscaler_mode ?? 'default'
   const effective = mode === 'default' || mode === 'auto' ? defaultUpscalerMode(launch.console)
-    : mode === 'native' && !allowsNative(launch.console, launch.resolution, up, nvidia) ? 'quality' : mode
+    : mode === 'native' && !allowsNative(launch.console, output, up, nvidia) ? 'quality' : mode
   const fg = values.frame_generation === '2x' ? 45 : values.frame_generation === '3x' ? 60 : values.frame_generation === '4x' ? 75 : 0
   const segments: Segment[] = []
   let estimate = 0
@@ -148,6 +148,6 @@ export function fitSignature(hw: Hardware | undefined, config: Config, values: V
   const { console, resolution, dlssPreset, dlssInt8 } = config.launch
   const keys = ['upscaler', 'upscaler_mode', 'frame_generator', 'frame_generation', 'ray_reconstruction', 'neural_rendering', 'frame_warp']
   const effective: Values = { ...values, ...config.linux?.pins }
-  return JSON.stringify([hw?.arch, hw?.vendorId, hw?.vramBytes, console, resolution, dlssPreset, dlssInt8,
+  return JSON.stringify([hw?.arch, hw?.vendorId, hw?.vramBytes, console, outputSize(console, resolution, hw), dlssPreset, dlssInt8,
     ...keys.map(key => effective[key] ?? 'default')])
 }

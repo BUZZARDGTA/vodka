@@ -925,7 +925,7 @@ unsafe fn apply_draw_scale(block: *mut u8, opts: &[Opt], scale: Option<f64>) {
             Some(s) => match o.def.key {
                 "lod_scale" => {
                     if base > 0.0 {
-                        (base * s).clamp(0.15, 4.0)
+                        (base * s).clamp(base.min(0.5), 4.0)
                     } else {
                         base
                     }
@@ -1565,6 +1565,33 @@ fn thread() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn low_draw_scale_floors_objects_but_keeps_scaling_grass_and_culling() {
+        let mut opts = options(Path::new("settings.ini"), &file::File::parse(""));
+        opts.retain(|o| is_draw_scale_controlled(o.def.key));
+        assert_eq!(opts.len(), 3);
+        for o in &mut opts {
+            o.env = None;
+            o.title = Some(if o.def.key == "small_cull_threshold" { 0.5 } else { 1.0 });
+        }
+        let mut block = vec![0u8; BLOCK_SIZE];
+        for scale in [0.2, 0.3, 0.4, 0.5, 0.7] {
+            // SAFETY: all three fields belong to this full-sized settings block.
+            unsafe { apply_draw_scale(block.as_mut_ptr(), &opts, Some(scale)) };
+            for o in &opts {
+                let expected = match o.def.key {
+                    "lod_scale" => scale.max(0.5),
+                    "grass_lod" => scale,
+                    "small_cull_threshold" => 0.5 / scale,
+                    _ => unreachable!(),
+                };
+                // SAFETY: read the same initialized fields.
+                let actual = unsafe { get(block.as_ptr(), o.def.target) }.unwrap();
+                assert!((actual - expected).abs() < 1e-6, "{} at {scale}", o.def.key);
+            }
+        }
+    }
 
     #[test]
     fn upscaler_mode_keeps_auto_distinct_from_every_explicit_choice() {

@@ -52,7 +52,9 @@ import {
   resolveEffectiveTokens,
 } from './palette'
 import { changePath, pickPath, refreshReady } from './paths'
-import { refreshSettings, refreshSettingsBackup, saveConfig, saveTitleSetting } from './persistence'
+import { applyConsoleProfile, applyPreset, smartFrameGeneration } from './graphics-presets'
+import { clearTrimUndo } from './vram-fit'
+import { refreshSettings, saveConfig, saveTitleSetting } from './persistence'
 import { el, formatTimestamp } from './render'
 import { beginPreparation, finishPreparation } from './preparation'
 import { applyUiScale, writeUiScale } from './scale'
@@ -164,8 +166,14 @@ function wireEvents(): void {
         const key = button.dataset.segKey
         const val = button.dataset.segValue
         if (kind === 'setting') {
-          saveTitleSetting(key, val)
+          if (state.tab === 'Play' && key === 'frame_generation') {
+            if (state.hardwarePending || state.config.linux?.pins.frame_generation) return
+            applyPreset(smartFrameGeneration(val === '2x'), t('Frame generation'))
+          } else saveTitleSetting(key, val)
           refreshSettingsViewPreservingFocus()
+        } else if (key === 'console') {
+          clearTrimUndo()
+          applyConsoleProfile(val)
         } else {
           setLaunchOptionValue(key as keyof LaunchOptions, val)
         }
@@ -175,6 +183,9 @@ function wireEvents(): void {
         if (kind === 'setting') {
           saveTitleSetting(key, 'default')
           refreshSettingsViewPreservingFocus()
+        } else if (key === 'console') {
+          clearTrimUndo()
+          applyConsoleProfile(state.boot.defaultLaunch.console)
         } else if (key === 'mfgUnlocker') {
           await changePath('mfgUnlocker', '')
         } else {
@@ -445,13 +456,11 @@ function wireEvents(): void {
   window.addEventListener('focus', () => {
     if (state.tab === 'Mods') void refreshMods()
     void refreshSettings()
-    void refreshSettingsBackup()
   })
 
   window.setInterval(() => {
     if (!document.hidden && (state.tab === 'Settings' || state.tab === 'Play')) {
       void refreshSettings()
-      if (state.tab === 'Settings') void refreshSettingsBackup()
     }
   }, 2500)
 
@@ -556,7 +565,6 @@ async function main(): Promise<void> {
 
   void refreshReady()
   void refreshSettings()
-  void refreshSettingsBackup()
   void refreshBindings()
   if (state.config.paths.larpExe) {
     void refreshRuntimes(false)

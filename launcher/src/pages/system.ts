@@ -2,8 +2,9 @@ import { renderRunnerSetup, setupReport } from '../runner-settings'
 import { backendText } from '../backend-text'
 import { icons } from '../controls'
 import { setNotice } from '../feedback'
+import { applyPresetSettings, consoleProfileEdit } from '../graphics-presets'
 import { t } from '../i18n'
-import { flushSettingWrites, saveConfig, saveTitleSetting } from '../persistence'
+import { saveConfig } from '../persistence'
 import {
   compactGpuName,
   el,
@@ -360,14 +361,15 @@ async function applySetupFix(id: string): Promise<boolean> {
     if (id === 'preset') {
       const preset = recommendedPreset()
       if (preset) {
+        const { launch, settings } = consoleProfileEdit(preset.console)
         if (state.config.launch.console !== preset.console) {
-          state.config.launch.console = preset.console
+          Object.assign(state.config.launch, launch)
           await saveConfig(t('Console: Series S'))
         }
         if (preset.texture !== 'default' && settingValue('texture_detail') !== preset.texture) {
-          saveTitleSetting('texture_detail', preset.texture, t('Texture Detail'))
-          await flushSettingWrites(t('Recommended settings'))
+          settings.texture_detail = preset.texture
         }
+        await applyPresetSettings(settings, t('Recommended settings'))
       }
       state.setupResults[id] = t('Recommended settings applied.')
     } else if (id === 'gpu') {

@@ -15,7 +15,7 @@ mod profile;
 pub(crate) use launch::*;
 pub(crate) use profile::*;
 mod hardware;
-pub(crate) use hardware::detect;
+pub(crate) use hardware::{detect, primary_display};
 pub(crate) use paths::*;
 
 use crate::config::Config;

@@ -4,7 +4,7 @@ import { registerHooks } from 'node:module'
 import test from 'node:test'
 import { runInNewContext } from 'node:vm'
 import ts from 'typescript'
-import { fitBadges } from '../src/controls.ts'
+import { fitBadges, outputSize } from '../src/controls.ts'
 import { launcherScript, modules, statements } from './launcher-source.mjs'
 
 registerHooks({
@@ -88,15 +88,18 @@ test('badges follow the selected profile, default output size and experimental p
 
 // Run the real hint, meter and preset writer with the same host boundaries as Play.
 const view = modules.find(file => file.fileName === 'vram-fit.ts')
-const preset = statements.find(node => ts.isFunctionDeclaration(node) && node.name?.text === 'applyPreset')
+const presets = modules.find(file => file.fileName === 'graphics-presets.ts')
+const graphics = presets.statements.filter(node => !ts.isImportDeclaration(node))
 const profileHandlers = statements.filter(node => ts.isFunctionDeclaration(node) &&
   ['profileEditBlocked', 'editProfile', 'profileError', 'isBusyProcess'].includes(node.name?.text))
-const script = launcherScript([...view.statements.filter(node => !ts.isImportDeclaration(node)), preset, ...profileHandlers]
+const script = launcherScript([...view.statements.filter(node => !ts.isImportDeclaration(node)), ...graphics, ...profileHandlers]
   .map(node => node.getText().replace(/^export /, '')).join('\n'))
 
 function fixture(storage = new Map()) {
   const app = {
     config: config({ console: 'series-x', dlssPreset: 'M' }), hardware: ampere, hardwarePending: false,
+    isNvidiaGpu: () => true, dlssFgStackState: () => ({}), t: String, refreshSettingsViewPreservingFocus() {},
+    settingValue: key => app.pendingSettingWrites[key] ?? app.values[key] ?? 'default',
     settingsLoaded: true, values: { ...stacked }, pendingSettingWrites: {}, writes: [], evaluateConfigFit, trimEdits, fitSignature,
     tx: (key, ...params) => key.replace(/\{(\d+)\}/g, (_, index) => params[index]), icons: { close: 'X' },
     getLanguage: () => 'en', updateQuickGraphics() {}, saveConfig: async () => {},
@@ -284,7 +287,6 @@ test('profile operations refresh fit and drop Trim Undo even for identical setti
       boot: {}, settingsRequest: 7, settingsLoaded: false,
       updateChrome() {}, el() {}, document: { querySelectorAll: () => [] },
       flushPendingWrites: async () => { calls.push('flush') },
-      refreshSettingsBackup: async () => { calls.push('backup') },
       invoke: async command => { calls.push(command); return [next, values] },
       setNotice(message) { assert.equal(message, undefined) },
       renderPane() {
@@ -294,7 +296,7 @@ test('profile operations refresh fit and drop Trim Undo even for identical setti
       },
     })
     await app.editProfile({ kind, name: 'New' })
-    assert.deepEqual(calls, ['flush', 'edit_profile', 'backup', 'render'])
+    assert.deepEqual(calls, ['flush', 'edit_profile', 'render'])
     assert.equal(app.settingsRequest, 8)
     assert.equal(app.config, next)
     assert.equal(app.values, values)
@@ -302,5 +304,71 @@ test('profile operations refresh fit and drop Trim Undo even for identical setti
     assert.doesNotMatch(app.hint, /undo-fit/)
     app.handleFitAction('undo-fit')
     assert.equal(app.writes.length, 1)
+  }
+})
+
+test('Auto uses monitor pixels, prefers matching aspect, and feeds the same budget as explicit output', () => {
+  for (const [displayWidth, displayHeight, s, x] of [
+    [undefined, undefined, '1920x1080', '3840x2160'],
+    [3840, 2400, '1920x1200', '3840x2400'],
+    [3840, 2160, '2560x1440', '3840x2160'],
+    [3440, 1440, '2560x1440', '3440x1440'],
+    [2880, 1800, '1920x1200', '2560x1600'],
+    [1366, 768, '1280x720', '1280x720'],
+    [1024, 600, '1280x720', '1280x720'],
+  ]) {
+    const hw = { ...ampere, displayWidth, displayHeight }
+    for (const [console, resolution] of [['series-s', s], ['series-x', x]]) {
+      assert.equal(outputSize(console, 'default', hw), resolution)
+      assert.equal(outputSize(console, '3840x2400', hw), '3840x2400')
+      assert.deepEqual(evaluateConfigFit(hw, config({ console }), {}), evaluateConfigFit(hw, config({ console, resolution }), {}))
+    }
+  }
+})
+
+test('Series S at Max FPS still offers granular Trim and Undo when over budget', () => {
+  const app = fixture()
+  app.config = config()
+  app.values = { neural_rendering: 'on', ray_reconstruction: 'on' }
+  app.applyGraphicsPreset('max-fps')
+  const original = { ...app.values }
+  assert.equal(app.currentFit().verdict, 'over')
+  assert.match(app.renderFitHint(), /trim-fit/)
+  app.handleFitAction('trim-fit')
+  assert.deepEqual({ ...app.writes.at(-1) }, { neural_rendering: 'off' })
+  assert.notEqual(app.currentFit().verdict, 'over')
+  assert.equal(app.activeConsoleProfile(), 'series-s')
+  assert.equal(app.graphicsPresets().find(app.matchesPreset).id, 'max-fps')
+  assert.match(app.renderFitHint(), /undo-fit/)
+  app.handleFitAction('undo-fit')
+  assert.deepEqual(app.values, original)
+  assert.equal(app.currentFit().verdict, 'over')
+})
+
+test('Trim simulates whole profile and tier steps and restores both with one Undo', () => {
+  for (const [gb, resolution, profile, tier] of [
+    [9, 'default', 'series-x', 'quality'],
+    [8, 'default', 'series-s', 'quality'],
+    [8, '3840x2160', 'series-s', 'performance'],
+  ]) {
+    const app = fixture()
+    app.values = {}
+    app.config = config({ resolution, useMfgUnlocker: false })
+    app.hardware = { ...ampere, vramBytes: 12 * 2 ** 30 }
+    app.applyConsoleProfile('ps5-pro')
+    app.applyGraphicsPreset('quality')
+    app.hardware = { ...ampere, vramBytes: gb * 2 ** 30 }
+    assert.equal(app.currentFit().verdict, 'over')
+    app.handleFitAction('trim-fit')
+    assert.equal(app.activeConsoleProfile(), profile)
+    assert.equal(app.graphicsPresets().find(app.matchesPreset).id, tier)
+    assert.equal(app.writes.length, 3)
+    assert.notEqual(app.currentFit().verdict, 'over')
+    assert.equal(app.config.launch.resolution, resolution)
+    assert.equal(app.values.frame_generation, '2x')
+    app.undoGraphicsPreset()
+    assert.equal(app.activeConsoleProfile(), 'ps5-pro')
+    assert.equal(app.graphicsPresets().find(app.matchesPreset).id, 'quality')
+    assert.equal(app.values.tree_tessellation_enabled, 'off')
   }
 })

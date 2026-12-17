@@ -236,6 +236,26 @@ fn shader_preparation_forwards_the_profile_without_creating_it() {
 }
 
 #[test]
+fn auto_resolution_overrides_only_a_different_console_default() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let mut cfg = shader_config(root);
+    cfg.launch.prepare_mode = "balanced".into();
+    for (console, resolution, expected) in [
+        ("series-s", "default", None),
+        ("series-x", "default", Some("1920x1080")),
+        ("series-x", "2560x1440", Some("2560x1440")),
+    ] {
+        cfg.launch.console = console.into();
+        cfg.launch.resolution = resolution.into();
+        for kind in [Kind::Play, Kind::Shaders] {
+            let cmd = build(&LaunchContext, &cfg, root, kind, None, true, Some((1920, 1080))).unwrap();
+            assert_eq!(child_env(&cmd, "LARP_RESOLUTION"), expected.map(std::ffi::OsStr::new));
+        }
+    }
+}
+
+#[test]
 fn balanced_matches_play_manifest_inputs_without_play_side_effects() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path();

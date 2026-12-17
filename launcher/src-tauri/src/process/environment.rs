@@ -131,7 +131,7 @@ pub(super) fn prepare_command_for_adapter(
     kind: Kind,
     warp: Option<&std::ffi::OsStr>,
 ) -> Result<Command> {
-    build(&LaunchContext, config, root, kind, warp, true)
+    build(&LaunchContext, config, root, kind, warp, true, None)
 }
 
 #[cfg(target_os = "linux")]
@@ -147,6 +147,7 @@ pub(crate) fn dry_check(mut config: Config) -> Result<String> {
         Kind::Play,
         ctx.inherited("LARP_WARP"),
         false,
+        None,
     )?;
     ctx.preflight(&child, true)
 }
@@ -158,6 +159,7 @@ pub(super) fn build(
     kind: Kind,
     warp: Option<&std::ffi::OsStr>,
     write: bool,
+    display: Option<(u32, u32)>,
 ) -> Result<Command> {
     let paths = &config.paths;
     config::validate_runner_target(&paths.larp_exe)?;
@@ -346,9 +348,16 @@ pub(super) fn build(
             _ => {}
         }
     }
-    if launch.resolution != DEFAULT {
+    let output = if launch.resolution == DEFAULT {
+        crate::hardware::default_resolution(&launch.console, display)
+    } else {
+        &launch.resolution
+    };
+    if launch.resolution != DEFAULT
+        || output != crate::hardware::default_resolution(&launch.console, None)
+    {
         let resolution = SETTINGS.iter().find(|def| def.key == "resolution").unwrap();
-        child.env(resolution.env.unwrap(), &launch.resolution);
+        child.env(resolution.env.unwrap(), output);
     }
     if launch.dlss_int8 != "off" {
         let dir = resolve_runtime_dir(root, &paths.game_dir, "dlss-int8", "dlssg_sm86.dll")

@@ -22,7 +22,7 @@ function fixture() {
     settingsQueue: Promise.resolve(), configQueue: Promise.resolve(), bindingsQueue: Promise.resolve(),
     window: { clearTimeout() {} }, document: { querySelectorAll: () => [select] },
     t: text => text, tx: text => text, el() {}, structuredClone,
-    updateSyncPill() {}, updateChrome() {}, refreshSettings() {}, refreshSettingsBackup() {}, refreshProfileControls() {},
+    updateSyncPill() {}, updateChrome() {}, refreshSettings() {}, refreshProfileControls() {},
     renderPane() { calls.push('render') }, clearTrimUndo() { calls.push('clear') },
     setNotice(message) { app.notice = message },
     async invoke(command, args) {

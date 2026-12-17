@@ -38,7 +38,7 @@ export function renderPins(): string {
   const options = state.config.linux
   if (!options) return ''
   return `<details class="runner-pins"><summary>${tx('Launch overrides')}</summary>
-    <p class="setting-desc">${tx('Overrides lock the corresponding F10 controls. Choose Inherit to use the environment or game settings.')}</p>
+    <p class="setting-desc">${tx('Locks settings at launch. Choose Inherit to use in-game choices.')}</p>
     ${pinKeys.map(id => {
       const def = state.definitions.get(id)
       return def ? selectField(id, def.label, options.pins[id] ?? '', ['', ...def.choices]) : ''

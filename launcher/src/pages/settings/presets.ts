@@ -1,20 +1,22 @@
-import { icons } from '../../controls'
-import { presetOverrides, upscalingPresetLabel } from '../../graphics-presets'
+import { icons, launchFields } from '../../controls'
+import { activeConsoleProfile, needsMoreVram, presetHistory } from '../../graphics-presets'
 import { t } from '../../i18n'
-import { getFieldDimState, isBusyProcess, isNvidiaGpu, settingValue, tx } from '../../render'
+import { getFieldDimState, isBusyProcess, isNvidiaGpu, renderSegmentedHtml, settingValue, tx } from '../../render'
 import { state } from '../../state'
 import { esc } from '../../ui'
 
-function renderUpscalingPreset(): string {
-  if (state.hardwarePending) return ''
-  const nvidia = isNvidiaGpu()
-  const excluded = presetOverrides().length > 0
-  return `<div class="upscaling-preset">
-    <span class="setting-desc">${esc(upscalingPresetLabel(nvidia))}
-      ${excluded ? `<button type="button" class="link-btn" data-jump-settings="game" data-show-overrides>${tx('Launch overrides')}</button>` : ''}</span>
-    <button type="button" class="btn sm" data-action="apply-best-preset">
-      ${nvidia ? tx('Apply RTX preset') : excluded ? tx('Apply FSR preset') : tx('Apply FSR 2× Setup')}
-    </button>
+export const consoleField = launchFields.find(field => field.key === 'console')!
+
+export function renderConsoleProfileControl(): string {
+  const current = activeConsoleProfile()
+  const gated = current !== 'ps5-pro' && needsMoreVram('ps5-pro')
+  const options = consoleField.choices!.map(([value, label]) =>
+    gated && value === 'ps5-pro' ? { value, label, disabled: true, title: 'Needs 12 GB VRAM' } : { value, label })
+  const control = renderSegmentedHtml('option', 'console', current, options, state.hardwarePending || !state.settingsLoaded)
+  const undo = state.tab === 'Settings' && presetHistory()?.undo?.launch.console
+  return `<div>${control}
+    ${gated ? `<div class="quick-hint">${tx('Needs 12 GB VRAM')}</div>` : ''}
+    ${undo ? `<button type="button" class="link-btn" data-action="undo-preset">${tx('Undo')}</button>` : ''}
   </div>`
 }
 
@@ -25,6 +27,9 @@ function renderDlssRuntimeCallouts(): string {
   const fgActive = fg !== 'default' && fg !== 'off'
   const wantsXess = settingValue('upscaler') === 'xess' || (fgActive && settingValue('frame_generator') === 'xess')
   const features = [
+    { enabled: isNvidiaGpu() && !state.config.linux && settingValue('neural_rendering') === 'on',
+      id: state.hardware?.arch === 'blackwell' ? 'dlss-nr' : 'dlss-nr-compat', label: t('Neural Rendering (DLSS 5)') },
+    { enabled: isNvidiaGpu() && settingValue('frame_warp') === 'on', id: 'dlss-latewarp', label: t('Reflex 2 Frame Warp') },
     { enabled: wantsXess, id: 'xess', label: 'Intel XeSS 3.0.2' },
     { enabled: dlssAvailable && settingValue('ray_reconstruction') === 'on', id: 'dlss-rr', label: t('DLSS Ray Reconstruction') },
     { enabled: dlssAvailable && state.config.launch.dlssInt8 !== 'off', id: 'dlss-int8', label: t('DLSS INT8 Accelerator') },
@@ -48,6 +53,4 @@ function renderDlssRuntimeCallouts(): string {
     .join('')
 }
 
-// One preset implementation serves Play and Settings.
-export { applyBestPreset } from '../../graphics-presets'
-export { renderDlssRuntimeCallouts, renderUpscalingPreset }
+export { renderDlssRuntimeCallouts }

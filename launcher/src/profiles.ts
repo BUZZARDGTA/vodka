@@ -6,7 +6,6 @@ import { icons } from './controls'
 import { setNotice } from './feedback'
 import { t } from './i18n'
 import { flushPendingWrites } from './pages/settings'
-import { refreshSettingsBackup } from './persistence'
 import { el, profileEditBlocked, tx } from './render'
 import { state } from './state'
 import type { Config, Values } from './types'
@@ -33,10 +32,21 @@ function renderProfileSelect(id: string): string {
   </div>`
 }
 
+export function renderPlayProfiles(): string {
+  const compact = state.config.activeProfile === 'Default' && Object.keys(state.config.profiles).length <= 1
+  return `<div class="section-head">
+    <span class="section-title">${tx('Settings profile')}</span>
+    <button type="button" class="link-btn" data-action="manage-profiles">${tx('Manage profiles')}${icons.arrowRight}</button>
+  </div>${compact ? '' : `<div class="quick-item">
+    <small class="quick-copy quick-hint">${tx('Choose the settings to use next time you play.')}</small>
+    <div class="quick-pair">${renderProfileSelect('play-profile')}</div>
+  </div>`}`
+}
+
 // Preserve the focused slider or text field on the first automatic save.
 function refreshProfileControls(): void {
-  const play = el('play-profile')
-  if (play) play.parentElement!.outerHTML = renderProfileSelect('play-profile')
+  const play = el('play-profiles')
+  if (play) play.innerHTML = renderPlayProfiles()
   const bar = el('settings-profile-bar')
   if (bar && !bar.hidden) bar.innerHTML = renderProfileControls()
   views.updateChrome()
@@ -108,9 +118,7 @@ async function editProfile(action: ProfileOperation): Promise<void> {
     state.values = titleSettings
     state.settingsLoaded = true
     state.saveFlashText = ''
-    clearTrimUndo()
-    // Selecting another profile discards the PS5 Pro preset's backup.
-    void refreshSettingsBackup()
+    clearTrimUndo(true)
     setNotice()
     views.renderPane()
   } catch (error) {

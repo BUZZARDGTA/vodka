@@ -87,14 +87,6 @@
 .settings-group mark { background: var(--accent-soft); color: var(--accent); }
 .settings-group .reload-ini { align-self: end; }
 .settings-group .quick-runtime { grid-column: 1 / -1; }
-.upscaling-preset {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  flex-wrap: wrap;
-  gap: 8px;
-}
-.upscaling-preset .setting-desc { flex: 1 1 180px; }
 .experimental-warning {
   padding: 12px 14px;
   border-radius: var(--r);

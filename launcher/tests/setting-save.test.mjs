@@ -9,7 +9,7 @@ import { vendor } from '../src/runtimePlan.ts'
 // Evaluate the real launcher handlers without booting Tauri (same pattern as rollback.test.mjs).
 const names = [
   'saveTitleSetting', 'formatChoiceLabel', 'settingValue', 'frameGenerationOptions', 'isNvidiaGpu', 'isIntelGpu', 'neuralRenderingGpu',
-  'generatorSelect', 'detectHardware', 'compactGpuName', 'getFieldDimState', 'presetOverrides', 'renderQuickGraphicsInner', 'renderTitleSettingRow', 'refreshSettings',
+  'detectHardware', 'compactGpuName', 'getFieldDimState', 'renderQuickGraphicsInner', 'renderTitleSettingRow', 'refreshSettings',
   'formatSliderReadout',
 ]
 const variables = ['TITLE_CASE']
@@ -57,11 +57,12 @@ function detecting(tab, saved) {
     updateQuickGraphics() { app.html = app.renderQuickGraphicsInner() },
     drawSettingsTabContent() { app.html = app.renderTitleSettingRow(app.definitions.get('frame_generator')) },
     renderSegmentedHtml(_kind, key, _current, _options, disabled) {
-      return key === 'frame_generator' ? (disabled ? 'generator-disabled' : 'generator-enabled') : ''
+      return key.startsWith('frame_gen') ? key + (disabled ? '-disabled' : '-enabled') : ''
     },
     icons: {}, friendlyDescriptions: {}, esc: String, tx: String, isTitleModified: () => true,
     percentageKeys: new Set(), displayChoice: app.settingValue, renderResolutionSelectHtml: () => '', renderUpscalerModeSelectHtml: () => '',
-    renderPresetRow: () => ({ hint: '', control: '' }), runtimeNote: () => '', renderFitHint: () => '',
+    consoleField: { label: 'Console profile', description: '' }, renderConsoleProfileControl: () => '',
+    renderPresetRow: () => '', runtimeNote: () => '', renderFitHint: () => '',
   })
   if (tab === 'Play') app.updateQuickGraphics()
   else app.drawSettingsTabContent()
@@ -72,11 +73,11 @@ function detecting(tab, saved) {
 test('Play and Settings wait for GPU detection before accepting Auto or reset, then save once', async () => {
   for (const [tab, gpu, amount] of [['Play', amd, '3x'], ['Settings', intel, '4x']]) {
     const app = detecting(tab, { frame_generator: 'xess', frame_generation: amount })
-    assert.match(app.html, tab === 'Play' ? /<select [^>]*data-setting="frame_generator" disabled>/ : /generator-disabled/)
+    assert.match(app.html, tab === 'Play' ? /frame_generation-disabled/ : /frame_generator-disabled/)
     if (tab === 'Settings') assert.match(app.html, /data-revert-key="frame_generator"[^>]* disabled>/)
     app.probe.resolve(gpu)
     await app.done
-    assert.match(app.html, tab === 'Play' ? /<select [^>]*data-setting="frame_generator">/ : /generator-enabled/)
+    assert.match(app.html, tab === 'Play' ? /frame_generation-enabled/ : /frame_generator-enabled/)
     assert.doesNotMatch(app.html, /data-revert-key="frame_generator"[^>]* disabled>/)
     assert.equal(app.settingValue('frame_generation'), amount)
     assert.equal(app.flashes.length, 0)
@@ -97,7 +98,7 @@ test('NVIDIA, unknown and failed probes unlock Auto without rewriting high multi
       await assert.rejects(app.done, /GPU unavailable/)
       assert.equal(app.compactGpuName(undefined), 'No GPU reported')
     }
-    assert.match(app.html, /<select [^>]*data-setting="frame_generator">/)
+    assert.match(app.html, /frame_generation-enabled/)
     assert.equal(app.flashes.length, 0)
     app.saveTitleSetting('frame_generator', 'default')
     assert.deepEqual(app.batch, { frame_generator: 'default' })
@@ -118,7 +119,7 @@ test('probe completion cannot edit an Auto profile loaded during startup or undo
   off.saveTitleSetting('frame_generation', 'default')
   off.probe.resolve(intel)
   await off.done
-  assert.match(off.html, /<select [^>]*data-setting="frame_generator" disabled>/)
+  assert.match(off.html, /frame_generation-enabled/)
   assert.deepEqual(off.batch, { frame_generation: 'default' })
   assert.equal(off.flashes.length, 1)
 })

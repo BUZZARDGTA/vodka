@@ -7,14 +7,13 @@ import { LAUNCHER_LANGUAGES, t } from '../../i18n'
 import {
   PALETTE_PRESETS, detectActivePreset, getPreset, hasCustomTokenOverrides, resolveEffectiveTokens,
 } from '../../palette'
-import { isNvidiaGpu, renderFieldByKey, renderPathSettingRow, tx } from '../../render'
+import { isNvidiaGpu, renderFieldByKey, renderLaunchFieldRow, renderPathSettingRow, tx } from '../../render'
 import { renderUiScaleControl } from '../../scale'
 import { state } from '../../state'
 import { esc } from '../../ui'
 import { renderKeybindsTab } from '../keybinds'
 import { renderLauncherRows } from '../settings-launcher-rows'
-import { renderPs5ProPreset } from './ps5-pro'
-import { renderDlssRuntimeCallouts, renderUpscalingPreset } from './presets'
+import { consoleField, renderConsoleProfileControl, renderDlssRuntimeCallouts } from './presets'
 import type { Section } from './sections'
 
 function renderAppearanceSection(): string {
@@ -143,7 +142,10 @@ function folderRows(): string {
 }
 
 function fields(keys: string[]): string {
-  return `<div class="flat-rows">${keys.map(renderFieldByKey).join('')}</div>`
+  const rows = keys.map(key => key === 'console'
+    ? renderLaunchFieldRow(consoleField, renderConsoleProfileControl())
+    : renderFieldByKey(key))
+  return `<div class="flat-rows">${rows.join('')}</div>`
 }
 
 function group(label: string, contents: string): string {
@@ -152,10 +154,8 @@ function group(label: string, contents: string): string {
 
 export function renderSection(section: Section, filtering: boolean): string {
   switch (section.id) {
-    case 'graphics':
-      return (filtering ? '' : renderPs5ProPreset()) + fields(section.keys)
     case 'upscaling':
-      return (filtering ? '' : renderUpscalingPreset() + renderDlssRuntimeCallouts()) + fields(section.keys)
+      return (filtering ? '' : renderDlssRuntimeCallouts()) + fields(section.keys)
     case 'keybinds':
       return renderKeybindsTab()
     case 'game':

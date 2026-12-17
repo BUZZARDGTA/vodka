@@ -19,7 +19,6 @@ import { filterRow, highlighted, searchTerms } from './settings/search'
 import { changedSettings } from './settings/defaults'
 import './settings/settings.css'
 
-export { applyBestPreset } from './settings/presets'
 export { resetActiveSettingsTab, resetSetting } from './settings/defaults'
 
 // A binding save can enqueue a config save when it creates bindings.ini.
@@ -208,7 +207,7 @@ function drawSettingsTabContent(): void {
       }
       row.dataset.rowKey = key
       const flagged = fit.flagged_controls.includes(key)
-      for (const badge of fitBadges(key, state.config.launch)) {
+      for (const badge of fitBadges(key, state.config.launch, state.hardware)) {
         row.querySelector('.setting-label-row')?.insertAdjacentHTML('beforeend',
           `<span class="fit-badge${flagged ? ' flagged' : ''}">${tx(badge)}</span>`)
       }

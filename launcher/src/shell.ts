@@ -1,9 +1,7 @@
 import { requiredSetupFailure, syncRunnerControls } from './runner-settings'
 import { actionbar, requestPlayAfterFocus, updateActionbar, updateTopbarLiveChip } from './actionbar'
-import { applyGraphicsPreset } from './graphics-presets'
-import { handleFitAction } from './vram-fit'
-import { replaceSettings } from './ps5-pro-preset'
-import { ps5ProBlocked } from './pages/settings/ps5-pro'
+import { applyGraphicsPreset, resetExperimental, undoGraphicsPreset } from './graphics-presets'
+import { clearTrimUndo, handleFitAction } from './vram-fit'
 import { setPlayWhenDone } from './preparation'
 import { checkForUpdates, dismissUpdate, drawUpdateUi, guardRepeat, showPreviousVersions, showUpdate, updateLocksClose, updateMenu } from './updates'
 import { icons, pathsReady } from './controls'
@@ -16,7 +14,6 @@ import { modsPage, refreshMods, runModAction } from './pages/mods'
 import { playHeading, playPage, updateFactsBar, updateQuickGraphics, updateShaderDrawer } from './pages/play'
 import { refreshSaveSources, runSaveAction, savesPage } from './pages/saves'
 import {
-  applyBestPreset,
   drawSettingsTabContent,
   flushPendingWrites,
   refreshSettingsViewPreservingFocus,
@@ -185,7 +182,6 @@ function updateChrome(): void {
   for (const btn of document.querySelectorAll<HTMLButtonElement>('[data-runtime]')) {
     btn.disabled = isBusyProcess() || state.runtimeBusy || !!state.setupBusy || state.updateInstalling || btn.dataset.unavailable === 'true'
   }
-  for (const btn of document.querySelectorAll<HTMLButtonElement>('.ps5-pro-preset button')) btn.disabled = ps5ProBlocked()
   for (const btn of document.querySelectorAll<HTMLButtonElement>('[data-action="install-dlss-fg"]')) {
     btn.disabled = isBusyProcess() || state.runtimeBusy || !!state.setupBusy || state.updateInstalling || !state.config.paths.larpExe
   }
@@ -562,16 +558,14 @@ async function runAction(name: string, triggerBtn?: HTMLButtonElement): Promise<
       handleFitAction(name)
       break
     case 'graphics-preset':
+      clearTrimUndo()
       applyGraphicsPreset(triggerBtn?.dataset.profile ?? '')
       break
-    case 'apply-best-preset':
-      applyBestPreset()
+    case 'undo-preset':
+      undoGraphicsPreset()
       break
-    case 'apply-ps5-pro-preset':
-      await replaceSettings('apply_ps5_pro_preset')
-      break
-    case 'restore-settings-backup':
-      await replaceSettings('restore_settings_backup')
+    case 'reset-experimental':
+      resetExperimental()
       break
     case 'install-dlss-fg':
       await installRuntimeIds(dlssFgStackState().missingIds)

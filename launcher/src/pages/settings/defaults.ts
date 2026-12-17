@@ -1,5 +1,6 @@
 import { pinKeys, type Pin } from '../../runner-settings'
 import { flashSaved } from '../../feedback'
+import { activeConsoleProfile, clearPresetHistory, consoleProfileEdit } from '../../graphics-presets'
 import { t } from '../../i18n'
 import { applyThemeToDocument, buildThemeForPreset, detectActivePreset, hasCustomTokenOverrides } from '../../palette'
 import { flushSettingWrites, saveConfig } from '../../persistence'
@@ -80,6 +81,18 @@ export async function resetActiveSettingsTab(hooks: ResetHooks): Promise<void> {
   const overrides = section.keys.filter(key => changed.has(key) && key.startsWith('runner-'))
   if (overrides.length) await resetOverrides(overrides)
   let launchChanged = false
+  if (keys.includes('console')) {
+    // Display reset must also leave Pro, without clearing unrelated custom detail.
+    if (activeConsoleProfile() === 'ps5-pro') {
+      const { settings } = consoleProfileEdit(state.boot.defaultLaunch.console)
+      for (const [key, value] of Object.entries(settings)) {
+        if (value === 'default') delete state.values[key]
+        else state.values[key] = value
+        state.pendingSettingWrites[key] = value
+      }
+    }
+    clearPresetHistory()
+  }
   for (const key of keys) {
     if (Object.hasOwn(state.boot.defaultLaunch, key)) {
       Object.assign(state.config.launch, { [key]: state.boot.defaultLaunch[key as keyof typeof state.boot.defaultLaunch] })

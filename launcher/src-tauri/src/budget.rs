@@ -69,8 +69,10 @@ fn measure(hw: &Hardware, config: &Config, values: &Values) -> ConfigFit {
     let value = |key: &str| values.get(key).map_or("default", String::as_str);
     let x = opt.console == "series-x";
     let output = match opt.resolution.as_str() {
-        "default" if x => "3840x2160",
-        "default" => "1920x1080",
+        "default" => crate::hardware::default_resolution(
+            &opt.console,
+            hw.display_width.zip(hw.display_height),
+        ),
         other => other,
     };
     let nvidia = hw.vendor_id == Some(0x10de)
@@ -305,12 +307,26 @@ mod tests {
             gpu: Some(name.into()),
             vendor_id: None,
             vram_bytes: (memory > 0.0).then_some((memory * 1_073_741_824.0) as usize),
+            display_width: None,
+            display_height: None,
             logical_cores: 8,
             os: String::new(),
             driver: None,
             driver_version: None,
             additional_adapters: vec![],
         }
+    }
+
+    #[test]
+    fn auto_budget_matches_explicit_primary_display_size() {
+        let mut hw = adapter("GeForce RTX 3080", 10.0);
+        hw.display_width = Some(1920);
+        hw.display_height = Some(1080);
+        let mut config = Config::default();
+        config.launch.console = "series-x".into();
+        let auto = evaluate_config_fit(&hw, &config, &Values::new());
+        config.launch.resolution = "1920x1080".into();
+        assert_eq!(auto, evaluate_config_fit(&hw, &config, &Values::new()));
     }
 
     #[test]

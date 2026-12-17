@@ -76,8 +76,9 @@ fn planned_with_writes(
     write: bool,
 ) -> Result<Command> {
     let warp = ctx.warp();
+    let display = crate::platform::primary_display();
     let create = |write| -> Result<Command> {
-        let mut child = build(ctx, config, root, kind, warp.as_deref(), write)?;
+        let mut child = build(ctx, config, root, kind, warp.as_deref(), write, display)?;
         append_action_args(&mut child, config, kind, translate);
         Ok(child)
     };

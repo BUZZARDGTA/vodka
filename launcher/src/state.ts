@@ -36,8 +36,6 @@ class LauncherState {
   hardware: Hardware | undefined
   hardwarePending = true
   settingsLoaded = false
-  /** The PS5 Pro preset's backup exists for the data folder and the selected profile. */
-  settingsBackup = false
   values: Values = {}
   definitions = new Map<string, Definition>()
   process: DiagnosticStatus | undefined

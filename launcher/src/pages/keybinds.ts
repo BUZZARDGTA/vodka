@@ -403,7 +403,7 @@ function renderKeybindsTab(): string {
     <div class="kb-toolbar">
       <div class="kb-toolbar-meta">
         <span id="kb-toolbar-path" class="kb-toolbar-path" title="${esc(state.bindingsSource?.path ?? '')}">${esc(state.bindingsSource?.path || 'bindings.ini')}${state.bindingsSource?.digest ? '' : tx(' (will be created on edit)')}</span>
-        <span class="kb-toolbar-hint">${tx('Click any binding to rebind with keyboard, mouse buttons (LMB–MB5), or scroll wheel. Esc cancels capture.')}</span>
+        <span class="kb-toolbar-hint">${tx('Click any key to rebind with keyboard or mouse. Press Esc to cancel.')}</span>
       </div>
       <button type="button" class="btn sm ghost" data-action="reload-bindings" title="${tx('Reload bindings.ini from disk')}">
         ${icons.refresh}<span>${tx('Reload')}</span>
@@ -414,12 +414,12 @@ function renderKeybindsTab(): string {
       <h3 class="adv-section-title">${tx('Mouse, Aim & Sprint')}</h3>
       <div class="flat-rows">
         ${renderBindingSwitch('nativeAim', 'Native 1:1 Mouse Aim',
-          'Hooks the game camera for raw 1:1 mouse input without stick acceleration.')}
+          'Raw PC mouse aiming without controller acceleration.')}
 
         <div class="setting-row" data-row-key="aimSensitivity">
           <div class="setting-info">
             <div class="setting-label-row"><label class="setting-label" id="kb-label-aimSensitivity" for="kb-range-aimSensitivity">${tx('1:1 Aim Sensitivity')}</label></div>
-            <p class="setting-desc">${tx('Radians per mouse count when Native 1:1 Aim is enabled (default 0.0015).')}</p>
+            <p class="setting-desc">${tx('Mouse aim speed when Native 1:1 Aim is on.')}</p>
           </div>
           <div class="setting-control-cell">
             <div class="kb-sens-control">
@@ -434,7 +434,7 @@ function renderKeybindsTab(): string {
         <div class="setting-row" data-row-key="sensitivity">
           <div class="setting-info">
             <div class="setting-label-row"><label class="setting-label" id="kb-label-sensitivity" for="kb-range-sensitivity">${tx('Stick Look Sensitivity')}</label></div>
-            <p class="setting-desc">${tx('Fallback right-stick deflection per pixel when Native Aim is off or in weapon wheel (default 0.135).')}</p>
+            <p class="setting-desc">${tx('Mouse look speed in menus, weapon wheel, or when Native Aim is off.')}</p>
           </div>
           <div class="setting-control-cell">
             <div class="kb-sens-control">
@@ -449,7 +449,7 @@ function renderKeybindsTab(): string {
         ${renderBindingSwitch('invertY', 'Invert Y-Axis')}
 
         ${renderBindingSwitch('menuMouse', 'Menu & Map Mouse Cursor',
-          'Enables hover selection, left/right click, wheel scroll, and map dragging with the mouse.')}
+          'Use your mouse to click menus and drag the map.')}
 
         <div class="setting-row" data-row-key="prompts">
           <div class="setting-info">
@@ -466,15 +466,15 @@ function renderKeybindsTab(): string {
         ${renderBindingSwitch(autoPadLayoutControl.key, autoPadLayoutControl.label, autoPadLayoutControl.description)}
 
         ${renderBindingSwitch('wheelWeaponSwitch', 'Scroll-Wheel Weapon Switch',
-          'Scroll wheel cycles weapons on foot and items inside the Weapon Wheel (Map zoom and Menus unaffected).')}
+          'Scroll wheel cycles weapons on foot and in the Weapon Wheel.')}
 
         ${renderBindingSwitch('keyboardDriving', 'Per-Seat Keyboard Driving & Aircraft',
-          'W/S gas and brake, Space for handbrake, boat jump or cinematic Auto Drive. In flight, W/S control throttle, Shift/Ctrl pitch, Q/E yaw and G landing gear. F5 toggles keyboard driving.')}
+          'Enables PC driving and flight controls. Press F5 in game to toggle.')}
 
         <div class="setting-row" data-row-key="vehicleAutoCenter">
           <div class="setting-info">
             <div class="setting-label-row"><span class="setting-label">${tx('Vehicle Camera Auto-Center')}</span></div>
-            <p class="setting-desc">${tx('Auto keeps the camera free for 1.5 seconds after mouse movement. Press F8 to switch modes.')}</p>
+            <p class="setting-desc">${tx('Recenters the car camera after moving the mouse. F8 toggles.')}</p>
           </div>
           <div class="setting-control-cell">
             ${renderChoices('kb-autocenter', 'vehicleAutoCenter', 'Vehicle Camera Auto-Center', b.vehicleAutoCenter, autoCenterOptions)}

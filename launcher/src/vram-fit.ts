@@ -1,7 +1,10 @@
 import { evaluateConfigFit, fitSignature, trimEdits, type ConfigFit } from './budget'
 import { icons } from './controls'
-import { applyPreset } from './graphics-presets'
-import { getLanguage } from './i18n'
+import {
+  activeConsoleProfile, applyPreset, applyWithUndo, clearPresetHistory, consoleProfileEdit,
+  graphicsPresets, matchesPreset, type GraphicsPreset,
+} from './graphics-presets'
+import { getLanguage, t } from './i18n'
 import { tx } from './render'
 import { state } from './state'
 import { views } from './views'
@@ -13,7 +16,8 @@ try { dismissed = localStorage.getItem(storageKey) } catch { /* session only */ 
 let lastTrim: { signature: string; dataDir: string; undo: ReturnType<typeof trimEdits>['undo'] } | undefined
 
 // Identical fit signatures can belong to different profiles.
-export function clearTrimUndo(): void {
+export function clearTrimUndo(profileChanged = false): void {
+  if (profileChanged) clearPresetHistory()
   lastTrim = undefined
 }
 
@@ -73,6 +77,34 @@ export function renderFitBar(fit: ConfigFit): string {
   </div>`
 }
 
+// Try lower console profiles first. Keep the player's tier and frame generation
+// whenever possible and commit the whole trim as one undoable settings batch.
+function lowerTier(fit: ConfigFit) {
+  const presets = graphicsPresets()
+  const active = presets.findIndex(matchesPreset)
+  const profile = activeConsoleProfile()
+  if (active < 0 && profile !== 'ps5-pro') return undefined // Custom: use granular trims.
+
+  const edit: GraphicsPreset = { launch: {}, settings: {} }
+  const measure = () => evaluateConfigFit(state.hardware,
+    { ...state.config, launch: { ...state.config.launch, ...edit.launch } },
+    { ...fitValues(), ...edit.settings })
+  let result = fit
+  for (const id of profile === 'ps5-pro' ? ['series-x', 'series-s'] : profile === 'series-x' ? ['series-s'] : []) {
+    Object.assign(edit, consoleProfileEdit(id))
+    result = measure()
+    if (result.verdict !== 'over') return edit
+  }
+  for (let i = active - 1; i >= 0; i--) {
+    for (const [key, value] of Object.entries(presets[i].settings)) {
+      if (key !== 'frame_generator' && key !== 'frame_generation') edit.settings[key] = value
+    }
+    result = measure()
+    if (result.verdict !== 'over') return edit
+  }
+  return result.estimated_gb < fit.estimated_gb ? edit : undefined
+}
+
 export function renderFitHint(): string {
   const fit = currentFit()
   if (!fit.budget_gb || dismissed || (!lastTrim && fit.verdict !== 'over')) return ''
@@ -95,6 +127,9 @@ export function handleFitAction(action: 'trim-fit' | 'undo-fit' | 'dismiss-fit')
     applyPreset(lastTrim.undo)
     lastTrim = undefined
   } else if (action === 'trim-fit' && fit.verdict === 'over' && fit.trim_actions.length && !lastTrim) {
+    const tier = lowerTier(fit)
+    if (tier) return applyWithUndo(tier, t('Graphics settings trimmed.'))
+    clearPresetHistory()
     const { apply, undo } = trimEdits(state.config, fitValues(), fit.trim_actions)
     applyPreset(apply)
     lastTrim = { signature: signature(), dataDir: state.config.paths.dataDir, undo }
