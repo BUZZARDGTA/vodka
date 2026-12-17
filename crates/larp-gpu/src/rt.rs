@@ -251,6 +251,21 @@ fn made() -> Option<&'static Ready> {
     READY.get().and_then(Option::as_ref)
 }
 
+fn raytracing_support(query: windows::core::Result<D3D12_RAYTRACING_TIER>) -> windows::core::Result<bool> {
+    query.map(|tier| tier.0 >= D3D12_RAYTRACING_TIER_1_1.0)
+}
+
+#[test]
+fn options5_failure_is_distinct_from_an_insufficient_tier() {
+    use windows::Win32::Foundation::E_INVALIDARG;
+    let failure = windows::core::Error::from_hresult(E_INVALIDARG);
+    assert_eq!(raytracing_support(Err(failure)).unwrap_err().code(), E_INVALIDARG);
+    assert!(!raytracing_support(Ok(D3D12_RAYTRACING_TIER_NOT_SUPPORTED)).unwrap());
+    assert!(!raytracing_support(Ok(D3D12_RAYTRACING_TIER_1_0)).unwrap());
+    assert!(raytracing_support(Ok(D3D12_RAYTRACING_TIER_1_1)).unwrap());
+    assert!(raytracing_support(Ok(D3D12_RAYTRACING_TIER(12))).unwrap());
+}
+
 fn make_ready() -> Option<Ready> {
     let _zone = larp_tracy::zone!("ray tracing: set-up");
     let host = host()?;
@@ -263,10 +278,21 @@ fn make_ready() -> Option<Ready> {
             size_of_val(&options) as u32,
         )
     };
-    let tier = if asked.is_ok() { options.RaytracingTier.0 } else { 0 };
+    let supported = match raytracing_support(asked.map(|()| options.RaytracingTier)) {
+        Ok(supported) => supported,
+        Err(error) => {
+            tracing::warn!(
+                hresult = format_args!("0x{:08X}", error.code().0 as u32),
+                %error,
+                "host ray tracing: D3D12 OPTIONS5 feature query failed"
+            );
+            return None;
+        }
+    };
+    let tier = options.RaytracingTier.0;
     TIER.store(tier as u64, Ordering::Relaxed);
     tracing::info!(tier = format_args!("{}.{}", tier / 10, tier % 10), "host ray tracing: the device's ray-tracing tier");
-    if tier < D3D12_RAYTRACING_TIER_1_1.0 {
+    if !supported {
         tracing::warn!("host ray tracing: needs tier 1.1 (inline ray queries, the tier-1.1 vertex formats)");
         return None;
     }
@@ -674,7 +700,8 @@ fn committed(size: u64, state: D3D12_RESOURCE_STATES, what: &'static str) -> Opt
 
 // ---- counts ----
 
-static TIER: AtomicU64 = AtomicU64::new(0);
+// A failed or unattempted OPTIONS5 query is distinct from a reported tier of zero.
+static TIER: AtomicU64 = AtomicU64::new(u64::MAX);
 
 const C_BUILDS: usize = 0;
 const C_UPDATES: usize = 1;
@@ -7753,14 +7780,14 @@ pub(crate) fn report(frames: f64) {
     let pc: Vec<Vec<u64>> = P.iter().map(|p| p.iter().map(|v| v.swap(0, Ordering::Relaxed)).collect()).collect();
     let declared = std::mem::take(&mut *DECLARED.lock().unwrap_or_else(|e| e.into_inner()));
     let per = |i: usize| c[i] as f64 / frames;
+    let ready = made();
     let tier = TIER.load(Ordering::Relaxed);
-    let Some(ready) = made() else {
+    let Some(ready) = ready else {
+        let tier = if tier == u64::MAX { "unknown".to_owned() } else { format!("{}.{}", tier / 10, tier % 10) };
         tracing::debug!(
-            "  host ray tracing: not running (builder hooked {}, tier {}.{}); prebuilds answered by the console \
+            "  host ray tracing: not running (builder hooked {}, tier {tier}); prebuilds answered by the console \
              library per frame {:.2}",
             crate::bvh::hooked(),
-            tier / 10,
-            tier % 10,
             per(C_PREBUILD_CONSOLE),
         );
         return;

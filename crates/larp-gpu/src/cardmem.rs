@@ -553,6 +553,12 @@ fn host_memory_mb() -> [Option<u64>; 4] {
     ]
 }
 
+// Includes holes and retained capacity. This is neither a placement limit
+// nor a pressure input. Keep this out of refresh_look and the LOOK lock.
+fn pool_free_mb(pools: crate::texheap::PoolBytes) -> [u64; 5] {
+    pools.map(|[heap, taken]| heap.saturating_sub(taken) >> 20)
+}
+
 /// The card's memory in one line, in every build: the use against the
 /// budget and target, the streamed textures' heaps and what they hold, the
 /// compaction (`crate::mips` `compact`), the pool and the pressure. The
@@ -560,9 +566,10 @@ fn host_memory_mb() -> [Option<u64>; 4] {
 /// (LarpCity PR #5691.)
 fn summary(level: u32, pool: u64, pool_budget: u64, refused: u64, f: Figures, interval: BudgetWindow) {
     let mb = |b: u64| b >> 20;
-    let (heaps, taken) = crate::texheap::blocks()
-        .zip(crate::texheap::bytes())
-        .map_or((0, 0), |([_, pooled, all], [_, taken])| (pooled, taken.saturating_sub(all.saturating_sub(pooled))));
+    let (heaps, taken, pool_free_mb) = crate::texheap::block_usage()
+        .map_or((0, 0, None), |([_, pooled, all, taken], pools)| {
+            (pooled, taken.saturating_sub(all.saturating_sub(pooled)), Some(pool_free_mb(pools)))
+        });
     let [moved, moved_bytes, dropped, no_room] = crate::mips::compacted();
     let a = crate::hostmem::now();
     let pools = a
@@ -585,6 +592,8 @@ fn summary(level: u32, pool: u64, pool_budget: u64, refused: u64, f: Figures, in
         pc_ram_free_mb,
         pc_commit_free_mb,
         free_in_layer_heaps_mb = free,
+        pool_free_mb = ?pool_free_mb,
+        pool_order = "medium,targets,4KiB,large,huge",
         card_mb = mb(f.used),
         budget_mb = mb(f.budget),
         target_mb = mb(f.target()),
@@ -915,6 +924,14 @@ pub(crate) fn line(a: &crate::hostmem::Account, kept: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pool_free_space_preserves_all_five_indices_and_saturates() {
+        let mib = 1 << 20;
+        let pools = [[2 * mib, 1], [4 * mib, 2 * mib], [3 * mib, 0], [mib, mib + 1], [7 * mib, 2 * mib]];
+        assert_eq!(pool_free_mb(pools), [1, 2, 3, 0, 5]);
+        assert_eq!(pool_free_mb([[0, 0]; 5]), [0; 5]);
+    }
 
     const GIB: u64 = 1 << 30;
     /// A Series S-like budget: what the system gives an 8 GB card.

@@ -2025,7 +2025,9 @@ pub(crate) const HITCH_REFLEX: usize = 6;
 pub(crate) const HITCH_FRAME_WAIT: usize = 7;
 pub(crate) const HITCH_HEAPFEED: usize = 8;
 pub(crate) const HITCH_PSO_WAIT: usize = 9;
-static HITCH_US: [std::sync::atomic::AtomicU64; 10] = [const { std::sync::atomic::AtomicU64::new(0) }; 10];
+/// Aggregate CPU residency fence waits, charged to the frame where each completes.
+pub(crate) const HITCH_RESIDENCY: usize = 10;
+static HITCH_US: [std::sync::atomic::AtomicU64; 11] = [const { std::sync::atomic::AtomicU64::new(0) }; 11];
 static HITCH_DRAWN_PREV: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 #[inline]
@@ -3259,7 +3261,11 @@ static PENDING_CLOSES: std::sync::atomic::AtomicUsize = std::sync::atomic::Atomi
 
 fn defer_close() -> bool {
     static DEFER: OnceLock<bool> = OnceLock::new();
-    *DEFER.get_or_init(|| default_enabled("LARP_DEFER_CLOSE"))
+    *DEFER.get_or_init(|| defer_close_requested(std::env::var("LARP_DEFER_CLOSE").ok().as_deref()))
+}
+
+fn defer_close_requested(value: Option<&str>) -> bool {
+    value.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "on" | "yes"))
 }
 
 // A parked list stays appendable until the submitter has recorded its last
@@ -3284,6 +3290,18 @@ mod closing {
     }
 
     impl<T> State<T> {
+        // Preparation may itself record commands, so decide whether to park
+        // only after flushing the recording. Submit only finishes parked work.
+        pub(super) fn recorded(prepare: impl FnOnce(), park: impl FnOnce() -> bool, close: impl FnOnce()) -> Self {
+            prepare();
+            if park() {
+                Self::Parked
+            } else {
+                close();
+                Self::Closed
+            }
+        }
+
         #[cfg(debug_assertions)]
         pub(super) fn assert_recording(&self) {
             debug_assert!(matches!(self, Self::Open | Self::Parked));
@@ -3458,6 +3476,55 @@ mod closing {
             let _lock = closer.queue.lock().unwrap();
             closer.alive.store(false, Ordering::Release);
             closer.work.notify_all();
+        }
+
+        #[test]
+        fn worker_close_is_default_and_can_be_rolled_back() {
+            for (value, deferred) in [(None, false), (Some("0"), false), (Some(" 1 "), true), (Some("off"), false)] {
+                assert_eq!(defer_close_requested(value), deferred);
+            }
+            assert_eq!(defer_close(), defer_close_requested(std::env::var("LARP_DEFER_CLOSE").ok().as_deref()));
+        }
+
+        #[test]
+        fn dirty_recording_closes_once_even_when_cancelled_before_submit() {
+            use std::cell::Cell;
+            for (defer, eligible) in [(false, true), (true, true), (true, false)] {
+                let dirty = Cell::new(true);
+                let closes = Cell::new(0);
+                let close = || {
+                    assert!(!dirty.get());
+                    closes.set(closes.get() + 1);
+                };
+                let mut state = State::<()>::recorded(
+                    || dirty.set(false),
+                    || {
+                        assert!(!dirty.get());
+                        defer && eligible
+                    },
+                    close,
+                );
+                assert_eq!(closes.get(), usize::from(!(defer && eligible)));
+                let mut retired = 0;
+                // Release/reset and then Drop both try to finish a cancelled list.
+                for _ in 0..2 {
+                    state.finish(close, |_| unreachable!(), || retired += 1);
+                }
+                assert!(matches!(state, State::Closed));
+                assert_eq!((closes.get(), retired), (1, usize::from(defer && eligible)));
+            }
+        }
+
+        #[test]
+        fn failed_worker_close_cannot_be_retried_as_parked_work() {
+            let mut state = State::<()>::Open;
+            // close_inline reports a fatal error and never returns on failure.
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                state = State::recorded(|| {}, || false, || panic!("native Close failed"));
+            }));
+            assert!(result.is_err());
+            assert!(matches!(state, State::Open));
+            state.finish(|| unreachable!(), |_| unreachable!(), || unreachable!());
         }
 
         #[test]
@@ -10087,7 +10154,7 @@ impl Host {
         let Some(prelude) = prelude else {
             return false;
         };
-        if copies.len() < 16 || !heap_scatter_on() {
+        if copies.len() < 8 || !heap_scatter_on() {
             return false;
         }
         let dst = copies[0].to;
@@ -11103,6 +11170,7 @@ impl Host {
     /// single `ExecuteCommandLists` batch (used when `card_before` needs to
     /// submit under `QUEUE_ORDER` behind earlier sends).
     fn flush_prelude_sends(&self, submitted: &mut [u64; 2], prelude: &mut PreludeSends) {
+        debug_assert!(prelude.card_send.is_none());
         if prelude.is_empty() {
             return;
         }
@@ -11169,7 +11237,13 @@ impl Host {
             return None;
         }
         let mut work = CARD_WORK.lock().unwrap_or_else(|e| e.into_inner());
-        let work = work.as_mut()?;
+        let Some(work) = work.as_mut() else {
+            // card_dirty has already stamped these ranges with the reservation.
+            if let Some(current) = order.as_deref_mut() {
+                publish_card_send(current, sent_as);
+            }
+            return None;
+        };
         // A copy whose shader writes are declared for the first time gets
         // its bytes from before, whole.
         let mut whole: Vec<Arc<crate::shadow::Shadow>> = Vec::new();
@@ -14163,26 +14237,28 @@ impl HostList {
     pub(crate) fn close(&self) {
         self.prepare_close();
         self.close_native();
+        *self.close_state() = closing::State::Closed;
     }
 
-    /// Finish the title's recording work on its worker. Keep a bounded
-    /// number of native lists available to the submitter for maintenance
-    /// appended after the title's final command unless `LARP_DEFER_CLOSE=0`
-    /// forces eager worker close.
+    /// Close on the recording worker by default. LARP_DEFER_CLOSE=1 keeps a
+    /// bounded set open for maintenance commands appended by the submitter.
     pub(crate) fn close_title(&self) {
-        self.prepare_close();
+        let state = closing::State::recorded(
+            || self.prepare_close(),
+            || self.try_park(),
+            || self.close_native(),
+        );
+        *self.close_state() = state;
+    }
+
+    fn try_park(&self) -> bool {
         let can_park = defer_close() && self.gpu_work.load(Ordering::Relaxed) >= GPU_COMMANDS && late() && !dred_on();
         #[cfg(feature = "diagnostics")]
         let can_park = can_park && crate::capture::folder().is_none() && !crate::passrec::on();
-        if can_park
+        can_park
             && PENDING_CLOSES
                 .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| (n < MOST_PENDING_CLOSES).then_some(n + 1))
                 .is_ok()
-        {
-            *self.close_state() = closing::State::Parked;
-        } else {
-            self.close_native();
-        }
     }
 
     fn close_state(&self) -> std::sync::MutexGuard<'_, closing::State> {
@@ -14225,10 +14301,7 @@ impl HostList {
 
     fn finish_pending_close(&self) {
         self.close_state().finish(
-            || {
-                self.record_close();
-                self.close_inline();
-            },
+            || self.close_native(),
             |ticket| {
                 closing::join(ticket, self);
                 self.closed_side(LEASE_LIST);
@@ -14251,7 +14324,6 @@ impl HostList {
     fn close_native(&self) {
         self.record_close();
         self.close_inline();
-        *self.close_state() = closing::State::Closed;
     }
 
     fn record_close(&self) {
@@ -17496,6 +17568,7 @@ impl Meter {
                     frame_wait_ms = format_args!("{:.1}", h_us[HITCH_FRAME_WAIT] as f64 / 1e3),
                     heapfeed_ms = format_args!("{:.1}", h_us[HITCH_HEAPFEED] as f64 / 1e3),
                     pso_wait_ms = format_args!("{:.1}", h_us[HITCH_PSO_WAIT] as f64 / 1e3),
+                    residency_ms = format_args!("{:.1}", h_us[HITCH_RESIDENCY] as f64 / 1e3),
                     copies_ms = format_args!("{:.1}", copies[0] as f64 / 1e3),
                     copies_mb = format_args!("{:.2}", copies[1] as f64 / 1e6),
                     copyback_ms = format_args!("{:.1}", back[0] as f64 / 1e3),
