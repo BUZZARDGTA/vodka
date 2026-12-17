@@ -74,6 +74,37 @@ try {
     }
     Set-FixtureFile "target/$odName" ('2' * 32)
     Set-FixtureFile 'target/shader-replace/nvidia-od/bbbbbbbbbbbbbbbb.compute.dxil' 'unrelated'
+    function Set-FixtureShaderPackHash([string]$Override) {
+        $hash = if ($Override) {
+            $Override
+        } else {
+            $entries = @(
+                'bbbbbbbbbbbbbbbb.compute.dxil',
+                "$shadow.dxil",
+                "nvidia-od/$shadow.dxil"
+            ) + @('cbvs', 'srvs', 'tsrvs', 'tuavs' | ForEach-Object { "bbbbbbbbbbbbbbbb.compute.$_" })
+            $sorted = [string[]]@($entries)
+            [Array]::Sort($sorted, [StringComparer]::Ordinal)
+            $packHasher = [Security.Cryptography.IncrementalHash]::CreateHash([Security.Cryptography.HashAlgorithmName]::SHA256)
+            $fileHasher = [Security.Cryptography.SHA256]::Create()
+            try {
+                $nul = [byte[]]@(0)
+                foreach ($n in $sorted) {
+                    $s = [IO.File]::OpenRead((Join-Path $fixture "target/shader-replace/$n"))
+                    try { $d = $fileHasher.ComputeHash($s) } finally { $s.Dispose() }
+                    $packHasher.AppendData([Text.Encoding]::UTF8.GetBytes($n))
+                    $packHasher.AppendData($nul)
+                    $packHasher.AppendData($d)
+                }
+                ([BitConverter]::ToString($packHasher.GetHashAndReset()) -replace '-', '').ToLowerInvariant()
+            } finally {
+                $packHasher.Dispose()
+                $fileHasher.Dispose()
+            }
+        }
+        Set-FixtureFile 'launcher/src-tauri/src/pcsetup.rs' "const SHADER_PACK_SHA256: &str = `"$hash`";`n"
+    }
+    Set-FixtureShaderPackHash ''
     $id = 'VODKA-BUILD-ID:aaaaaaaaaaaa-20260101000000;'
     Set-FixtureFile 'target/x86_64-pc-windows-msvc/release/vodka.exe' $id
     Set-FixtureFile 'target/launcher/release/larp-launcher.exe' $id
@@ -241,6 +272,9 @@ try {
         Assert-PackageFailure 'RETIRED'
     }
     Set-FixtureFile $rust ($list + '"aaaaaaaaaaaaaaaa.pixel"];')
+    Set-FixtureShaderPackHash ('0' * 64)
+    Assert-PackageFailure 'SHADER_PACK_SHA256.*disagrees'
+    Set-FixtureShaderPackHash ''
     Set-FixtureFile 'launcher/src-tauri/icons/icon-8.png' 'unexpected'
     Assert-PackageFailure '\?\? launcher/src-tauri/icons/icon-8\.png'
     Remove-Item -LiteralPath (Join-Path $fixture 'launcher/src-tauri/icons/icon-8.png')
@@ -249,6 +283,7 @@ try {
     Set-FixtureFile 'target/shader-replace/bbbbbbbbbbbbbbbb.compute.dxil' ('1' * 32)
     Set-FixtureFile "target/shader-replace/$shadow.dxil" ('0' * 32)
     Set-FixtureFile "target/$odName" ('2' * 32)
+    Set-FixtureShaderPackHash ''
     & $packager -TargetDir $target -SkipBuild -SkipInstaller -AllowDirty
     Write-Host 'Release packaging checks passed.'
 } finally {
