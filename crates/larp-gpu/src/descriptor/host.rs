@@ -2322,7 +2322,7 @@ impl HostHeap {
     }
 
     /// Makes slot `index` (a dynamic one) a null SRV matching `encoded_shape`
-    /// (`1,2,4,5,6,7,10,11`, bit `0x80` = uint component type), reading zeros.
+    /// (`1,2,4,5,6,7,9,10,11`, bit `0x80` = uint component type), reading zeros.
     pub(crate) fn null_srv_of_shape(&self, index: u32, encoded_shape: u8) {
         let shape = encoded_shape & 0x7F;
         if shape == 11 {
@@ -2377,6 +2377,16 @@ impl HostHeap {
                     Texture2DArray: D3D12_TEX2D_ARRAY_SRV {
                         MipLevels: 1,
                         ArraySize: 1,
+                        ..Default::default()
+                    },
+                },
+            ),
+            9 => (
+                D3D12_SRV_DIMENSION_TEXTURECUBEARRAY,
+                D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                    TextureCubeArray: D3D12_TEXCUBE_ARRAY_SRV {
+                        MipLevels: 1,
+                        NumCubes: 1,
                         ..Default::default()
                     },
                 },
@@ -3618,7 +3628,7 @@ pub(super) fn write_slot_shape<B>(shifts: Option<&Shifts<B>>, index: u32, shape:
 }
 
 /// Encodes a D3D12 SRV's `(ViewDimension, Format)` into the DXIL shape byte
-/// (`1,2,4,5,6,7,10,11`; `0` if unsupported).
+/// (`1,2,4,5,6,7,9,10,11`; `0` if unsupported).
 fn srv_desc_shape(desc: Option<&D3D12_SHADER_RESOURCE_VIEW_DESC>, texture: Option<&ID3D12Resource>) -> u8 {
     let (dim, _fmt, raw_buf) = if let Some(d) = desc {
         let raw_buf = d.ViewDimension == D3D12_SRV_DIMENSION_BUFFER && {
@@ -3679,6 +3689,7 @@ fn srv_desc_shape(desc: Option<&D3D12_SHADER_RESOURCE_VIEW_DESC>, texture: Optio
         D3D12_SRV_DIMENSION_TEXTURECUBE => 5,
         D3D12_SRV_DIMENSION_TEXTURE1DARRAY => 6,
         D3D12_SRV_DIMENSION_TEXTURE2DARRAY => 7,
+        D3D12_SRV_DIMENSION_TEXTURECUBEARRAY => 9,
         D3D12_SRV_DIMENSION_BUFFER => 10,
         _ => 0,
     }
@@ -5614,6 +5625,18 @@ pub(super) fn null_view(at: D3D12_CPU_DESCRIPTOR_HANDLE) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cube_array_srvs_have_a_distinct_shape() {
+        for (dim, shape) in [
+            (D3D12_SRV_DIMENSION_TEXTURECUBE, 5),
+            (D3D12_SRV_DIMENSION_TEXTURE2DARRAY, 7),
+            (D3D12_SRV_DIMENSION_TEXTURECUBEARRAY, 9),
+        ] {
+            let desc = D3D12_SHADER_RESOURCE_VIEW_DESC { ViewDimension: dim, ..Default::default() };
+            assert_eq!(srv_desc_shape(Some(&desc), None), shape);
+        }
+    }
 
     #[test]
     fn fast_write_rejects_held_released_and_reused_views() {
