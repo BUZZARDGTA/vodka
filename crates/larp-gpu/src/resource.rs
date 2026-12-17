@@ -3040,11 +3040,11 @@ fn at_handle(handle: u64, desc: ResourceDesc, layout: u32, clear: *const c_void,
 static ADDRESSED: std::sync::Mutex<std::collections::BTreeMap<u64, Vec<usize>>> =
     std::sync::Mutex::new(std::collections::BTreeMap::new());
 
-/// A title texture whose memory starts at an address ([`textures_at`]).
+/// A title texture whose memory starts at an address ([`with_textures_at`]).
 pub(crate) struct AtAddress {
     /// The resource (an object the title created there, or one
-    /// [`texture_at`] made for placed views there); a key only once the
-    /// lock that found it is let go.
+    /// [`texture_at`] made for placed views there). Placed entries remain
+    /// pinned through the callback. The title owns its own objects.
     pub(crate) resource: This,
     /// Made by [`texture_at`] for placed views (else the title's object).
     pub(crate) placed: bool,
@@ -3058,15 +3058,17 @@ pub(crate) struct AtAddress {
 /// are shown through ([`texture_at`], one per description). For the video
 /// planes' write-back (`crate::texevents`): draws sample a plane through a
 /// view the title placed at its address, so through the second kind.
-pub(crate) fn textures_at(address: u64) -> Vec<AtAddress> {
+/// Keep the placed entries pinned across the entire callback, including
+/// the second pass that makes missing host copies. Hold no table locks.
+pub(crate) fn with_textures_at<T>(address: u64, feed: impl FnOnce(Vec<AtAddress>) -> T) -> T {
     let at = |this: This, placed: bool| {
         let r = resource(this);
         let host = r.host.made.get().map(|(h, _)| h.clone());
         AtAddress { resource: this, placed, desc: r.desc, host }
     };
-    // Keep the entry pinned until its description and host Arc are copied.
-    let mut found: Vec<AtAddress> = placed_at(address)
-        .into_iter()
+    let pins = placed_at(address);
+    let mut found: Vec<AtAddress> = pins
+        .iter()
         .filter_map(|entry| entry.get().map(|p| at(p, true)))
         .collect();
     // Under the table's lock: a texture leaves it before it is freed.
@@ -3074,7 +3076,7 @@ pub(crate) fn textures_at(address: u64) -> Vec<AtAddress> {
     found.extend(addressed.get(&address).into_iter().flatten().map(|&r| at(r as This, false)));
     drop(addressed);
     found.retain(|t| fills(&t.desc));
-    found
+    feed(found)
 }
 
 /// What title texture object has its memory at `address`, if any: one the
@@ -3308,11 +3310,16 @@ fn placed_at(address: u64) -> Vec<Arc<Placed>> {
 // disappear under submit or staging locks, or during TLS destruction. It
 // must never run Resource::drop (which takes other locks) on that path.
 static EVICTED_HELD: Mutex<Vec<Held>> = Mutex::new(Vec::new());
+// Publish every queue transition while holding the mutex, including
+// requeues after a snapshot. An empty check needs no lock.
+static EVICTED_PENDING: AtomicBool = AtomicBool::new(false);
 
 impl Drop for Placed {
     fn drop(&mut self) {
         if let Some(this) = self.get() {
-            EVICTED_HELD.lock().unwrap_or_else(|e| e.into_inner()).push(Held(this));
+            let mut queue = EVICTED_HELD.lock().unwrap_or_else(|e| e.into_inner());
+            queue.push(Held(this));
+            EVICTED_PENDING.store(true, Ordering::Release);
         }
     }
 }
@@ -3324,9 +3331,16 @@ static REAP_TEST_LOCK: Mutex<()> = Mutex::new(());
 /// a large batch of immediately releasable entries drains in one pass.
 /// Release can itself enqueue a placed alias, so do it without the queue lock.
 fn reap_evicted_held() {
+    if !EVICTED_PENDING.load(Ordering::Acquire) {
+        return;
+    }
     #[cfg(test)]
     let _serial = REAP_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let mut pending = std::mem::take(&mut *EVICTED_HELD.lock().unwrap_or_else(|e| e.into_inner()));
+    let mut pending = {
+        let mut queue = EVICTED_HELD.lock().unwrap_or_else(|e| e.into_inner());
+        EVICTED_PENDING.store(false, Ordering::Release);
+        std::mem::take(&mut *queue)
+    };
     if pending.is_empty() {
         return;
     }
@@ -3334,7 +3348,9 @@ fn reap_evicted_held() {
         resource(held.get()).host.made.get().is_some_and(|(copy, _)| Arc::strong_count(copy) > 1)
     });
     if !pending.is_empty() {
-        EVICTED_HELD.lock().unwrap_or_else(|e| e.into_inner()).append(&mut pending);
+        let mut queue = EVICTED_HELD.lock().unwrap_or_else(|e| e.into_inner());
+        queue.append(&mut pending);
+        EVICTED_PENDING.store(true, Ordering::Release);
     }
 }
 
@@ -3358,12 +3374,14 @@ impl PlacedEvicted {
 
     /// Detach before the warm pool can hand out the address. No other locks,
     /// callbacks, or final drops while holding the placed table for writing.
-    pub(crate) fn take(&mut self, at: u64, len: u64) {
-        if len == 0 || !self.enabled {
+    pub(crate) fn take_batch(&mut self, ranges: &[(u64, u64)]) {
+        if ranges.is_empty() || !self.enabled {
             return;
         }
         let mut map = PLACED_TEXTURES.write().unwrap_or_else(|e| e.into_inner());
-        self.take_from(&mut map, at, len);
+        for &(at, len) in ranges {
+            self.take_from(&mut map, at, len);
+        }
     }
 
     fn take_from(&mut self, map: &mut PlacedTable, at: u64, len: u64) {
@@ -3381,9 +3399,7 @@ impl PlacedEvicted {
         if !self.enabled {
             return;
         }
-        for &address in &self.changed {
-            object_changed(address);
-        }
+        crate::descriptor::stage::placed_textures_changed(&self.changed);
         // Keep even pinned entries through the fence. The final Arc can
         // disappear only after both the fence and the raw handoff are done.
         if !self.removed.is_empty() {
@@ -3511,24 +3527,41 @@ pub(crate) fn texture_at(address: u64, desc: &[u32; 14]) -> Option<This> {
 }
 
 fn texture_at_table(address: u64, desc: &[u32; 14]) -> Option<Arc<Placed>> {
-    let found = PLACED_TEXTURES.read().unwrap_or_else(|e| e.into_inner())
-        .get(&address).and_then(|entries| entries.get(desc)).cloned();
-    let entry = found.unwrap_or_else(|| {
-        let mut map = PLACED_TEXTURES.write().unwrap_or_else(|e| e.into_inner());
-        map.entry(address).or_default().entry(*desc).or_default().clone()
-    });
-    if entry.initialize(address, || make_placed(address, desc)) {
-        return Some(entry);
-    }
-    // Refusal is retryable. Never remove a newer mapping of the same key.
-    let mut map = PLACED_TEXTURES.write().unwrap_or_else(|e| e.into_inner());
-    if let Some(entries) = map.get_mut(&address)
-        && entries.get(desc).is_some_and(|current| Arc::ptr_eq(current, &entry))
-    {
-        entries.remove(desc);
-        if entries.is_empty() {
-            map.remove(&address);
+    texture_at_table_with(address, desc, || make_placed(address, desc))
+}
+
+fn texture_at_table_with(
+    address: u64,
+    desc: &[u32; 14],
+    mut make: impl FnMut() -> Option<This>,
+) -> Option<Arc<Placed>> {
+    for _ in 0..3 {
+        let found = PLACED_TEXTURES.read().unwrap_or_else(|e| e.into_inner())
+            .get(&address).and_then(|entries| entries.get(desc)).cloned();
+        let entry = found.unwrap_or_else(|| {
+            let mut map = PLACED_TEXTURES.write().unwrap_or_else(|e| e.into_inner());
+            map.entry(address).or_default().entry(*desc).or_default().clone()
+        });
+        let initialized = entry.initialize(address, &mut make);
+        // An unmap can detach the reservation before or during creation.
+        // Retry only a lost reservation, never a genuine creation refusal.
+        if !entry.live() {
+            continue;
         }
+        if initialized {
+            return Some(entry);
+        }
+        // Refusal is retryable. Never remove a newer mapping of the same key.
+        let mut map = PLACED_TEXTURES.write().unwrap_or_else(|e| e.into_inner());
+        if let Some(entries) = map.get_mut(&address)
+            && entries.get(desc).is_some_and(|current| Arc::ptr_eq(current, &entry))
+        {
+            entries.remove(desc);
+            if entries.is_empty() {
+                map.remove(&address);
+            }
+        }
+        return None;
     }
     None
 }
@@ -3804,7 +3837,71 @@ pub(crate) mod placed_unmap_tests {
     pub(crate) fn cleanup(address: u64) {
         let mut batch = PlacedEvicted::new();
         batch.enabled = true;
-        batch.take(address, 1);
+        batch.take_batch(&[(address, 1)]);
+    }
+
+    #[test]
+    fn empty_reap_skips_the_queue_lock() {
+        if crate::descriptor::stage::run_isolated("resource::placed_unmap_tests::empty_reap_skips_the_queue_lock") {
+            return;
+        }
+        let queue = EVICTED_HELD.lock().unwrap();
+        assert!(queue.is_empty());
+        assert!(!EVICTED_PENDING.load(Ordering::Acquire));
+        // The isolated test has a timeout if the fast path ever takes the mutex.
+        reap_evicted_held();
+        drop(queue);
+    }
+
+    #[test]
+    fn feed_pins_placed_objects_until_the_callback_returns() {
+        let memory = Box::new([0u8; 256]);
+        let at = memory.as_ptr() as u64;
+        let weak = Arc::downgrade(&texture_at_table(at, &DESC).unwrap());
+        with_textures_at(at, |found| {
+            cleanup(at);
+            assert_eq!(found.len(), 1);
+            assert_eq!(weak.upgrade().unwrap().get(), Some(found[0].resource));
+            assert!(made_for_views(found[0].resource));
+        });
+        assert!(weak.upgrade().is_none());
+        reap_evicted_held();
+    }
+
+    #[test]
+    fn table_retries_eviction_during_init_but_bounds_churn_and_refusals() {
+        let memory = Box::new([0u8; 256]);
+        let at = memory.as_ptr() as u64;
+        let mut attempts = 0;
+        let fresh = texture_at_table_with(at, &DESC, || {
+            attempts += 1;
+            if attempts == 1 {
+                cleanup(at);
+                return None;
+            }
+            make_placed(at, &DESC)
+        }).unwrap();
+        assert_eq!(attempts, 2);
+        assert!(Arc::ptr_eq(&fresh, &placed_at(at)[0]));
+        drop(fresh);
+        cleanup(at);
+
+        attempts = 0;
+        assert!(texture_at_table_with(at, &DESC, || {
+            attempts += 1;
+            cleanup(at);
+            None
+        }).is_none());
+        assert_eq!(attempts, 3);
+        assert!(!present(at));
+
+        attempts = 0;
+        assert!(texture_at_table_with(at, &DESC, || {
+            attempts += 1;
+            None
+        }).is_none());
+        assert_eq!(attempts, 1);
+        assert!(!present(at));
     }
 
     #[test]
@@ -3823,6 +3920,7 @@ pub(crate) mod placed_unmap_tests {
         }
         {
             let queued = EVICTED_HELD.lock().unwrap();
+            assert!(EVICTED_PENDING.load(Ordering::Acquire));
             assert!(identities.iter().all(|&p| queued.iter().any(|held| held.get() as usize == p)));
         }
         assert!(identities.iter().all(|p| textures().contains(p)));
@@ -3910,7 +4008,7 @@ pub(crate) mod placed_unmap_tests {
         let old = texture_at(at, &DESC).unwrap();
         let mut off = PlacedEvicted::new();
         off.enabled = false;
-        off.take(at, 1);
+        off.take_batch(&[(at, 1)]);
         drop(off);
         assert_eq!(texture_at(at, &DESC), Some(old));
         let weak = Arc::downgrade(&placed_at(at)[0]);

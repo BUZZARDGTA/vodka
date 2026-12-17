@@ -1417,9 +1417,9 @@ struct Queue {
     uploads: Vec<Pending>,
     /// Title slots the events wrote, to make at the drain.
     mirrors: Vec<u64>,
-    /// Title slots showing a texture whose levels with bytes changed, made
-    /// again at the drain after its copy (`LARP_FILLED_LEVELS`).
-    remakes: Vec<u64>,
+    /// Addresses whose visible levels changed. Drain these with the
+    /// uploads that populated them, including reads completed by a shard.
+    changed_mips: Vec<u64>,
     /// Title slots to make null at the drain if their host slot still shows
     /// that texture (its memory was released).
     unbind: Vec<(u64, Arc<Hosted>)>,
@@ -1949,10 +1949,7 @@ fn filled_read(late: &Late, before: u32) {
     if !placed_mip_changed(held, before, now, end) {
         return;
     }
-    let slots = slots_showing_batch(&[late.address]);
-    crate::descriptor::stage::placed_mip_changed(late.address);
-    FILLED[1].fetch_add(slots.len() as u64, Relaxed);
-    with_queue(|q| q.remakes.extend(slots));
+    with_queue(|q| q.changed_mips.push(late.address));
 }
 
 /// Do not touch title memory for a texture the next drain already reads.
@@ -3993,17 +3990,18 @@ pub(crate) fn object_unmapped(resource: crate::object::This) {
     let Some((memory, desc)) = crate::resource::texture_memory(resource) else { return };
     add(UNMAPS_WRITTEN, 1);
     let address = memory as u64;
-    let found = if crate::resource::addressed(resource) {
-        crate::resource::textures_at(address)
+    let upload = |found| feed(address, found, Fill::Unmap, &UNMAP_COUNTS, 0);
+    let uploaded = if crate::resource::addressed(resource) {
+        crate::resource::with_textures_at(address, upload)
     } else {
-        vec![crate::resource::AtAddress {
+        upload(vec![crate::resource::AtAddress {
             resource,
             placed: false,
             desc,
             host: crate::resource::host_copy_made(resource),
-        }]
+        }])
     };
-    if feed(address, found, Fill::Unmap, &UNMAP_COUNTS, 0) == 0 {
+    if uploaded == 0 {
         add(UNMAP_NO_HOST, 1);
     }
 }
@@ -4405,25 +4403,26 @@ pub fn video_written(windows: crate::streamed::Windows, player: usize, set: u32,
 
 /// One plane of [`video_written`], at window-B `address` (window-A `at`).
 fn video_plane(address: u64, at: usize, plane: u32, set: u32) {
-    let found = crate::resource::textures_at(address);
-    if found.is_empty() {
-        add(VIDEO_NO_TEXTURE, 1);
-        static SAID: AtomicU64 = AtomicU64::new(0);
-        if SAID.fetch_add(1, Relaxed) < 16 {
-            tracing::warn!(
-                window_b = format_args!("{address:#x}"),
-                window_a = format_args!("{at:#x}"),
-                plane,
-                set,
-                object_at_window_a = !crate::resource::textures_at(at as u64).is_empty(),
-                "texture events: a video plane written back with no texture the title fills at its address"
-            );
+    crate::resource::with_textures_at(address, |found| {
+        if found.is_empty() {
+            add(VIDEO_NO_TEXTURE, 1);
+            static SAID: AtomicU64 = AtomicU64::new(0);
+            if SAID.fetch_add(1, Relaxed) < 16 {
+                tracing::warn!(
+                    window_b = format_args!("{address:#x}"),
+                    window_a = format_args!("{at:#x}"),
+                    plane,
+                    set,
+                    object_at_window_a = crate::resource::with_textures_at(at as u64, |v| !v.is_empty()),
+                    "texture events: a video plane written back with no texture the title fills at its address"
+                );
+            }
+            return;
         }
-        return;
-    }
-    if feed(address, found, Fill::Video { plane, set }, &VIDEO_COUNTS, 0) > 0 {
-        add(VIDEO_PLANES, 1);
-    }
+        if feed(address, found, Fill::Video { plane, set }, &VIDEO_COUNTS, 0) > 0 {
+            add(VIDEO_PLANES, 1);
+        }
+    });
 }
 
 /// Whether `resource`'s host copy gets its contents at the title's events
@@ -4658,7 +4657,7 @@ pub(crate) fn take() -> Option<Drained> {
     if filled_on() {
         filled_watch();
     }
-    let (pending, mut mirrors, unbind, mut remakes) = loop {
+    let (pending, mut mirrors, unbind, changed_mips) = loop {
         let taken = with_queue(|q| {
             let unread: Vec<_> = q.uploads.iter()
                 .filter(|p| p.late.state().pending())
@@ -4667,7 +4666,7 @@ pub(crate) fn take() -> Option<Drained> {
             if !unread.is_empty() {
                 return Err(unread);
             }
-            if q.uploads.is_empty() && q.mirrors.is_empty() && q.unbind.is_empty() && q.remakes.is_empty() {
+            if q.uploads.is_empty() && q.mirrors.is_empty() && q.unbind.is_empty() && q.changed_mips.is_empty() {
                 return Ok(None);
             }
             q.bytes = 0;
@@ -4675,7 +4674,7 @@ pub(crate) fn take() -> Option<Drained> {
                 std::mem::take(&mut q.uploads),
                 std::mem::take(&mut q.mirrors),
                 std::mem::take(&mut q.unbind),
-                std::mem::take(&mut q.remakes),
+                std::mem::take(&mut q.changed_mips),
             )))
         });
         match taken {
@@ -4688,6 +4687,12 @@ pub(crate) fn take() -> Option<Drained> {
         }
     };
     add(DRAINS, 1);
+    // Registry and staging locks must never nest under the upload queue.
+    let mut remakes = slots_showing_batch(&changed_mips);
+    crate::descriptor::stage::placed_mips_changed(&changed_mips);
+    if !remakes.is_empty() {
+        FILLED[1].fetch_add(remakes.len() as u64, Relaxed);
+    }
     // A forced level refresh takes precedence over a mirror of the same
     // slot. Keep first-seen order within each group.
     distinct_drain_requests(&mut mirrors, &mut remakes);
@@ -6925,6 +6930,31 @@ mod filled_tests {
     use super::shown_from_levels;
     use super::{NEVER_READ, NONE_THERE, Watches, first_complete, make_shape, placed_mip_changed, retry_needed, scan_watches, watch_batch};
     use std::time::Duration;
+
+    #[test]
+    fn filled_reads_share_one_invalidation_at_drain() {
+        use super::{Arc, Hosted, Late, ReadBy, Relaxed};
+        use crate::descriptor::stage;
+        if stage::run_isolated("texevents::filled_tests::filled_reads_share_one_invalidation_at_drain") {
+            return;
+        }
+        let key = [3, 0, 0, 0, 64, 0, 64, 0x30001, 28, 1, 0, 1, 0, 0];
+        let shape = Arc::new(make_shape(&key, 0, true).unwrap());
+        let before = stage::seq();
+        for address in [0x10000, 0x30000] {
+            let hosted = Hosted::for_compaction_test(0);
+            hosted.present.store(shape.held, Relaxed);
+            let late = Late::new(hosted, shape.clone(), address, ReadBy::Either);
+            super::filled_read(&late, shape.held + 1);
+            super::filled_read(&late, shape.held);
+        }
+        assert_eq!(stage::seq(), before);
+        assert!(super::take().is_some());
+        assert_eq!(stage::seq(), before + 1);
+        assert_eq!(stage::changes_in(before, stage::seq()), Some(vec![(0x30000, 0x30001), (0x10000, 0x10001)]));
+        assert!(super::take().is_none());
+        assert_eq!(stage::seq(), before + 1);
+    }
 
     #[test]
     fn adaptive_batch_tracks_backlog_and_caps_work() {

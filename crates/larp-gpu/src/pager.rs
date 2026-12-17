@@ -1210,7 +1210,7 @@ impl State {
         address: usize,
         n: u32,
         what: &str,
-        placed: Option<&mut crate::resource::PlacedEvicted>,
+        ranges: Option<&mut Vec<(u64, u64)>>,
     ) -> FreedSlots {
         let Some(page) = self.page_of(address) else {
             breach(format_args!("{what}: {address:#x} is outside the arena; nothing is given back"));
@@ -1253,8 +1253,8 @@ impl State {
         s.used &= !mask;
         // A valid release can reuse these slots before the whole page goes
         // back. Refused allocations were never published to the title.
-        if let Some(placed) = placed {
-            placed.take(address as u64, u64::from(n) * SLOT as u64);
+        if s.gpu && let Some(ranges) = ranges {
+            ranges.push((address as u64, u64::from(n) * SLOT as u64));
         }
         // The buffers whose memory lies in the slots have their pieces
         // released, and the ray-tracing structures named in them end.
@@ -1730,6 +1730,7 @@ pub unsafe fn free_map(map: *mut u8) {
     // SAFETY: the map's header, by the contract.
     let (mut virtuals, physicals, kept) =
         unsafe { (usize::from(map.read()), usize::from(map.add(1).read()), map.add(2).cast::<u16>().read_unaligned()) };
+    let mut ranges = Vec::with_capacity(physicals);
     // SAFETY: the map's chunks.
     let field = |i: usize, f: usize| unsafe { chunk(map, i).add(f).read_unaligned() };
     let mut g = state();
@@ -1745,7 +1746,7 @@ pub unsafe fn free_map(map: *mut u8) {
     if kept != 0 && virtuals != 0 {
         let i = virtuals - 1;
         let (at, size) = (field(i, 1) as usize, field(i, 2));
-        freed_slots.merge(trim(st, &t, at, size, kept, &mut placed));
+        freed_slots.merge(trim(st, &t, at, size, kept));
         virtuals -= 1;
     } else if kept != 0 {
         breach(format_args!("a map with a page count and no virtual chunk; the count is not read"));
@@ -1760,7 +1761,7 @@ pub unsafe fn free_map(map: *mut u8) {
         let (at, size) = (field(i, 1) as usize, field(i, 2));
         let gpu = i >= first_physical;
         if size < BIG {
-            freed_slots.merge(st.unslot(&t, at, slots_for(size), "a map's small chunk", Some(&mut placed)));
+            freed_slots.merge(st.unslot(&t, at, slots_for(size), "a map's small chunk", Some(&mut ranges)));
             add(if gpu { FREED_SLOTS_GPU } else { FREED_SLOTS_CPU }, 1);
             continue;
         }
@@ -1772,9 +1773,13 @@ pub unsafe fn free_map(map: *mut u8) {
         t.release_used(bytes);
         add(if gpu { FREED_GPU } else { FREED_CPU }, 1);
         if gpu {
-            unmap_block(at, bytes as usize, &mut placed);
+            unmap_block(at, bytes as usize);
+            ranges.push((at as u64, bytes));
         }
     }
+    // Both guards still exclude warm reuse. Detach all GPU ranges under
+    // one table lock, then notify and retire after dropping both guards.
+    placed.take_batch(&ranges);
     let freed_budget = t.used() < used_before;
     st.warm.evict_over(cap, &mut st.pending_decommits);
     let pending = st.take_pending();
@@ -1785,11 +1790,10 @@ pub unsafe fn free_map(map: *mut u8) {
     notify_freed(freed_budget, freed_slots);
 }
 
-fn unmap_block(at: usize, len: usize, placed: &mut crate::resource::PlacedEvicted) {
+fn unmap_block(at: usize, len: usize) {
     #[cfg(test)]
     tests::LAST_BLOCK_UNMAP.set(Some((at, len)));
     crate::texevents::unmapped(at, len);
-    placed.take(at as u64, len as u64);
 }
 
 /// The trim of the chunk at `at`, `size` bytes, to its first `kept` slots
@@ -1803,7 +1807,6 @@ fn trim(
     at: usize,
     size: u64,
     kept: u16,
-    placed: &mut crate::resource::PlacedEvicted,
 ) -> FreedSlots {
     add(TRIMS, 1);
 
@@ -1827,7 +1830,7 @@ fn trim(
             return FreedSlots::default();
         }
         if kept & 0xF != 0 {
-            return st.unslot(t, at + (usize::from(kept) << 12), 16 - u32::from(kept & 0xF), "a trim", Some(placed));
+            return st.unslot(t, at + (usize::from(kept) << 12), 16 - u32::from(kept & 0xF), "a trim", None);
         }
         return FreedSlots::default();
     }
@@ -1843,7 +1846,7 @@ fn trim(
     }
     let n = slots_for(size);
     if u32::from(kept) < n {
-        return st.unslot(t, at + (usize::from(kept) << 12), n - u32::from(kept), "a trim of a small chunk", Some(placed));
+        return st.unslot(t, at + (usize::from(kept) << 12), n - u32::from(kept), "a trim of a small chunk", None);
     }
     FreedSlots::default()
 }
@@ -3226,6 +3229,38 @@ mod tests {
             assert_eq!(t.used(), 0);
             assert_eq!(BREACHES.load(Relaxed), before + 1);
         });
+    }
+
+    #[test]
+    fn unmap_batches_physical_chunks_and_skips_virtual_slots() {
+        use crate::descriptor::stage;
+        use crate::resource::{placed_unmap_tests::*, texture_at};
+        if stage::run_isolated("pager::tests::unmap_batches_physical_chunks_and_skips_virtual_slots") {
+            return;
+        }
+        let _serial = TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let _arena = TestArena::open(4, 4 * PAGE as u64);
+        let mut map = resource_map(1, &[SLOT as u64, SLOT as u64, PAGE as u64]);
+        assert!(unsafe { alloc_map(map.as_mut_ptr().cast()) });
+        let [cpu, small, block] = [map[3], map[6], map[9]];
+        // A sentinel on the virtual page detects accidental CPU eviction.
+        for address in [cpu, small, block] {
+            texture_at(address, &DESC).unwrap();
+        }
+        let before = stage::seq();
+        unsafe { free_map(map.as_mut_ptr().cast()) };
+        let after = stage::seq();
+        let kept = [cpu, small, block].map(present);
+        for address in [cpu, small, block] {
+            cleanup(address);
+        }
+        let rollback = std::env::var("LARP_PLACED_UNMAP_EVICT")
+            .is_ok_and(|s| s.trim() == "0" || s.trim().eq_ignore_ascii_case("off"));
+        assert_eq!(kept, [true, rollback, rollback]);
+        assert_eq!(after, before + u64::from(!rollback));
+        if !rollback {
+            assert_eq!(stage::changes_in(before, after), Some(vec![(block, block + 1), (small, small + 1)]));
+        }
     }
 
     #[test]

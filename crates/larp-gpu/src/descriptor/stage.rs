@@ -300,7 +300,7 @@ impl Drop for Staged {
 /// Lock-free monotonic per-`FrameSet` range filter updated with `SeqCst`
 /// before a view is pushed into [`SetInner`]. Allows [`changed`] to skip
 /// locking `set.inner` whenever `[start, end)` cannot overlap any view in the
-/// set, avoiding O(T × N) pointer-chasing scans while `shadow.rs` holds
+/// set, avoiding O(T * N) pointer-chasing scans while `shadow.rs` holds
 /// `BUFFERS.write()`.
 struct RangeFilter {
     min: AtomicU64,
@@ -694,7 +694,8 @@ impl Drop for Live {
 }
 
 /// Changes to buffer copies and placed textures by address. The last
-/// [`LOG`] changes are kept as (count after it, start, end).
+/// [`LOG`] ranges are kept as (batch sequence, start, end). A batch
+/// enters and leaves the log as a unit.
 static SEQ: AtomicU64 = AtomicU64::new(0);
 static CHANGES: Mutex<VecDeque<(u64, u64, u64)>> = Mutex::new(VecDeque::new());
 
@@ -784,24 +785,58 @@ fn mark_met(kept: &Kept) {
 /// the copies' table locked: it takes no lock a making holds while it
 /// finds a copy.
 pub(crate) fn changed(start: u64, end: u64) {
-    invalidate(start, end, true);
+    invalidate((start < end).then_some((start, end)).into_iter(), true);
 }
 
 /// A texture registry or object lookup changed without replacing any buffer.
 pub(crate) fn placed_texture_changed(address: u64) {
-    invalidate(address, address.saturating_add(1), false);
+    placed_textures_changed(&[address]);
+}
+
+pub(crate) fn placed_textures_changed(addresses: &[u64]) {
+    invalidate(addresses.iter().filter_map(|&at| Some((at, at.checked_add(1)?))), false);
 }
 
 /// A new first populated mip invalidates both ranged SRVs and the named
 /// entries carried by placed records. Adapted from recompdev/tequila 49973e7
 /// (GPL-3.0), larp-more-better v0.6.1 A1 (GPL-3.0-or-later).
-pub(crate) fn placed_mip_changed(address: u64) {
-    placed_texture_changed(address);
-    left(address, address.saturating_add(1));
+pub(crate) fn placed_mips_changed(addresses: &[u64]) {
+    if addresses.is_empty() {
+        return;
+    }
+    placed_textures_changed(addresses);
+    let mut named = NAMED.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(named) = named.as_mut() {
+        end_places(named, addresses.iter().copied().filter(|&at| at != u64::MAX));
+    }
 }
 
-fn invalidate(start: u64, end: u64, buffer: bool) {
-    if end <= start {
+fn record_changes(
+    log: &mut VecDeque<(u64, u64, u64)>,
+    seq: u64,
+    ranges: impl Iterator<Item = (u64, u64)>,
+) {
+    for (start, end) in ranges {
+        if log.len() == LOG {
+            let oldest = log[0].0;
+            // Never expose just the tail of an evicted batch to a cursor.
+            if oldest == seq {
+                // One change exceeds the entire history. Conservatively
+                // report overlap everywhere until this stamp expires.
+                log.clear();
+                log.push_back((seq, 0, u64::MAX));
+                return;
+            }
+            while log.front().is_some_and(|c| c.0 == oldest) {
+                log.pop_front();
+            }
+        }
+        log.push_back((seq, start, end));
+    }
+}
+
+fn invalidate(ranges: impl Iterator<Item = (u64, u64)> + Clone, buffer: bool) {
+    if ranges.clone().next().is_none() {
         return;
     }
     {
@@ -814,28 +849,29 @@ fn invalidate(start: u64, end: u64, buffer: bool) {
         // Under the lock: the log's counts are in order. (After the change
         // itself: a making that began after this count saw the change.)
         let seq = SEQ.fetch_add(1, SeqCst) + 1;
-        if log.len() == LOG {
-            log.pop_front();
-        }
-        log.push_back((seq, start, end));
+        record_changes(&mut log, seq, ranges.clone());
     }
     // The kept views whose range it meets: their entries answer no more.
     // (After the count: a making that does not find this here sees it in
     // the log, [`take_kept`].)
     if let Some(ranged) = RANGED.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
-        let (looked, searched) = ranged.meeting(start, end, |i, &generation| {
-            clear_answer(entry_made(i), generation);
-        });
-        count_n(N::Looked, looked);
-        count_n(N::Searched, searched);
+        for (start, end) in ranges.clone() {
+            let (looked, searched) = ranged.meeting(start, end, |i, &generation| {
+                clear_answer(entry_made(i), generation);
+            });
+            count_n(N::Looked, looked);
+            count_n(N::Searched, searched);
+        }
     }
     // The same for the entries of placed textures and mip handles.
     if let Some(ranged) = RANGED_ENTRIES.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
-        let (looked, searched) = ranged.meeting(start, end, |i, &generation| {
-            clear_answer(PLACED_TABLE.made(i), generation);
-        });
-        count_n(N::LookedPlaced, looked);
-        count_n(N::Searched, searched);
+        for (start, end) in ranges.clone() {
+            let (looked, searched) = ranged.meeting(start, end, |i, &generation| {
+                clear_answer(PLACED_TABLE.made(i), generation);
+            });
+            count_n(N::LookedPlaced, looked);
+            count_n(N::Searched, searched);
+        }
     }
     // The views kept by address whose range it meets: said on the view,
     // which answers no more ([`take_placed`] makes it again at its next
@@ -845,15 +881,20 @@ fn invalidate(start: u64, end: u64, buffer: bool) {
     // (After the count, as above. Nothing is dropped here: the index lets
     // go of a view only where its map does.)
     if let Some(ranged) = RANGED_PLACED.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
-        let (looked, searched) = ranged.meeting(start, end, |_, kept| mark_met(kept));
-        count_n(N::LookedPlaced, looked);
-        count_n(N::Searched, searched);
+        for (start, end) in ranges.clone() {
+            let (looked, searched) = ranged.meeting(start, end, |_, kept| mark_met(kept));
+            count_n(N::LookedPlaced, looked);
+            count_n(N::Searched, searched);
+        }
     }
     // The views of per-frame memory it meets: their slots are their sets'
     // no more. None lies outside the memory the sets' views have lain in.
     // (Read after the count: a view made there meanwhile sees the change
     // in the log, [`FrameSet::add`].)
-    if FRAMED_FROM.load(SeqCst) >= end || FRAMED_TO.load(SeqCst) <= start {
+    let from = FRAMED_FROM.load(SeqCst);
+    let to = FRAMED_TO.load(SeqCst);
+    let ranges = ranges.filter(|&(start, end)| from < end && start < to);
+    if ranges.clone().next().is_none() {
         count(N::PastFrames);
         return;
     }
@@ -875,14 +916,13 @@ fn invalidate(start: u64, end: u64, buffer: bool) {
         }
     }
     for set in stack_sets[..stack_len].iter().flatten().chain(&spill) {
-        if !set.filter.may_meet(start, end) {
+        if !ranges.clone().any(|(start, end)| set.filter.may_meet(start, end)) {
             continue;
         }
         let inner = set.inner.lock().unwrap_or_else(|e| e.into_inner());
         count_n(N::LookedFramed, inner.ranges.len() as u64);
         for &(from, to, slot) in &inner.ranges {
-            if from < end
-                && start < to
+            if ranges.clone().any(|(start, end)| from < end && start < to)
                 && heap.owner[slot as usize].compare_exchange(set.serial, 0, AcqRel, Relaxed).is_ok()
             {
                 moved_now();
@@ -941,8 +981,13 @@ pub(crate) fn changes_in(after: u64, upto: u64) -> Option<Vec<(u64, u64)>> {
         return Some(Vec::new());
     }
     let log = CHANGES.lock().unwrap_or_else(|e| e.into_inner());
-    let range = super::history_window(log.front()?.0, log.len(), after, upto)?;
-    Some(log.range(range).rev().map(|c| (c.1, c.2)).collect())
+    if log.front()?.0 > after + 1 || log.back()?.0 < upto {
+        return None;
+    }
+    // Multiple disjoint ranges may have the same stamp.
+    let first = log.partition_point(|c| c.0 <= after);
+    let end = log.partition_point(|c| c.0 <= upto);
+    Some(log.range(first..end).rev().map(|c| (c.1, c.2)).collect())
 }
 
 /// A buffer view's host copy as `super::host::buffer_copy` resolved it: the
@@ -963,7 +1008,7 @@ pub(crate) fn met_since(stamp: u64, (start, end): (u64, u64)) -> bool {
 }
 
 fn met_in(log: &VecDeque<(u64, u64, u64)>, stamp: u64, (start, end): (u64, u64)) -> bool {
-    log.back().is_some_and(|c| c.0.saturating_sub(stamp) > MET_LOOK)
+    (log.len() > MET_LOOK as usize && log[log.len() - MET_LOOK as usize - 1].0 > stamp)
         || log.front().is_some_and(|c| c.0 > stamp.saturating_add(1))
         || log.iter().rev().take_while(|c| c.0 > stamp).any(|c| c.1 < end && start < c.2)
 }
@@ -1400,6 +1445,10 @@ pub(crate) fn left(start: u64, end: u64) {
     let mut named = NAMED.lock().unwrap_or_else(|e| e.into_inner());
     let Some(named) = named.as_mut() else { return };
     let places: Vec<u64> = named.by_place.range(start..end).map(|(place, _)| *place).collect();
+    end_places(named, places);
+}
+
+fn end_places(named: &mut Named, places: impl IntoIterator<Item = u64>) {
     for place in places {
         for (i, key) in named.by_place.remove(&place).unwrap_or_default() {
             named.by_record.remove(&key);
@@ -3282,8 +3331,26 @@ pub(crate) fn line(frames: f64) {
 }
 
 #[cfg(test)]
+pub(crate) use tests::run_isolated;
+
+#[cfg(test)]
 pub(super) mod tests {
     use super::*;
+
+    #[test]
+    fn history_drops_whole_batches_and_bounds_range_checks() {
+        let mut log = VecDeque::new();
+        record_changes(&mut log, 1, [(1, 2), (3, 4)].into_iter());
+        record_changes(&mut log, 2, (0..LOG - 2).map(|_| (5, 6)));
+        record_changes(&mut log, 3, std::iter::once((7, 8)));
+        assert_eq!(log.front().unwrap().0, 2);
+        assert!(met_in(&log, 0, (1, 2)));
+        assert!(met_in(&log, 1, (9, 10)));
+        assert!(!met_in(&log, 2, (9, 10)));
+        record_changes(&mut log, 4, (0..=LOG).map(|_| (1, 2)));
+        assert!(met_in(&log, 3, (9, 10)));
+        assert!(!met_in(&log, 4, (9, 10)));
+    }
 
     #[test]
     fn buffer_seq_ignores_texture_changes_by_default() {
@@ -3295,7 +3362,7 @@ pub(super) mod tests {
         let addr = 0x20000;
         let (start, buffers) = (seq(), buffer_seq());
         placed_texture_changed(addr);
-        placed_mip_changed(addr);
+        placed_mips_changed(&[addr]);
         assert_eq!(buffer_seq(), buffers);
         assert_eq!(seq(), start + 2);
         assert_eq!(changes_in(start, seq()), Some(vec![(addr, addr + 1); 2]));
@@ -3317,7 +3384,7 @@ pub(super) mod tests {
         let start = buffer_seq();
         placed_texture_changed(0x20000);
         assert_eq!(buffer_seq(), start + 1);
-        placed_mip_changed(0x20000);
+        placed_mips_changed(&[0x20000]);
         assert_eq!(buffer_seq(), start + 2);
         changed(0x30000, 0x31000);
         assert_eq!(buffer_seq(), start + 3);
@@ -3345,8 +3412,19 @@ pub(super) mod tests {
         assert!(quick(&record).unwrap().texture);
         assert_eq!(quick_meta(&record).is_some(), quick_meta_enabled());
         let before = moved();
+        let second = addr + 128;
+        let (other, other_generation) = named(key + 1, second).unwrap();
+        let (gap, gap_generation) = named(key + 2, addr + 64).unwrap();
         let stamp = seq();
-        placed_mip_changed(addr);
+        placed_mips_changed(&[]);
+        placed_mips_changed(&[addr, second]);
+        assert_eq!(seq(), stamp + 1);
+        assert_ne!(PLACED_TABLE.made(other).unwrap().generation.load(Acquire), other_generation);
+        assert_eq!(PLACED_TABLE.made(gap).unwrap().generation.load(Acquire), gap_generation);
+        let next = seq();
+        changed(second + 1, second + 3);
+        assert_eq!(changes_in(stamp, next), Some(vec![(second, second + 1), (addr, addr + 1)]));
+        assert_eq!(changes_in(next, seq()), Some(vec![(second + 1, second + 3)]));
         assert!(quick(&record).is_none());
         assert!(quick_meta(&record).is_none());
         assert!(moved() > before);
@@ -4149,7 +4227,7 @@ pub(super) mod tests {
     }
 
     // Production table, range index, staging heap and list order are process globals.
-    pub(in crate::descriptor) fn run_isolated(test: &str) -> bool {
+    pub(crate) fn run_isolated(test: &str) -> bool {
         run_isolated_with(test, |_| {})
     }
 
