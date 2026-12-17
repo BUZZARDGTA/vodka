@@ -195,7 +195,8 @@ function dlssFgStackState(multiplier = settingValue('frame_generation'), generat
   const provider = selectedFrameGenProvider(multiplier, generator)
   const checked = state.runtimesChecked && state.packages.length > 0
   const ok = (id: string) => checked && state.packages.some(pkg => pkg.id === id && pkg.status === 'Verified')
-  const required = ['dlss', 'streamline']
+  // Streamline ships nvngx_dlssg.dll. Only DLSS upscaling needs nvngx_dlss.dll.
+  const required = ['streamline']
   const launch = state.config.launch
   if (provider === 'int8') required.push('dlss-int8')
   if (provider === 'unlocker' && launch.useMfgUnlocker && !launch.mfgUnlocker) required.push('mfg')
@@ -213,10 +214,27 @@ function neuralRenderingWarning(): string {
   </div>`
 }
 
+export function runtimePercent(id: string): string {
+  const update = state.runtimeProgress
+  return update?.id === id && update.total && update.total > 0
+    ? Math.min(100, Math.round(update.bytes / update.total * 100)) + '%' : ''
+}
+
+// An empty string hides the prompt while the selection settles. Only a
+// manual package (including a failed automatic attempt) needs a button.
+export function runtimeInstallStatus(id: string, label: string): string | undefined {
+  if (state.runtimeProgress?.id === id || state.runtimeAuto?.queuedIds.includes(id)) {
+    return `${tx('Installing {0}…', label)} <span data-runtime-percent="${esc(id)}">${runtimePercent(id)}</span>`
+  }
+  return state.runtimeAuto?.manages(id) ? '' : undefined
+}
+
 function runtimeNote(id: 'dlss' | 'xess'): string {
   if (!state.runtimesChecked) return ''
   if (id === 'xess') {
     if (!state.packages.some(pkg => pkg.id === 'xess' && pkg.status === 'Missing')) return ''
+    const status = runtimeInstallStatus(id, 'Intel XeSS')
+    if (status !== undefined) return status && `<div class="quick-runtime" role="note">${status}</div>`
     return `<div class="quick-runtime" role="note">
       <span>${tx('Install {0} to use this option.', 'Intel XeSS')}</span>
       <button class="btn sm" type="button" data-runtime="xess" data-unavailable="${!state.config.paths.larpExe}">${tx('Install XeSS')}</button>
@@ -225,9 +243,14 @@ function runtimeNote(id: 'dlss' | 'xess'): string {
   if (getFieldDimState('frame_generator').disabled) return ''
   const { missingIds } = dlssFgStackState()
   if (!missingIds.length) return ''
-  const names: Record<string, string> = { dlss: 'DLSS', streamline: 'Streamline', mfg: 'MFG Unlocker', 'dlss-int8': 'DLSS INT8' }
+  const names: Record<string, string> = { streamline: 'Streamline', mfg: 'MFG Unlocker', 'dlss-int8': 'DLSS INT8' }
+  const pending = missingIds.map(id => ({ id, status: runtimeInstallStatus(id, names[id]) }))
+  const progress = pending.find(item => item.id === state.runtimeProgress?.id) ?? pending.find(item => item.status)
+  if (progress) return `<div class="quick-runtime" role="note">${progress.status}</div>`
+  const manual = pending.filter(item => item.status === undefined)
+  if (!manual.length) return ''
   return `<div class="quick-runtime" role="note">
-    <span>${tx('Install {0} to use this option.', missingIds.map(id => names[id]).join(' + '))}</span>
+    <span>${tx('Install {0} to use this option.', manual.map(item => names[item.id]).join(' + '))}</span>
     <button class="btn sm" type="button" data-action="install-dlss-fg">${tx('Install')}</button>
   </div>`
 }
@@ -235,10 +258,13 @@ function runtimeNote(id: 'dlss' | 'xess'): string {
 /** Contextual dimming rules inspired by Downhill Revived (`when` + `offHint`). */
 function getFieldDimState(key: string): { disabled: boolean; offHint?: string } {
   if (state.config?.linux?.pins && Object.hasOwn(state.config.linux.pins, key)) {
-    return { disabled: true, offHint: t('Pinned in Settings → Game & Launcher') }
+    return { disabled: true, offHint: t('Pinned in Settings → Launcher') }
   }
   if (state.config.launch.dsInput === 'sdl' && ['dsTriggers', 'dsTriggerStrength', 'dsLightbar'].includes(key)) {
-    return { disabled: true }
+    return { disabled: true, offHint: t('SDL mode disables adaptive triggers and light bar. USB haptics still work.') }
+  }
+  if (key === 'first_person_fov' && settingValue('first_person') !== 'on') {
+    return { disabled: true, offHint: t('Turn on {0} first.', t('First-person view')) }
   }
   const up = settingValue('upscaler')
   const fg = settingValue('frame_generation')
@@ -255,7 +281,7 @@ function getFieldDimState(key: string): { disabled: boolean; offHint?: string } 
     if (!fgOff && !dlssGen) {
       return { disabled: true, offHint: t('Frame Warp with Frame Generation requires DLSS Frame Generation.') }
     }
-    if (key === 'frame_warp_reach' && !enabled) return { disabled: true }
+    if (key === 'frame_warp_reach' && !enabled) return { disabled: true, offHint: t('Turn on {0} first.', t('Reflex Frame Warp')) }
   }
   if (key === 'neural_rendering' || key === 'neural_rendering_scale') {
     // A stale preference must always be switchable off. The runtime checks
@@ -271,7 +297,7 @@ function getFieldDimState(key: string): { disabled: boolean; offHint?: string } 
     if (!['default', 'dlss', 'fsr', 'xess'].includes(up)) {
       return { disabled: true, offHint: t('Choose DLSS, FSR or XeSS to adjust this.') }
     }
-    if (key === 'neural_rendering_scale' && !enabled) return { disabled: true }
+    if (key === 'neural_rendering_scale' && !enabled) return { disabled: true, offHint: t('Turn on {0} first.', t('Neural rendering')) }
   }
   if (!isNvidiaGpu() && ['dlssPreset', 'dlssInt8', 'ray_reconstruction', 'reflex', 'mfgUnlocker', 'useMfgUnlocker'].includes(key)) {
     return { disabled: true, offHint: t('DLSS needs an RTX card. FSR works on most GPUs.') }

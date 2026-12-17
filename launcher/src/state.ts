@@ -32,7 +32,8 @@ type NoticeAction = { label: string; action: string; primary?: boolean }
 class LauncherState {
   boot!: Bootstrap
   config!: Config
-  tab: Tab = 'Play'
+  tab: Tab = 'Settings'
+  subTab = ''
   hardware: Hardware | undefined
   hardwarePending = true
   settingsLoaded = false
@@ -43,6 +44,7 @@ class LauncherState {
   starting = false
   stopping = false
   editingProfile = false
+  runtimeAuto?: ReturnType<typeof import('./runtime-auto').createRuntimeAuto>
   runtimeBusy = false
   runtimeLoading = false
   runtimeProgress: RuntimeProgress | undefined

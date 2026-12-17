@@ -9,7 +9,7 @@ import { vendor } from '../src/runtimePlan.ts'
 // Evaluate the real launcher handlers without booting Tauri (same pattern as rollback.test.mjs).
 const names = [
   'saveTitleSetting', 'formatChoiceLabel', 'settingValue', 'frameGenerationOptions', 'isNvidiaGpu', 'isIntelGpu', 'neuralRenderingGpu',
-  'detectHardware', 'compactGpuName', 'getFieldDimState', 'renderQuickGraphicsInner', 'renderTitleSettingRow', 'refreshSettings',
+  'detectHardware', 'compactGpuName', 'getFieldDimState', 'renderTitleSettingRow', 'refreshSettings',
   'formatSliderReadout', 'selectedFrameGenProvider', 'frameGenProvider', 'warnNeuralRendering', 'neuralRenderingWarning',
   'saveSegmentedSetting', 'setLaunchOptionValue',
 ]
@@ -27,7 +27,7 @@ function launcher(hardware, saved) {
   const state = {
     values: { ...saved }, pendingSettingWrites: {}, settingsRequest: 0, settingFlushTimer: undefined,
     definitions: new Map([
-      ['frame_generation', { label: 'Frame generation' }], ['frame_generator', { key: 'frame_generator', label: 'Frame generator' }],
+      ['frame_generation', { key: 'frame_generation', label: 'Frame generation' }], ['frame_generator', { key: 'frame_generator', label: 'Frame generator' }],
       ['hdr', { label: 'HDR' }], ['display_mode', { label: 'Display mode' }], ['texture_detail', { label: 'Texture detail' }],
     ]),
     friendlyDescriptions, hdrSliderFields, segmentedTitleControls, titleSwitchOff, t: text => text, flashes: [],
@@ -55,8 +55,8 @@ function detecting(tab, saved) {
     tab, probe, config: { paths: { dataDir: 'A' }, launch: {} }, savingCount: 0,
     invoke(command) { assert.equal(command, 'hardware_info'); return probe.promise },
     updateChrome() {}, updateFactsBar() {}, el() {},
-    updateQuickGraphics() { app.html = app.renderQuickGraphicsInner() },
-    drawSettingsTabContent() { app.html = app.renderTitleSettingRow(app.definitions.get('frame_generator')) },
+    updateQuickGraphics() { app.drawSettingsTabContent() },
+    drawSettingsTabContent() { app.html = app.renderTitleSettingRow(app.definitions.get('frame_generator')) + app.renderTitleSettingRow(app.definitions.get('frame_generation')) },
     renderSegmentedHtml(_kind, key, _current, _options, disabled) {
       return key.startsWith('frame_gen') ? key + (disabled ? '-disabled' : '-enabled') : ''
     },
@@ -71,10 +71,10 @@ function detecting(tab, saved) {
   return app
 }
 
-test('Play and Settings wait for GPU detection before accepting Auto or reset, then save once', async () => {
+test('Graphics controls wait for GPU detection before accepting Auto or reset, then save once', async () => {
   for (const [tab, gpu, amount] of [['Play', amd, '3x'], ['Settings', intel, '4x']]) {
     const app = detecting(tab, { frame_generator: 'xess', frame_generation: amount })
-    assert.match(app.html, tab === 'Play' ? /frame_generation-disabled/ : /frame_generator-disabled/)
+    assert.match(app.html, /frame_generator-disabled/)
     if (tab === 'Settings') assert.match(app.html, /data-revert-key="frame_generator"[^>]* disabled>/)
     app.probe.resolve(gpu)
     await app.done
@@ -255,7 +255,7 @@ test('HDR controls remain gated and use the runtime choices in the split rendere
 
 test('save feedback follows non-default option labels and retains ordinary Auto labels', () => {
   for (const [key, value, label] of [
-    ['upscaler', 'off', 'Game Default (TAAU)'], ['taa', '0', 'Off (0)'], ['motion_blur', 'default', 'Auto'],
+    ['upscaler', 'off', 'Game Default (TAAU)'], ['taa', '0', 'Off'], ['taa', '1', 'On'], ['taa', '2', 'On (alternate)'], ['motion_blur', 'default', 'Auto'],
   ]) {
     const app = launcher(nvidia, {})
     app.saveTitleSetting(key, value)

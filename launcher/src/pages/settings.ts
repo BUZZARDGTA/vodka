@@ -1,10 +1,14 @@
+import { prepareRow, rowShortcut, showRow, syncPicker } from './settings/selector'
+import { parents, settingsSections } from './settings/sections'
+import { profileLabel, renderProfileControls } from '../profiles'
+import { settingCopy } from './settings/copy'
 import { pinKeys } from '../runner-settings'
 import { presetAdvice } from '../budget'
 import { fitBadges, icons, launchFields, settingsTabs } from '../controls'
-import { currentFit, renderFitBar } from '../vram-fit'
+import { currentFit, renderFitBar, renderFitHint } from '../vram-fit'
 import { setNotice, updateSyncPill } from '../feedback'
 import { t } from '../i18n'
-import { flushSettingWrites, saveConfig, saveTitleSetting } from '../persistence'
+import { saveConfig, saveTitleSetting } from '../persistence'
 import {
   el, focusPath, formatChoiceLabel, formatSliderReadout, launchChoiceLabel, replaceContent,
   selectedFrameGenProvider, settingValue, tx,
@@ -13,34 +17,14 @@ import { state } from '../state'
 import type { LaunchOptions, SettingsTab } from '../types'
 import { esc } from '../ui'
 import { type Page, views } from '../views'
-import { persistBindings } from './keybinds'
 import { renderSection } from './settings/rows'
-import { settingsSections } from './settings/sections'
 import { filterRow, highlighted, searchTerms } from './settings/search'
 import { changedSettings } from './settings/defaults'
 import './settings/settings.css'
 
 export { resetActiveSettingsTab, resetSetting } from './settings/defaults'
 
-// A binding save can enqueue a config save when it creates bindings.ini.
-// Include edits made while waiting, and stop launch/update if a write fails.
-async function flushPendingWrites(): Promise<void> {
-  const previousFailure = state.lastSaveFailure
-  while (true) {
-    if (state.colorSaveTimer !== undefined) {
-      window.clearTimeout(state.colorSaveTimer)
-      state.colorSaveTimer = undefined
-      void saveConfig().catch(() => undefined)
-    }
-    if (state.bindingsSaveTimer !== undefined) void persistBindings()
-    void flushSettingWrites()
-    const pending = [state.configQueue, state.settingsQueue, state.bindingsQueue]
-    await Promise.all(pending)
-    if (pending[0] === state.configQueue && pending[1] === state.settingsQueue && pending[2] === state.bindingsQueue &&
-        state.colorSaveTimer === undefined && state.bindingsSaveTimer === undefined && state.settingFlushTimer === undefined) break
-  }
-  if (state.lastSaveFailure && state.lastSaveFailure !== previousFailure) throw state.lastSaveFailure.error
-}
+export { flushPendingWrites } from '../flush'
 
 function syncSliderInPlace(key: string): void {
   const current = settingValue(key)
@@ -57,6 +41,8 @@ function syncSliderInPlace(key: string): void {
     readout.classList.toggle('is-default', sl.isDefault)
   }
   syncSettingsCounts()
+  const row = slider.closest<HTMLElement>('.setting-row.focused')
+  if (row) showRow(row)
 }
 
 function refreshSettingsViewPreservingFocus(): void {
@@ -119,7 +105,17 @@ function handleLaunchInput(target: HTMLInputElement | HTMLSelectElement, key: ke
 
 function renderSettings(): string {
   return `<div class="settings-shell">
-    <div class="settings-tools">
+    <div class="tabs">
+      <kbd>Q</kbd><div class="tab-track" role="tablist" aria-label="${tx('Settings categories')}">
+        <span class="ul"></span>
+        ${settingsTabs.map(({ id, label }) => `<button type="button" role="tab" class="tab" id="category-${id}"
+          aria-controls="settings-content" data-settings-tab="${id}">${tx(label)}</button>`).join('')}
+      </div><kbd>E</kbd>
+      <div class="grow"></div>
+      <button class="pf" popovertarget="settings-profile-bar" aria-label="${tx('Manage profiles')}">
+        <bdi id="profile-caption">${esc(profileLabel(state.config.activeProfile))}</bdi> ${icons.chevron}
+      </button>
+      <div popover id="settings-profile-bar">${renderProfileControls()}</div>
       <div class="search-wrap">
         <span class="search-icon">${icons.search}</span>
         <input type="text" class="input" id="setting-search" value="${esc(state.search)}"
@@ -128,24 +124,27 @@ function renderSettings(): string {
         <kbd aria-hidden="true">/</kbd>
         <button type="button" class="search-clear" id="search-clear" data-action="clear-search" aria-label="${tx('Clear search')}">${icons.close}</button>
       </div>
+    </div>
+    <div id="breadcrumb"></div>
+    <div id="topbar-meta" class="settings-note"></div>
+    <div class="settings-layout">
+      <div class="settings-content" id="settings-content"></div>
+      <aside class="inspector">
+        <div id="row-info"></div>
+        <span id="row-announcement" class="spoken-value" aria-live="polite" aria-atomic="true"></span>
+        <p id="next-launch" hidden>${tx('Applies on next launch')}</p>
+        <div class="settings-tools">
       <button type="button" class="btn sm" id="changed-filter" data-action="changed-filter" aria-pressed="${state.changedOnly}">
-        ${tx('Changed')} <b id="changed-count"></b>
+        ${tx('Show changed')} <b id="changed-count"></b>
       </button>
       <button type="button" class="btn sm ghost" id="reset-tab-btn" data-action="reset-tab"
         title="${tx('Reset section')}" aria-label="${tx('Reset section')}">
         ${icons.revert}<span>${tx('Reset section')}</span>
       </button>
       <span class="sync-pill" id="settings-sync-pill" role="status"></span>
-    </div>
-    <div class="settings-layout">
-      <div class="settings-sections" role="tablist" aria-orientation="vertical" aria-label="${tx('Settings categories')}">
-        ${settingsTabs.map(({ id, label }) => `<button type="button" role="tab" id="category-${id}"
-          aria-controls="settings-content" data-settings-tab="${id}">
-          <span>${tx(label)}${id === 'experimental' ? ' <small id="experimental-count"></small>' : ''}</span>
-          <b id="changed-${id}"></b>
-        </button>`).join('')}
-      </div>
-      <div class="settings-content" id="settings-content"></div>
+          <button class="btn sm ghost" id="reload-ini" data-action="reload-settings" hidden>${tx('Reload INI')}</button>
+        </div>
+      </aside>
     </div>
   </div>`
 }
@@ -155,35 +154,40 @@ export function syncSettingsCounts(): void {
   const sections = settingsSections(state.definitions.values(), state.config?.linux ? pinKeys : [])
   const changed = changedSettings(sections)
   const filtering = !!state.search.trim() || state.changedOnly
-  el('changed-count')!.textContent = String(changed.size)
+  el('changed-count')!.textContent = `(${changed.size})`
   el('changed-filter')!.setAttribute('aria-pressed', String(state.changedOnly))
   el('search-clear')!.hidden = !state.search
   const reset = el<HTMLButtonElement>('reset-tab-btn')!
   reset.hidden = filtering
+  const parent = parents[state.settingsTab]
   for (const { id, keys } of sections) {
-    const btn = el('category-' + id)!
     const count = keys.filter(key => changed.has(key)).length
-    const active = id === state.settingsTab
-    btn.tabIndex = active ? 0 : -1
-    btn.setAttribute('aria-selected', String(active && !filtering))
-    const badge = el('changed-' + id)!
-    badge.textContent = String(count)
-    badge.hidden = count === 0
-    badge.setAttribute('aria-label', t('{0} changed', count))
-    if (id === 'experimental') el('experimental-count')!.textContent = String(keys.length)
-    if (active) reset.disabled = id === 'keybinds'
-      ? !state.bindingsSource || state.bindingsLoading || (!count && !state.bindingsError)
-      : !count
+    const btn = el('category-' + id)
+    if (btn) {
+      const active = id === (parent ?? state.settingsTab)
+      btn.tabIndex = active ? 0 : -1
+      btn.setAttribute('aria-selected', String(active && !filtering))
+    }
+    const summary = el('summary-' + id)
+    if (summary && id !== 'version') {
+      summary.textContent = (id === 'experimental' ? keys.length + ' · ' : '') + t('{0} changed', count)
+      summary.parentElement?.classList.toggle('has-changes', count > 0)
+    }
+    if (id === state.settingsTab) {
+      const repair = id === 'keybinds' && !state.bindingsState && !!state.bindingsError
+      reset.disabled = (!count && !repair) || (id === 'keybinds' && state.bindingsLoading)
+    }
   }
   for (const row of document.querySelectorAll<HTMLElement>('#settings-content [data-row-key]')) {
     row.classList.toggle('is-modified', changed.has(row.dataset.rowKey!))
+    syncPicker(row)
   }
 }
 
 function decorateRow(row: HTMLElement, key: string): void {
   const label = row.querySelector<HTMLElement>('.setting-label')!
   const cell = row.querySelector<HTMLElement>('.setting-control-cell')
-  if (!cell || ['palette', 'version', 'desktopShortcut', 'importSaves', 'driverProfile'].includes(key)) return
+  if (!cell || ['palette', 'version', 'desktopShortcut', 'keybinds', 'experimental', 'driverProfile', 'preset'].includes(key)) return
   const existing = cell.querySelector<HTMLButtonElement>('.revert-btn')
   if (existing) {
     // A disabled dependency can still have an explicit preference to clear.
@@ -195,6 +199,27 @@ function decorateRow(row: HTMLElement, key: string): void {
     data-action="reset-setting" data-revert-key="${esc(key)}" title="${title}" aria-label="${title}">${icons.revert}</button>`)
 }
 
+function focusRow(event: Event): void {
+  const row = (event.target as Element).closest<HTMLElement>('.setting-row')
+  if (row && !row.classList.contains('focused')) showRow(row)
+}
+
+function replaceSettingsRows(host: HTMLElement, fragment: DocumentFragment, fallback: string) {
+  const previous = host.querySelector<HTMLElement>('.focused')?.dataset.rowKey
+  const wasEditing = host.contains(document.activeElement)
+  const onOverride = document.activeElement?.closest('#row-rain_fix')
+  replaceContent(host, fragment)
+  if (onOverride && !el('row-rain_fix')) {
+    const rainFix = el('row-rainFix')
+    if (rainFix) {
+      rainFix.focus({ preventScroll: true })
+      return rainFix
+    }
+  }
+  if (wasEditing && document.activeElement === document.body) el(fallback)?.focus({ preventScroll: true })
+  return (previous && el('row-' + previous)) || host.querySelector<HTMLElement>('.setting-row') || undefined
+}
+
 function drawSettingsTabContent(): void {
   const host = el('settings-content')
   if (!host) return
@@ -204,6 +229,12 @@ function drawSettingsTabContent(): void {
   const filtering = terms.length > 0 || state.changedOnly
   const sections = settingsSections(state.definitions.values(), state.config?.linux ? pinKeys : [])
   const changed = state.changedOnly ? changedSettings(sections) : undefined
+  const parent = parents[state.settingsTab]
+  const breadcrumb = el('breadcrumb')!
+  breadcrumb.innerHTML = parent && !filtering
+    ? `<button class="back" data-settings-tab="${parent}">‹ ${tx(settingsTabs.find(tab => tab.id === parent)!.label)}</button>
+       <strong>${tx(settingCopy[state.settingsTab].label)}</strong>` : ''
+  el('reload-ini')!.hidden = filtering || !['advanced', 'experimental'].includes(state.settingsTab)
   const fragment = document.createDocumentFragment()
   const fit = currentFit()
   for (const section of sections) {
@@ -211,10 +242,12 @@ function drawSettingsTabContent(): void {
     if (changed && !section.keys.some(key => changed.has(key))) continue
     const block = document.createElement('section')
     block.className = 'settings-group'
-    const meter = !filtering && section.id === 'graphics' ? renderFitBar(fit) : ''
+    const meter = !filtering && section.id === 'graphics' ? renderFitBar(fit) + renderFitHint() : ''
     block.innerHTML = meter + renderSection(section, filtering)
     for (const row of block.querySelectorAll<HTMLElement>('.setting-row')) {
       const key = row.dataset.rowKey ?? row.dataset.pathRow!
+      row.dataset.rowKey = key
+      prepareRow(row, key)
       // A capture replaces its key pill with the prompt. Keep the row
       // mounted even if the player found it by searching for that pill.
       const capturing = state.capturingBind?.action === key
@@ -223,7 +256,6 @@ function drawSettingsTabContent(): void {
         row.remove()
         continue
       }
-      row.dataset.rowKey = key
       const flagged = fit.flagged_controls.includes(key)
       for (const badge of fitBadges(key, state.config.launch, state.hardware)) {
         row.querySelector('.setting-label-row')?.insertAdjacentHTML('beforeend',
@@ -255,38 +287,39 @@ function drawSettingsTabContent(): void {
     fragment.append(empty)
   }
   host.setAttribute('role', filtering ? 'region' : 'tabpanel')
-  host.setAttribute('aria-labelledby', filtering ? 'setting-search' : 'category-' + state.settingsTab)
+  host.setAttribute('aria-labelledby', filtering ? 'setting-search' : parent ? 'breadcrumb' : 'category-' + state.settingsTab)
   // Reopen disclosures before replaceContent restores the focused select.
   if (host.querySelector('.runner-pins[open]')) {
     const pins = fragment.querySelector<HTMLDetailsElement>('.runner-pins')
     if (pins) pins.open = true
   }
-  const wasEditing = host.contains(document.activeElement)
-  replaceContent(host, fragment)
-  if (wasEditing && document.activeElement === document.body) {
-    const fallback = terms.length ? 'setting-search' : filtering ? 'changed-filter' : 'category-' + state.settingsTab
-    el(fallback)?.focus({ preventScroll: true })
-  }
+  const fallback = terms.length ? 'setting-search' : filtering ? 'changed-filter' : 'category-' + state.settingsTab
+  const selected = replaceSettingsRows(host, fragment, fallback)
   syncSettingsCounts()
+  showRow(selected)
+  host.onpointermove = focusRow
+  host.addEventListener('focusin', focusRow)
   updateSyncPill()
-  if (host.querySelector('[data-process], [data-runtime], [data-action="install-dlss-fg"]')) views.updateChrome()
+  views.updateChrome()
 }
 
 export function selectSettingsSection(section: SettingsTab, selectTab: (tab: 'Settings') => void, path?: string): void {
   state.capturingBind = null
   state.search = ''
   state.changedOnly = false
-  state.settingsTab = path ? 'folders' : section
+  state.settingsTab = path ? 'launcher' : section
+  el('settings-content')?.querySelector('.focused')?.classList.remove('focused')
   if (state.tab === 'Settings') drawSettingsTabContent()
   else selectTab('Settings')
   const canvas = el('canvas')
   if (canvas) canvas.scrollTop = 0
+  el('settings-content')?.scrollTo(0, 0)
   if (path) focusPath(path)
-  else el('category-' + section)?.focus()
+  else document.querySelector<HTMLElement>('.setting-row.focused, .version-view button')?.focus({ preventScroll: true })
 }
 
 export function handleSettingsShortcut(event: KeyboardEvent): boolean {
-  if (state.tab !== 'Settings' || event.isComposing || event.ctrlKey || event.metaKey || event.altKey) return false
+  if (state.tab !== 'Settings' || event.isComposing || event.shiftKey || event.ctrlKey || event.metaKey || event.altKey) return false
   if (event.key === 'Escape' && state.search) {
     state.search = ''
     const input = el<HTMLInputElement>('setting-search')!
@@ -294,9 +327,11 @@ export function handleSettingsShortcut(event: KeyboardEvent): boolean {
     input.focus()
     el('canvas')?.scrollTo(0, 0)
     drawSettingsTabContent()
+  } else if (event.key === 'Escape' && parents[state.settingsTab]) {
+    selectSettingsSection(parents[state.settingsTab]!, () => {})
   } else if (event.key === '/' && !(event.target instanceof Element && event.target.closest('input, textarea, select, [contenteditable]'))) {
     el<HTMLInputElement>('setting-search')?.focus()
-  } else return false
+  } else return rowShortcut(event)
   event.preventDefault()
   return true
 }
@@ -307,7 +342,6 @@ const settingsPage: Page = {
 
 export {
   drawSettingsTabContent,
-  flushPendingWrites,
   handleLaunchInput,
   refreshSettingsViewPreservingFocus,
   saveSegmentedSetting,

@@ -6,7 +6,7 @@ import { runInNewContext } from 'node:vm'
 import ts from 'typescript'
 import { launcherScript, statements } from './launcher-source.mjs'
 import {
-  dualsenseFields, friendlyDescriptions, launchFields, pathFields, percentageKeys, percentageSlider, segmentedTitleControls,
+  dualsenseFields, friendlyDescriptions, launchFields, pathFields, percentageKeys, percentageSlider, segmentedTitleControls, sprintModeOptions,
 } from '../src/controls.ts'
 import { LAUNCHER_LANGUAGES, setLanguage, t } from '../src/i18n.ts'
 import {
@@ -17,7 +17,7 @@ registerHooks({
     return next(specifier.startsWith('.') && !specifier.endsWith('.ts') ? specifier + '.ts' : specifier, context)
   },
 })
-const { settingsSections, startOnly } = await import('../src/pages/settings/sections.ts')
+const { settingsSections, startOnly, parents } = await import('../src/pages/settings/sections.ts')
 const { renderChoices } = await import('../src/ui.ts')
 const { highlighted, matchesTerms, searchAliases, searchTerms } = await import('../src/pages/settings/search.ts')
 const rust = path => readFileSync(new URL(path, import.meta.url), 'utf8')
@@ -33,14 +33,14 @@ const definitions = [
 
 test('each editable launcher, title, path and binding setting has exactly one section', () => {
   const sections = settingsSections(definitions)
-  assert.equal(sections.length, 10)
+  assert.equal(sections.length, 9)
   assert.equal(raw.length, 81)
   assert.deepEqual(sections.find(s => s.id === 'experimental').keys, raw.map(m => m[1]))
   const actions = [...bindings.match(/const ACTION_KEYS:[^=]+= &(\[[^;]+\]);/)[1].matchAll(/"(\w+)"/g)].map(m => m[1])
   const expected = [
     ...[...launchFields, ...pathFields, ...definitions].map(f => f.key),
     ...actions, ...Object.keys(bindingDefaults),
-    'theme', 'palette', 'language', 'uiScale', 'version', 'importSaves', 'driverProfile',
+    'theme', 'palette', 'language', 'uiScale', 'version', 'experimental', 'keybinds', 'preset', 'driverProfile',
     'rememberWindowState', 'desktopShortcut',
   ]
   const keys = sections.flatMap(s => s.keys)
@@ -53,15 +53,15 @@ test('each editable launcher, title, path and binding setting has exactly one se
   ].sort())
 })
 
-test('Display offers all three console profiles and Advanced holds the live rain override', () => {
+test('Graphics offers all three console profiles and F10 retains the live rain override', () => {
   const game = settingsSections(definitions).find(s => s.id === 'game')
   const toggle = launchFields.find(f => f.key === 'rainFix')
   assert.equal(toggle.label, 'Rain Fix (Experimental)')
   assert.equal(toggle.control, 'toggle')
   assert.ok(game.keys.includes('rainFix'))
-  assert.ok(!game.keys.includes('rain_fix'))
+  assert.equal(game.keys[game.keys.indexOf('rainFix') + 1], 'rain_fix')
   const advanced = settingsSections(definitions).find(s => s.id === 'advanced')
-  assert.ok(advanced.keys.includes('rain_fix') && !advanced.keys.includes('console'))
+  assert.ok(!advanced.keys.includes('rain_fix') && !advanced.keys.includes('console'))
   assert.ok(settingsSections(definitions).find(s => s.id === 'graphics').keys.includes('console'))
   const field = launchFields.find(f => f.key === 'console')
   assert.equal(field.label, 'Console profile')
@@ -73,7 +73,7 @@ const stickKeys = ['left_stick_sensitivity', 'left_stick_curve', 'right_stick_se
 
 test('Controller lists each live stick setting exactly once after DualSense', () => {
   const sections = settingsSections(definitions)
-  assert.deepEqual(sections.find(s => s.id === 'controller').keys, [...dualsenseFields, ...stickKeys])
+  assert.deepEqual(sections.find(s => s.id === 'controls').keys.slice(-9), [...dualsenseFields.slice(0, 3), 'dsHaptics', 'dsLightbar', ...stickKeys])
   for (const key of stickKeys) {
     assert.equal(sections.flatMap(s => s.keys).filter(k => k === key).length, 1, key)
     assert.equal(regular.find(m => m[1] === key)[3], 'Now', key)
@@ -140,6 +140,7 @@ test('both DLSS 5 spellings find neural rendering and its resolution in every la
     for (const [language] of LAUNCHER_LANGUAGES) {
       if (language === 'auto') continue
       await setLanguage(language, null)
+      assert.doesNotMatch(t('Neural rendering'), /DLSS 5/, language)
       for (const query of ['DLSS5', 'dlss5', 'DLSS 5']) {
         for (const key of ['neural_rendering', 'neural_rendering_scale']) {
           assert.ok(matchesTerms(searchAliases(key), searchTerms(query)), [language, key, query].join(' '))
@@ -214,7 +215,7 @@ test('Clear removes one colliding slot and saves once, preserving unrelated keys
 })
 
 function resetFixture() {
-  const names = ['changedSettings', 'resetActiveSettingsTab', 'isFieldModified', 'isTitleModified', 'isLaunchModified', 'settingValue']
+  const names = ['fields', 'changedSettings', 'resetActiveSettingsTab', 'isFieldModified', 'isTitleModified', 'isLaunchModified', 'settingValue']
   const handlers = statements.filter(node => ts.isFunctionDeclaration(node) && names.includes(node.name?.text))
   const calls = []
   const state = {
@@ -223,7 +224,7 @@ function resetFixture() {
     config: { launch: { console: 'series-x', resolution: 'default' }, language: 'auto', paths: { gameDir: 'game', bindings: 'custom.ini' } },
     boot: { defaultLaunch: { console: 'series-s', resolution: 'default' } },
     values: { frame_rate: '30', draw_scale: '85%', bvh_quality: 'high' }, pendingSettingWrites: { frame_rate: '60' },
-    bindingChanged, bindingsState: { ...bindingDefaults, invertY: true, keys: defaultKeys },
+    bindingDefaults, bindingChanged, bindingsState: { ...bindingDefaults, invertY: true, keys: defaultKeys },
     hasCustomTokenOverrides: () => false, detectActivePreset: () => 'ember', readUiScale: () => 'auto',
     activeConsoleProfile: () => 'series-x', clearPresetHistory() {},
     confirmSection: async () => false, saveConfig: () => calls.push('config'),
@@ -247,7 +248,7 @@ test('Changed combines live edits, optional paths, bindings and raw settings wit
   assert.deepEqual(changed(), ['bvh_quality', 'console', 'draw_scale', 'language', 'rememberWindowState', 'theme', 'uiScale'])
 })
 
-test('Display reset clears active Pro detail in the same batch and preserves the graphics tier', async () => {
+test('Graphics reset clears Pro detail with the tier and preserves Display edits', async () => {
   const { state, calls } = resetFixture()
   state.confirmSection = async () => true
   state.activeConsoleProfile = () => 'ps5-pro'
@@ -258,10 +259,10 @@ test('Display reset clears active Pro detail in the same batch and preserves the
   Object.assign(state.values, { bvh_quality: 'ultra', ray_reconstruction: 'on', reflex: 'boost' })
   await state.resetActiveSettingsTab({})
   assert.deepEqual(calls, [
-    { frame_rate: 'default', bvh_quality: 'default', ray_reconstruction: 'default', reflex: 'on' }, 'config',
+    { frame_rate: '60', bvh_quality: 'default', ray_reconstruction: 'default', reflex: 'default', draw_scale: 'default' }, 'config',
   ])
   assert.equal(state.config.launch.console, 'series-s')
-  assert.deepEqual(state.values, { draw_scale: '85%', reflex: 'on' })
+  assert.deepEqual(state.values, { frame_rate: '30' })
 })
 
 test('section reset requires confirmation, cannot run through filters and only resets that section', async () => {
@@ -276,7 +277,134 @@ test('section reset requires confirmation, cannot run through filters and only r
   assert.deepEqual(calls, [])
   state.search = ''
   await state.resetActiveSettingsTab({})
-  assert.deepEqual(calls, [{ frame_rate: 'default' }, 'config'])
-  assert.deepEqual(changed(), ['bindings', 'bvh_quality', 'draw_scale', 'invertY'])
+  assert.deepEqual(calls, [{ frame_rate: '60', draw_scale: 'default' }, 'config'])
+  assert.deepEqual(changed(), ['bindings', 'bvh_quality', 'frame_rate', 'invertY'])
   assert.equal(state.config.launch.console, 'series-s')
+})
+
+test('the six settings tabs link to distinct subviews and expose automatic runtime installation', () => {
+  const sections = settingsSections(definitions)
+  assert.deepEqual(sections.filter(s => !parents[s.id]).map(s => s.label),
+    ['Graphics', 'Display', 'Controls', 'Game', 'Launcher', 'Advanced'])
+  assert.deepEqual(parents, { keybinds: 'controls', experimental: 'advanced', version: 'launcher' })
+  for (const [link, parent] of Object.entries(parents)) {
+    assert.ok(sections.find(s => s.id === parent).keys.includes(link))
+  }
+  const launcher = sections.find(s => s.id === 'launcher')
+  assert.ok(launcher.keys.includes('autoRuntimes'))
+  const field = launchFields.find(field => field.key === 'autoRuntimes')
+  assert.equal(field.label, 'Install runtimes automatically')
+  assert.match(field.description, /before you play/)
+})
+
+test('resetting Controls saves mouse and keyboard preferences together and keeps custom keys', async () => {
+  const { state, calls } = resetFixture()
+  state.settingsTab = 'controls'
+  state.confirmSection = async () => true
+  state.bindingsState.nativeAim = !bindingDefaults.nativeAim
+  state.bindingsState.keys = { ...defaultKeys, Horn: ['Z'] }
+  state.resetBinding = resetBinding
+  state.persistBindings = () => calls.push('bindings')
+  await state.resetActiveSettingsTab({})
+  assert.deepEqual(calls, [{ frame_rate: '60' }, 'bindings'])
+  assert.equal(state.bindingsState.nativeAim, bindingDefaults.nativeAim)
+  assert.equal(state.bindingsState.invertY, bindingDefaults.invertY)
+  assert.deepEqual(state.bindingsState.keys.Horn, ['Z'])
+})
+
+test('the F10 rain override is hidden at default, counted when set, and cleared by Game reset', async () => {
+  const { state, changed } = resetFixture()
+  state.renderFieldByKey = key => key
+  state.hdrSliderFields = []
+  state.settingsTab = 'game'
+  state.confirmSection = async () => true
+  assert.doesNotMatch(state.fields(['rain_fix'], true), /rain_fix/)
+  state.values.rain_fix = 'off'
+  assert.match(state.fields(['rain_fix']), /rain_fix/)
+  assert.ok(changed().includes('rain_fix'))
+  await state.resetActiveSettingsTab({})
+  assert.equal(state.pendingSettingWrites.rain_fix, 'default')
+  assert.doesNotMatch(state.fields(['rain_fix']), /rain_fix/)
+  assert.ok(!changed().includes('rain_fix'))
+})
+
+test('a malformed bindings file can be reset after confirmation, preserving the source revision', async () => {
+  const { state, calls } = resetFixture()
+  state.settingsTab = 'keybinds'
+  state.bindingsError = 'invalid'
+  state.bindingsState = undefined
+  state.bindingsSource = { digest: 'broken' }
+  state.persistBindings = (label, reset) => calls.push([label, reset, state.bindingsSource.digest])
+  await state.resetActiveSettingsTab({})
+  assert.deepEqual(calls, [])
+  state.confirmSection = async () => true
+  await state.resetActiveSettingsTab({})
+  assert.deepEqual(calls, [['Keybinds reset', true, 'broken']])
+})
+
+test('picker labels reflect controller events and TAA flags, and preset help describes its scope', async () => {
+  const { settingCopy } = await import('../src/pages/settings/copy.ts')
+  assert.deepEqual(sprintModeOptions.map(({ value, label }) => [value, label]),
+    [['tap', 'Tap A'], ['holda', 'Hold A'], ['click', 'Click LS'], ['hold', 'Hold LS']])
+  assert.deepEqual(segmentedTitleControls.taa.map(({ value, label }) => [value, label]),
+    [['default', 'Auto'], ['0', 'Off'], ['1', 'On'], ['2', 'On (alternate)']])
+  assert.match(settingCopy.preset.description, /upscaling.*frame generation.*texture quality.*draw distance.*crowd and traffic density.*LOD.*except frame generation shows Custom/i)
+  assert.equal(settingCopy.rain_fix.label, 'Rain fix override (F10)')
+  assert.match(settingCopy.sync_interval.description, /limit is off/)
+  assert.match(settingCopy.sprintMode.description, /controller layout/)
+})
+
+test('settings shortcuts follow keyboard focus even after hover and ignore modified keys', () => {
+  const handlers = statements.filter(node => ts.isFunctionDeclaration(node) && ['rowShortcut', 'navigate'].includes(node.name?.text))
+  const calls = []
+  const rows = ['first', 'second', 'hovered'].map(name => ({
+    name, classList: { contains: () => name === 'hovered' }, getClientRects: () => [1],
+    focus: () => calls.push(name), scrollIntoView() {},
+    querySelector: () => ({ click: () => calls.push('reset ' + name) }),
+  }))
+  const state = {
+    document: { documentElement: {}, activeElement: { closest: () => rows[0] }, querySelectorAll: () => rows },
+    stepRow: row => calls.push('step ' + row.name), showRow() {},
+  }
+  runInNewContext(launcherScript(handlers.map(node => node.getText().replace(/^export /, '')).join('\n')), state)
+  const event = { target: { closest: () => null }, preventDefault() {} }
+  for (const modifier of ['ctrlKey', 'altKey', 'metaKey', 'shiftKey']) {
+    for (const key of ['r', 'ArrowRight', 'ArrowDown', 'q', 'e']) {
+      const modified = { ...event, key, [modifier]: true }
+      assert.equal(state.rowShortcut(modified), false)
+      assert.equal(state.navigate(modified), false)
+    }
+  }
+  for (const key of ['r', 'ArrowRight', 'ArrowDown']) assert.ok(state.rowShortcut({ ...event, key }))
+  assert.deepEqual(calls, ['reset first', 'step first', 'second'])
+})
+
+test('removing a focused F10 override selects Rain fix even after hovering another row', () => {
+  const fn = statements.find(node => ts.isFunctionDeclaration(node) && node.name?.text === 'replaceSettingsRows')
+  const document = { activeElement: { closest: selector => selector === '#row-rain_fix' }, body: {} }
+  const host = { contains: () => true, querySelector: () => ({ dataset: { rowKey: 'gameLanguage' } }) }
+  const rain = { focus() { document.activeElement = rain } }
+  const s = { document, el: id => id === 'row-rainFix' ? rain : null, replaceContent() { document.activeElement = document.body } }
+  runInNewContext(launcherScript(fn.getText()), s)
+  assert.equal(s.replaceSettingsRows(host, {}, 'category-game'), rain)
+  assert.equal(document.activeElement, rain)
+})
+
+test('setting announcements include just the label and value while the visible description stays available', () => {
+  const source = rust('../src/pages/settings.ts')
+  assert.match(source, /id="row-info"><\/div>/)
+  assert.match(source, /id="row-announcement"[^>]*aria-live="polite"/)
+  const fn = statements.find(node => ts.isFunctionDeclaration(node) && node.name?.text === 'showRow')
+  const info = {}, live = {}
+  const s = {
+    el: id => id === 'row-info' ? info : live, document: { querySelector: () => null },
+    settingCopy: { rain_fix: { description: 'Override active.' } }, getFieldDimState: () => ({}),
+    t: String, esc: String, defaultText: () => '', choices: () => [{ textContent: 'Off' }], checked: () => true,
+  }
+  runInNewContext(launcherScript(fn.getText().replace(/^export /, '')), s)
+  s.showRow({ dataset: { rowKey: 'rain_fix' }, classList: { add() {}, contains: () => false },
+    querySelector: selector => selector === '.setting-label' ? { textContent: 'Rain fix override (F10)' } : null,
+    querySelectorAll: () => [] })
+  assert.equal(live.textContent, 'Rain fix override (F10) · Off')
+  assert.match(info.innerHTML, /Override active/)
 })

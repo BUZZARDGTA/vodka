@@ -5,7 +5,7 @@ import { confirmAction } from './confirm'
 import { icons } from './controls'
 import { setNotice } from './feedback'
 import { t } from './i18n'
-import { flushPendingWrites } from './pages/settings'
+import { flushPendingWrites } from './flush'
 import { el, profileEditBlocked, tx } from './render'
 import { state } from './state'
 import type { Config, Values } from './types'
@@ -48,7 +48,11 @@ function refreshProfileControls(): void {
   const play = el('play-profiles')
   if (play) play.innerHTML = renderPlayProfiles()
   const bar = el('settings-profile-bar')
-  if (bar && !bar.hidden) bar.innerHTML = renderProfileControls()
+  if (bar) {
+    bar.innerHTML = renderProfileControls()
+    const caption = el('profile-caption')
+    if (caption) caption.textContent = profileLabel(state.config.activeProfile)
+  }
   views.updateChrome()
 }
 
@@ -71,7 +75,7 @@ function profileError(error: unknown): string {
     case 'profile-name': return t('Use a profile name of 1 to 40 characters.')
     case 'profile-duplicate': return t('A profile with that name already exists.')
     case 'invalid-profile': return t('Choose a valid profile JSON file up to 256 KiB.')
-    case 'profile-data': return t('Set the data folder in Settings → Folders to save settings.ini.')
+    case 'profile-data': return t('Set the data folder in Settings → Launcher → Folders to save settings.ini.')
     case 'profile-busy': return t('Wait for the current task to finish before changing profiles.')
     case 'profile-rollback': return t('Could not restore settings.ini. Check your settings before playing.')
     default: return t('Could not save the profile.')
@@ -116,6 +120,7 @@ async function editProfile(action: ProfileOperation): Promise<void> {
     state.settingsRequest++
     state.config = next
     state.values = titleSettings
+    state.runtimeAuto?.changed()
     state.settingsLoaded = true
     state.saveFlashText = ''
     clearTrimUndo(true)
@@ -129,6 +134,7 @@ async function editProfile(action: ProfileOperation): Promise<void> {
       select.value = state.config.activeProfile
     }
     state.editingProfile = false
+    state.runtimeAuto?.settled()
     views.updateChrome()
     const form = el('new-profile')
     if (form && !form.hidden) el('profile-name')?.focus({ preventScroll: true })
@@ -197,4 +203,4 @@ async function runProfileAction(name: string): Promise<void> {
   }
 }
 
-export { editProfile, profileEditBlocked, refreshProfileControls, renderProfileControls, renderProfileSelect, runProfileAction, showProfileEditor }
+export { profileLabel, editProfile, profileEditBlocked, refreshProfileControls, renderProfileControls, renderProfileSelect, runProfileAction, showProfileEditor }

@@ -1,3 +1,5 @@
+import { profileLabel } from './profiles'
+import { graphicsSummary } from './pages/play'
 import { icons, pathsReady } from './controls'
 import { firstRunPlayHint, firstRunReady } from './pages/first-run'
 import { t } from './i18n'
@@ -22,6 +24,17 @@ function actionbar(): string {
     <label id="play-after-label" hidden>
       <input type="checkbox" id="play-after">${tx('Play when done')}
     </label>
+    <div class="key-hints" id="key-hints"></div>
+    <div class="rail-links">
+              <button type="button" class="rail-link fluxer" data-action="open-link" data-link="fluxer" title="${tx('Join the VODKA server on Fluxer')}">
+                <span class="rail-link-icon">${icons.fluxer}</span>
+                <span class="rail-link-text"><strong>${tx('Join Fluxer')}</strong><small>${tx('VODKA community')}</small></span>
+              </button>
+              <button type="button" class="rail-link kofi" data-action="open-link" data-link="kofi" title="${tx('Support VODKA on Ko-fi')}">
+                <span class="rail-link-icon">${icons.kofi}</span>
+                <span class="rail-link-text"><strong>${tx('Support VODKA')}</strong><small>${tx('Buy me a Ko-fi')}</small></span>
+              </button>
+            </div>
     <div class="launch-group">
       <button type="button" class="btn primary btn-launch" id="topbar-launch" data-action="topbar-launch" disabled>
         ${icons.play}<span>${tx('Play')}</span>
@@ -42,22 +55,25 @@ function statusText(): string {
   if (state.stopping) return t('Stopping…')
   if (state.process?.active) {
     if (state.process.kind === 'profile') return t('NV Profile…')
-    if (state.process.kind === 'shaders') return ''
+    if (state.process.kind === 'shaders') return t('Preparing shaders')
     const start = state.telemetry.startedAt
     return t('Running · {0}', start ? formatDuration(Date.now() - start) : '00:00')
   }
-  if (state.starting) return t('Starting…')
-  if (state.runtimeBusy) {
+  if (state.runtimeAuto?.canceling) return t('Canceling…')
+  if (state.runtimeBusy || state.runtimeAuto?.active) {
     const progress = state.runtimeProgress
     if (!progress) return t('Installing runtimes…')
     const pkg = state.packages.find(item => item.id === progress.id)
-    const label = t('Installing · {0}', pkg ? t(pkg.title) : progress.id)
+    const label = state.starting && state.runtimeAuto?.active
+      ? t('Installing… then starting')
+      : t('Installing {0}…', pkg ? t(pkg.title) : progress.id)
     return progress.total && progress.total > 0
       ? label + ' · ' + Math.min(100, Math.round(progress.bytes * 100 / progress.total)) + '%'
       : label
   }
+  if (state.starting) return t('Starting…')
   if (!firstRunReady()) return firstRunPlayHint()
-  return ''
+  return [t('Ready'), profileLabel(state.config.activeProfile), graphicsSummary()].join(' · ')
 }
 
 function updateTopbarLiveChip(): void {
@@ -65,7 +81,8 @@ function updateTopbarLiveChip(): void {
   if (!status) return
   const text = statusText()
   status.hidden = !text
-  el('rail-status-text')!.textContent = text
+  status.title = text
+  el('rail-status-text')!.textContent = text.replace(/\d+×\d+/g, size => '⁦' + size + '⁩')
   el('rail-status-dot')!.className = state.stopping || (!state.ready && !isBusyProcess()) ? 'dot warn' : 'dot live'
 }
 
@@ -81,13 +98,16 @@ function updateActionbar(): void {
   const active = !!state.process?.active
   const playing = active && state.process?.kind === 'play'
   const preparing = active && state.process?.kind === 'shaders'
-  const blocked = state.editingProfile || state.stopping || state.starting || state.runtimeBusy || state.updateInstalling || !!state.setupBusy
+  // The Play handler joins an automatic download. Manual installs own the files exclusively.
+  const joining = state.starting && !!state.runtimeAuto?.active && !state.runtimeAuto.canceling
+  const blocked = state.editingProfile || state.stopping || (!joining && (state.starting || state.runtimeBusy)) ||
+    state.updateInstalling || !!state.setupBusy
   const label = active
     ? state.stopping ? (playing ? t('Stopping…') : t('Canceling…')) : playing ? t('Stop game') : t('Cancel')
-    : state.starting ? t('Starting…') : t('Play')
+    : joining ? t('Play now') : state.starting ? t('Starting…') : t('Play')
   main.innerHTML = `${active ? icons.stop : icons.play}<span>${esc(label)}</span>`
   main.classList.toggle('is-running', active)
-  main.disabled = state.stopping || state.starting || (!active && (blocked || !firstRunReady()))
+  main.disabled = !!state.stopping || (active ? !!state.starting : !!blocked || !firstRunReady())
   main.title = !active && !firstRunReady() ? firstRunPlayHint() : ''
 
   const more = el<HTMLButtonElement>('launch-more')!
@@ -96,8 +116,8 @@ function updateActionbar(): void {
   more.classList.toggle('primary', !main.disabled)
   if (active) el('launch-menu')?.hidePopover()
   const now = el('launch-now')
-  if (now) now.textContent = shadersReady() ? t('Play') : t('Play now (may stutter)')
-  el<HTMLButtonElement>('prepare-play')!.disabled = blocked || active || !firstRunReady() || !pathsReady('shaders', state.pathStates)
+  if (now) now.textContent = joining ? t('Play now') : shadersReady() ? t('Play') : t('Play now (may stutter)')
+  el<HTMLButtonElement>('prepare-play')!.disabled = !!state.runtimeBusy || !!state.runtimeAuto?.active || blocked || active || !firstRunReady() || !pathsReady('shaders', state.pathStates)
   el('shader-progress')!.hidden = !preparing
   el('play-after-label')!.hidden = !preparing
   const after = el<HTMLInputElement>('play-after')!

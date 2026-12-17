@@ -6,7 +6,7 @@ import { launcherScript, statements } from './launcher-source.mjs'
 import { t } from '../src/i18n.ts'
 
 const names = ['esc', 'tx', 'renderSetup', 'renderHardware', 'renderSetupRow', 'renderRuntimeRow', 'renderRuntimes',
-  'renderRuntimeBadgeHtml', 'runtimeDot', 'runSetupAction', 'compactGpuName', 'formatBytes', 'larpRootDir',
+  'renderRuntimeBadgeHtml', 'runtimeDot', 'runSetupAction', 'applySetupFix', 'reviewSetupChange', 'applyAllSetupFixes', 'compactGpuName', 'formatBytes', 'larpRootDir',
   'isBulkSetupFix', 'confirmSaveImport', 'confirmSaveRestore', 'slotCount', 'saveDate']
 const functions = statements.filter(n => ts.isFunctionDeclaration(n) && names.includes(n.name.text))
 assert.equal(functions.length, names.length)
@@ -147,4 +147,29 @@ test('PC Setup helper outcomes for a refused approval or a held lock are explain
   for (const outcome of ['busy', 'notApproved']) {
     assert.doesNotMatch(setupOutcomeText('pagefile', false, { outcome, code: null }).text, /could not be started/)
   }
+})
+
+test('PC fixes wait for automatic install cleanup only when taking the installation lock', async () => {
+  const s = fixture()
+  const calls = []
+  s.runtimeAuto = { async stop() { await Promise.resolve(); calls.push('stopped ' + s.setupBusy) }, settled() {} }
+  s.invoke = async (cmd, args) => { calls.push(cmd + ' ' + args.id); return {} }
+  s.refreshPcChecks = s.setNotice = s.updateChrome = s.el = () => {}
+  s.setupChecks = ['gpupref', 'nvprofile', 'shaders', 'hags'].map(id => ({ id, fix: 'Fix' }))
+  await s.runSetupAction('setup-apply-all')
+  assert.deepEqual(calls.splice(0), ['stopped gpupref', 'pc_fix gpupref', 'stopped nvprofile', 'pc_fix nvprofile',
+    'pc_fix hags'])
+  await s.runSetupAction('setup-fix', { dataset: { fix: 'shaders' } })
+  assert.deepEqual(calls.splice(0), ['stopped shaders', 'pc_fix shaders'])
+  s.setupOutcomeText = () => ({ text: 'Done', error: false })
+  s.confirmSetupPreview = () => false
+  await s.reviewSetupChange('dxr', false)
+  assert.deepEqual(calls.splice(0), ['pc_setup_preview dxr'])
+  s.confirmSetupPreview = () => true
+  for (const restore of [false, true]) {
+    await s.reviewSetupChange('dxr', restore)
+    assert.deepEqual(calls.splice(0), ['pc_setup_preview dxr', 'stopped dxr', 'pc_setup_apply dxr'])
+  }
+  await s.reviewSetupChange('pagefile', false)
+  assert.deepEqual(calls, ['pc_setup_preview pagefile', 'pc_setup_apply pagefile'])
 })

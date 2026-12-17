@@ -34,8 +34,14 @@ export function renderMods(list: ModList | undefined, extra: string, nativeOff: 
   }
   function row(label: string, change: ModChange, checked: boolean, note = '', locked = false) {
     const key = encodeURIComponent(JSON.stringify(change))
-    return `<label class="mod-row"><span><bdi>${esc(label)}</bdi>${note ? `<small>${esc(note)}</small>` : ''}</span>
-      ${renderSwitch('mod', key, label, checked, busy || locked)}</label>`
+    const path = change.kind === 'file' ? change.path
+      : change.kind === 'plugin' ? list?.vise?.pluginsDir
+      : change.kind === 'script' ? list?.vise?.scriptsDir : ''
+    return `<label class="mod-row" data-file="${esc(path ?? '')}"><span><bdi>${esc(label)}</bdi>${note ? `<small>${esc(note)}</small>` : ''}</span>
+      <span class="mod-value">
+        ${renderSwitch('mod', key, label, checked, busy || locked)}
+        <span aria-hidden="true">${esc(t(checked ? 'On' : 'Off'))}</span>
+      </span></label>`
   }
   const disabled = nativeOff || list.noMods
   const paused = t('Inactive')
@@ -66,15 +72,17 @@ export function renderMods(list: ModList | undefined, extra: string, nativeOff: 
       ${vise.scripts.length ? `<p class="setting-desc">${esc(t('Scripts require vise-luau.asi.'))} ${vise.watch ? '' : esc(t('Live reload is off.'))}</p>` : ''}
     </section>` : ''
   return `<div class="mods-page">
+    <aside id="mod-info" class="details-card" aria-live="polite"></aside>
+    <div class="mod-list">
     <div class="mod-head"><p class="setting-desc">${esc(t('Only add mods you trust. Copy .dll or .asi files directly into the mods folder.'))}</p>${refresh}</div>
     ${busy ? `<p class="callout" role="status">${esc(t('Stop the current operation before changing mods.'))}</p>` : ''}
     ${list.warnings.length ? `<details class="mod-warning"><summary>${esc(t('Check your mod folders.'))}</summary>
       ${list.warnings.map(warning => `<bdi class="mod-path">${esc(warning)}</bdi>`).join('')}</details>` : ''}
     <section class="card">
       ${row(t('Native mods'), { kind: 'native' }, !disabled, list.noMods ? 'LARP_NO_MODS=1' : '', list.noMods)}
-      ${native || `<p class="setting-desc">${esc(t('Check the game folder and VODKA core in Settings → Folders.'))}</p>`}
+      ${native || `<p class="setting-desc">${esc(t('Check the game folder and VODKA core in Settings → Launcher → Folders.'))}</p>`}
       ${list.mods.length === 0 ? `<p class="setting-desc">${esc(t('No native mods found.'))}</p>` : ''}
-      <div class="mod-head">
+      <div class="mod-head extra-folder">
         <div><strong>${esc(t('Extra mods folder'))}</strong>
           <p class="setting-desc">${esc(t('Optional. Mods here load first.'))}</p>
           ${extra && !list.folders.some(f => f.path === extra) ? `<bdi class="mod-path" dir="ltr">${esc(extra)}</bdi>` : ''}
@@ -88,5 +96,6 @@ export function renderMods(list: ModList | undefined, extra: string, nativeOff: 
     ${visePanel}
     <div class="mod-head"><p class="setting-desc">${esc(t('Check Logs for mods that failed to load.'))}</p>
       <button class="btn sm" data-tab="Logs">${esc(t('Logs'))}</button></div>
+    </div>
   </div>`
 }

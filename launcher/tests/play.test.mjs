@@ -7,7 +7,7 @@ import { ShaderStats } from '../src/shaderStats.ts'
 import { launcherScript, statements } from './launcher-source.mjs'
 
 // Exercise the actual page logic, mocking only the host, storage and queues.
-const names = ['selectedFrameGenProvider', 'frameGenProvider', 'getFieldDimState', 'runAction',
+const names = ['runtimeInstallStatus', 'runtimePercent', 'selectedFrameGenProvider', 'frameGenProvider', 'getFieldDimState', 'runAction',
   'showFirstRun', 'requiredSetupFailure', 'firstRunReady', 'firstRunPlayHint', 'firstRunSubtitle',
   'settingValue', 'formatChoiceLabel', 'beginPreparation', 'finishPreparation',
   'setPlayWhenDone', 'playWhenDone', 'preparationInputs', 'preparationPaths', 'shadersReady', 'isPlaying',
@@ -24,6 +24,7 @@ function fixture(nvidia = true) {
   const elements = {}
   const writes = []
   const state = {
+    profileLabel: () => 'Default', graphicsSummary: () => 'Series S · DLSS Quality · 1920×1080',
     hdrSliderFields, elements, writes, hardware: { arch: 'ada' },
     ready: true, hardwarePending: false, values: { frame_rate: '40' }, pendingSettingWrites: {},
     config: { launch: { console: 'series-s', resolution: '1920x1080' }, paths: { cacheDir: 'cache' } },
@@ -114,13 +115,13 @@ test('shader drawer distinguishes preparation, compatibility translation and fin
   assert.equal(drawer.hidden, true)
 })
 
-test('footer has no idle status, can cancel with missing data, and estimates remaining time off Play', () => {
+test('footer shows the current setup, can cancel with missing data, and estimates remaining time off Play', () => {
   const s = fixture()
-  assert.equal(s.statusText(), '')
+  assert.equal(s.statusText(), 'Ready · Default · Series S · DLSS Quality · 1920×1080')
   assert.equal(s.playHeading()[0], 'Play')
   s.firstRunPending = true
   assert.deepEqual([...s.playHeading()], ['Set up VODKA', 'VODKA finds most things on its own.'])
-  assert.equal(s.statusText(), '')
+  assert.equal(s.statusText(), 'Ready · Default · Series S · DLSS Quality · 1920×1080')
   s.firstRunPending = false
   s.ready = false
   assert.equal(s.statusText(), 'Finish setup to play')
@@ -180,9 +181,10 @@ test('busy footer identifies the package and percentage regardless of prior fail
   const s = fixture()
   s.process = { active: false, failed: true }
   s.runtimeBusy = true
+  s.starting = true
   s.packages = [{ id: 'fsr', title: 'AMD FidelityFX FSR' }]
   s.runtimeProgress = { id: 'fsr', message: 'Downloading', bytes: 6, total: 10 }
-  assert.equal(s.statusText(), 'Installing · AMD FidelityFX FSR · 60%')
+  assert.equal(s.statusText(), 'Installing AMD FidelityFX FSR… · 60%')
 })
 
 test('inline downloads require a known missing runtime and never offer DLSS on another GPU', () => {
@@ -250,5 +252,42 @@ test('Play and Settings install only missing components and preserve a custom gr
     assert.deepEqual([s.config, s.values], before)
     assert.deepEqual(s.writes, [])
     assert.equal(s.runtimeNote('dlss'), '')
+  }
+})
+
+test('Play can join an automatic runtime download while manual installation and preparation stay exclusive', () => {
+  const s = fixture()
+  for (const id of ['topbar-launch', 'launch-more', 'prepare-play', 'shader-progress', 'play-after-label', 'play-after']) {
+    s.elements[id] = { classList: { toggle() {} } }
+  }
+  s.runtimeBusy = true
+  s.updateActionbar()
+  assert.equal(s.elements['topbar-launch'].disabled, true)
+  s.runtimeBusy = false
+  s.runtimeAuto = { active: Promise.resolve([]) }
+  s.packages = [{ id: 'dlss', title: 'DLSS' }]
+  s.runtimeProgress = { id: 'dlss', bytes: 44, total: 100 }
+  for (s.starting of [false, true]) {
+    s.updateActionbar()
+    assert.equal(s.elements['topbar-launch'].disabled, false)
+    assert.match(s.elements['topbar-launch'].innerHTML, s.starting ? /Play now/ : /Play</)
+    assert.equal(s.statusText(), s.starting ? 'Installing… then starting · 44%' : 'Installing DLSS… · 44%')
+    assert.equal(s.elements['prepare-play'].disabled, true)
+  }
+  s.runtimeAuto.canceling = true
+  s.updateActionbar()
+  assert.equal(s.elements['topbar-launch'].disabled, true)
+})
+
+test('DLSS frame generation needs Streamline only with FSR or TAAU upscaling on Ada at 2×', () => {
+  for (const upscaler of ['fsr', 'off']) {
+    const s = fixture()
+    s.runtimesChecked = true
+    Object.assign(s.values, { upscaler, frame_generation: '2x', frame_generator: 'dlss' })
+    s.packages = [{ id: 'dlss', status: 'Missing' }, { id: 'streamline', status: 'Verified' }]
+    assert.deepEqual([...s.dlssFgStackState().missingIds], [])
+    assert.equal(s.runtimeNote('dlss'), '')
+    s.packages[1].status = 'Missing'
+    assert.deepEqual([...s.dlssFgStackState().missingIds], ['streamline'])
   }
 })

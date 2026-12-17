@@ -6,7 +6,7 @@ use std::{
 };
 
 use anyhow::{Context, Result, bail, ensure};
-use reqwest::blocking::Client;
+use reqwest::Client;
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 use tauri::{AppHandle, Emitter};
@@ -403,6 +403,11 @@ pub struct Status {
 }
 
 impl Status {
+    fn needs_file(&self, member: &Member, automatic: bool) -> bool {
+        self.missing.contains(&member.name)
+            || (!automatic && self.mismatched.contains(&member.name))
+    }
+
     pub(crate) fn verification(&self) -> String {
         let state = match self.status {
             State::Verified => "verified",
@@ -542,49 +547,78 @@ fn transfer_problem(error: &(dyn std::error::Error + 'static)) -> String {
     if connection { "Connection failed." } else { "Network request failed." }.into()
 }
 
+// One lease spans the webview's per-package IPC calls, including verification
+// between downloads. A new batch invalidates any outstanding older lease.
+#[derive(Clone)]
+pub(crate) struct InstallBatch {
+    pub(crate) automatic: bool,
+    deadline: Instant,
+    cancel: tokio_util::sync::CancellationToken,
+}
+
+impl InstallBatch {
+    pub(crate) fn new(automatic: bool) -> Self {
+        Self {
+            automatic,
+            deadline: Instant::now() + Duration::from_secs(if automatic { 300 } else { 900 }),
+            cancel: Default::default(),
+        }
+    }
+
+    pub(crate) fn cancel(&self) {
+        self.cancel.cancel();
+    }
+
+    pub(crate) fn remaining(&self) -> Result<Duration> {
+        ensure!(!self.cancel.is_cancelled(), "Runtime installation canceled");
+        let left = self.deadline.saturating_duration_since(Instant::now());
+        ensure!(!left.is_zero(), "Connection timed out.");
+        Ok(left)
+    }
+}
+
 fn download(
-    app: &AppHandle,
+    report: impl Fn(&str, u64, Option<u64>),
     client: &Client,
     package: &Package,
     dir: &Path,
     url: &str,
     name: &str,
+    batch: &InstallBatch,
 ) -> Result<NamedTempFile> {
-    let problem = |error: &(dyn std::error::Error + 'static)| {
+    let problem = |error: &reqwest::Error| {
         anyhow::anyhow!("Could not download {}. {}", package.title, transfer_problem(error))
     };
-    let mut response = client
-        .get(url)
-        .send()
-        .and_then(reqwest::blocking::Response::error_for_status)
-        .map_err(|error| problem(&error))?;
-    let total = response.content_length();
-    let limit = package.download_limit();
-    ensure!(
-        total.is_none_or(|bytes| bytes <= limit),
-        "{name} exceeds the download size limit"
-    );
-    let mut file = NamedTempFile::new_in(dir)?;
-    let mut buffer = vec![0u8; 128 * 1024];
-    let mut bytes = 0;
-    let mut last = Instant::now();
-    progress(app, package, name, 0, total);
-    loop {
-        let read = response.read(&mut buffer).map_err(|error| problem(&error))?;
-        if read == 0 {
-            break;
+    // Cancel even a stalled connection/read. Dropping the future also drops its
+    // temporary file. Disk work runs on the existing blocking installer thread.
+    let transfer = async {
+        let request = client.get(url).timeout(batch.remaining()?);
+        let mut response = request.send().await
+            .and_then(reqwest::Response::error_for_status)
+            .map_err(|error| problem(&error))?;
+        let total = response.content_length();
+        let limit = package.download_limit();
+        ensure!(total.is_none_or(|bytes| bytes <= limit), "{name} exceeds the download size limit");
+        let mut file = NamedTempFile::new_in(dir)?;
+        let mut bytes = 0;
+        let mut last = Instant::now();
+        report(name, 0, total);
+        while let Some(chunk) = response.chunk().await.map_err(|error| problem(&error))? {
+            batch.remaining()?;
+            bytes += chunk.len() as u64;
+            ensure!(bytes <= limit, "{name} exceeds the download size limit");
+            file.write_all(&chunk)?;
+            if last.elapsed() >= Duration::from_millis(100) {
+                report(name, bytes, total);
+                last = Instant::now();
+            }
         }
-        bytes += read as u64;
-        ensure!(bytes <= limit, "{name} exceeds the download size limit");
-        file.write_all(&buffer[..read])?;
-        if last.elapsed() >= Duration::from_millis(100) {
-            progress(app, package, name, bytes, total);
-            last = Instant::now();
-        }
-    }
-    progress(app, package, name, bytes, total);
-    file.seek(SeekFrom::Start(0))?;
-    Ok(file)
+        report(name, bytes, total);
+        file.seek(SeekFrom::Start(0))?;
+        Ok(file)
+    };
+    tauri::async_runtime::block_on(batch.cancel.run_until_cancelled(transfer))
+        .context("Runtime installation canceled")?
 }
 
 fn stage(mut source: impl Read, parent: &Path, member: &Member) -> Result<NamedTempFile> {
@@ -609,6 +643,7 @@ fn extract<'a>(
     mut archive: impl Read + Seek,
     parent: &Path,
     package: &'a Package,
+    missing: Option<&[&str]>,
 ) -> Result<Staged<'a>> {
     if let Source::Archive { pin: Some(pin), .. } = package.source {
         verify(
@@ -622,6 +657,7 @@ fn extract<'a>(
     package
         .members
         .iter()
+        .filter(|member| missing.is_none_or(|names| names.contains(&member.name)))
         .map(|member| {
             let entry = archive
                 .by_name(member.in_archive)
@@ -631,14 +667,28 @@ fn extract<'a>(
         .collect()
 }
 
-fn commit(dir: &Path, staged: Staged<'_>) -> Result<()> {
+fn commit(dir: &Path, staged: Staged<'_>, batch: Option<&InstallBatch>) -> Result<()> {
+    // Check cancellation/deadline once before committing any file so a batch
+    // cannot stop midway through a multi-DLL package (e.g. Streamline) and
+    // leave a presence marker on disk without its companion DLLs.
+    if let Some(batch) = batch {
+        batch.remaining()?;
+    }
     for (member, file) in staged {
         let destination = dir.join(member.name);
         if let Some(parent) = destination.parent() {
             fs::create_dir_all(parent)?;
         }
-        file.persist(&destination)
-            .with_context(|| format!("Installing {}", destination.display()))?;
+        // The player can replace a DLL even after the last status check.
+        if batch.is_some_and(|batch| batch.automatic) {
+            match file.persist_noclobber(&destination) {
+                Err(error) if error.error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                result => result,
+            }
+        } else {
+            file.persist(&destination)
+        }
+        .with_context(|| format!("Installing {}", destination.display()))?;
     }
     Ok(())
 }
@@ -719,12 +769,15 @@ fn install_one(
     root: &Path,
     package: &Package,
     current: &Status,
+    batch: &InstallBatch,
 ) -> Result<()> {
     let (dir, _guard) = prepare_dir(root, package)?;
+    let report = |message: &str, bytes, total| progress(app, package, message, bytes, total);
+    let missing = batch.automatic.then_some(current.missing.as_slice());
     let staged = match package.source {
         Source::Archive { url, .. } => {
             let file = download(
-                app,
+                report,
                 client,
                 package,
                 &dir,
@@ -734,22 +787,22 @@ fn install_one(
                 } else {
                     "Downloading official archive"
                 },
+                batch,
             )?;
             progress(app, package, "Verifying archive files", 0, None);
-            extract(file, &dir, package)?
+            extract(file, &dir, package, missing)?
         }
         Source::Files { base } => {
             let mut staged = Vec::new();
-            for member in package.members.iter().filter(|member| {
-                current.missing.contains(&member.name) || current.mismatched.contains(&member.name)
-            }) {
+            for member in package.members.iter().filter(|member| current.needs_file(member, batch.automatic)) {
                 let file = download(
-                    app,
+                    report,
                     client,
                     package,
                     &dir,
                     &format!("{base}/{}", member.name),
                     member.name,
+                    batch,
                 )?;
                 staged.push((member, stage(file, &dir, member)?));
             }
@@ -757,7 +810,7 @@ fn install_one(
         }
     };
     progress(app, package, "Installing verified files", 0, None);
-    commit(&dir, staged)
+    commit(&dir, staged, Some(batch))
 }
 
 fn bulk_packages() -> impl Iterator<Item = &'static Package> {
@@ -766,19 +819,27 @@ fn bulk_packages() -> impl Iterator<Item = &'static Package> {
         .filter(|p| !p.is_nr() && crate::platform::runtime_allowed(p.id))
 }
 
-pub fn install(app: &AppHandle, root: &Path, id: Option<&str>) -> Result<()> {
-    if let Some(id) = id { lookup(id)?; }
+pub fn install(app: &AppHandle, root: &Path, id: Option<&str>, batch: &InstallBatch) -> Result<()> {
+    let automatic = batch.automatic;
+    batch.remaining()?;
     let client = Client::builder()
         .https_only(true)
-        .connect_timeout(Duration::from_secs(15))
-        .timeout(Duration::from_secs(900))
+        // Play waits for the DLL writer to release the install lock. These limit
+        // connecting and each stalled read; `deadline` bounds the whole transfer.
+        .connect_timeout(Duration::from_secs(if automatic { 5 } else { 15 }))
+        .read_timeout(Duration::from_secs(if automatic { 45 } else { 900 }))
         .user_agent("LARP Launcher/0.1")
         .build()?;
     if let Some(id) = id {
         let package = lookup(id)?;
         let current = status(root, package);
-        if current.status.needs_explicit_install() {
-            install_one(app, &client, root, package, &current)?;
+        let needed = if automatic {
+            current.status.needs_bulk_install()
+        } else {
+            current.status.needs_explicit_install()
+        };
+        if needed {
+            install_one(app, &client, root, package, &current, batch)?;
         }
         return Ok(());
     }
@@ -786,7 +847,7 @@ pub fn install(app: &AppHandle, root: &Path, id: Option<&str>) -> Result<()> {
     for package in bulk_packages() {
         let current = status(root, package);
         if current.status.needs_bulk_install()
-            && let Err(error) = install_one(app, &client, root, package, &current)
+            && let Err(error) = install_one(app, &client, root, package, &current, batch)
         {
             errors.push(format!("{}: {error:#}", package.title));
         }
@@ -816,7 +877,7 @@ pub fn import(app: &AppHandle, root: &Path, id: &str, files: &[PathBuf]) -> Resu
         {
             staged.push((member, stage(source, &dir, member)?));
         } else if matches!(package.source, Source::Archive { .. }) {
-            staged.extend(extract(source, &dir, package).with_context(|| {
+            staged.extend(extract(source, &dir, package, None).with_context(|| {
                 format!(
                     "{} is not a verified file or archive for {}",
                     display, package.title
@@ -829,7 +890,7 @@ pub fn import(app: &AppHandle, root: &Path, id: &str, files: &[PathBuf]) -> Resu
             );
         }
     }
-    commit(&dir, staged)
+    commit(&dir, staged, None)
 }
 
 #[cfg(test)]
@@ -838,6 +899,109 @@ mod tests_contract;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const TEST_MEMBERS: &[Member] = &[
+        Member::new("player.dll", "custom", "unmatched"),
+        Member::new("missing.dll", "stock", "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"),
+    ];
+
+    #[test]
+    fn mixed_package_only_stages_missing_members_automatically() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path();
+        let package = Package {
+            id: "fixture", title: "fixture", detail: "", folder: "",
+            source: Source::Archive { url: "", pin: None },
+            members: TEST_MEMBERS,
+        };
+        fs::write(dir.join("player.dll"), b"custom").unwrap();
+        let current = status(dir, &package);
+        assert!(current.status.needs_bulk_install());
+        assert!(!current.needs_file(&TEST_MEMBERS[0], true));
+        assert!(current.needs_file(&TEST_MEMBERS[0], false));
+        assert!(current.needs_file(&TEST_MEMBERS[1], true));
+
+        // The ZIP intentionally omits the player's DLL. Trying to even open
+        // that member would fail, before any files could be committed.
+        let mut zip = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+        zip.start_file("stock", zip::write::SimpleFileOptions::default()).unwrap();
+        zip.write_all(b"abc").unwrap();
+        let archive = zip.finish().unwrap();
+        let staged = extract(archive, dir, &package, Some(&current.missing)).unwrap();
+        assert_eq!(staged.len(), 1);
+        commit(dir, staged, Some(&InstallBatch::new(true))).unwrap();
+        assert_eq!(fs::read(dir.join("player.dll")).unwrap(), b"custom");
+        assert_eq!(fs::read(dir.join("missing.dll")).unwrap(), b"abc");
+        let refreshed = status(dir, &package);
+        assert!(!refreshed.status.needs_bulk_install());
+        assert!(refreshed.status.needs_explicit_install());
+    }
+
+    #[test]
+    fn a_dll_created_during_transfer_is_only_replaced_by_manual_repair() {
+        let temp = tempfile::tempdir().unwrap();
+        let member = &TEST_MEMBERS[1];
+        let target = temp.path().join(member.name);
+        let staged = || vec![(member, stage(&b"abc"[..], temp.path(), member).unwrap())];
+        let downloaded = staged();
+        fs::write(&target, b"player").unwrap();
+        commit(temp.path(), downloaded, Some(&InstallBatch::new(true))).unwrap();
+        assert_eq!(fs::read(&target).unwrap(), b"player");
+        assert_eq!(fs::read_dir(temp.path()).unwrap().count(), 1);
+        commit(temp.path(), staged(), Some(&InstallBatch::new(false))).unwrap();
+        assert_eq!(fs::read(target).unwrap(), b"abc");
+    }
+
+    #[test]
+    fn manual_and_automatic_batches_share_one_deadline_across_members() {
+        for (automatic, seconds) in [(false, 900), (true, 300)] {
+            let start = Instant::now();
+            let batch = InstallBatch::new(automatic);
+            assert!(batch.deadline >= start + Duration::from_secs(seconds));
+            assert!(batch.remaining().unwrap() <= Duration::from_secs(seconds));
+            assert_eq!(batch.deadline, batch.clone().deadline);
+        }
+    }
+
+    #[test]
+    fn shared_deadline_and_cancellation_prevent_commit_and_drop_staged_files() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut batch = InstallBatch::new(true);
+        batch.deadline = Instant::now();
+        let next = batch.clone();
+        assert_eq!(batch.deadline, next.deadline);
+        assert!(next.remaining().is_err());
+        let canceled = InstallBatch::new(true);
+        canceled.clone().cancel();
+        for lease in [next, canceled] {
+            let file = NamedTempFile::new_in(temp.path()).unwrap();
+            assert!(commit(temp.path(), vec![(&TEST_MEMBERS[0], file)], Some(&lease)).is_err());
+            assert_eq!(fs::read_dir(temp.path()).unwrap().count(), 0);
+        }
+    }
+
+    #[test]
+    fn cancel_interrupts_a_stalled_response_and_removes_the_download() {
+        use std::net::TcpListener;
+        let temp = tempfile::tempdir().unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            let mut buf = [0; 2048];
+            let _ = stream.read(&mut buf).unwrap();
+            stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 200\r\n\r\n").unwrap();
+            let _ = stream.read(&mut buf);
+        });
+        let batch = InstallBatch::new(true);
+        let client = Client::builder().no_proxy().build().unwrap();
+        let result = download(|_, _, _| batch.cancel(), &client, lookup("sdl").unwrap(),
+            temp.path(), &url, "fixture", &batch);
+        assert!(result.unwrap_err().to_string().contains("canceled"));
+        server.join().unwrap();
+        assert_eq!(fs::read_dir(temp.path()).unwrap().count(), 0);
+    }
 
     #[test]
     fn download_errors_show_a_stable_reason_without_network_details() {
@@ -878,7 +1042,7 @@ mod tests {
             "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
         );
         let staged = stage(&b"abc"[..], temp.path(), &member).unwrap();
-        commit(temp.path(), vec![(&member, staged)]).unwrap();
+        commit(temp.path(), vec![(&member, staged)], None).unwrap();
         assert_eq!(
             fs::read(temp.path().join(member.name)).unwrap().as_slice(),
             b"abc"

@@ -50,7 +50,10 @@ async function refreshReady(): Promise<void> {
   })
 
   state.ready = pathsReady('play', state.pathStates)
-  if (!state.ready) state.firstRunPending = true
+  if (!state.ready) {
+    state.firstRunPending = true
+    if (!wasReady && state.tab === 'Settings' && state.settingsTab === 'graphics' && !state.search) state.tab = 'Play'
+  }
   if (state.tab === 'Play' && (wasReady !== state.ready || state.firstRunPending)) {
     views.renderPane()
   } else if (state.tab === 'Play') {
@@ -58,7 +61,7 @@ async function refreshReady(): Promise<void> {
     views.updateChrome()
   } else {
     if (state.tab === 'Settings' && state.settingsTab === 'advanced') drawSettingsTabContent()
-    if (state.tab === 'Settings' && (state.settingsTab === 'folders' || state.search || state.changedOnly)) {
+    if (state.tab === 'Settings' && (state.settingsTab === 'launcher' || state.search || state.changedOnly)) {
       // A blur can finish validation between mousedown and click. Leave the
       // controls mounted and refresh only the path indicators.
       for (const key of gameTabPathKeys) {
@@ -191,7 +194,9 @@ async function savePath(key: keyof Paths | 'mfgUnlocker', value: string, edit?: 
     }
     if (reloadBindings) await refreshBindings()
     if (key === 'larpExe') {
+      if (state.runtimeAuto?.active) void state.runtimeAuto.stop()
       state.packages = []
+      state.runtimeAuto?.changed()
       state.runtimesChecked = false
       state.runtimeRequest++
       void refreshRuntimes(state.tab === 'System')

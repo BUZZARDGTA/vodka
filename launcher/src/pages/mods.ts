@@ -37,6 +37,7 @@ async function changeMods(action: () => Promise<unknown>): Promise<void> {
     setNotice(error, true)
   } finally {
     state.modsBusy = false
+    state.runtimeAuto?.settled()
     await refreshMods()
     if (state.tab === 'Mods' && focusId && document.activeElement === document.body) el(focusId)?.focus({ preventScroll: true })
   }
@@ -76,8 +77,46 @@ function renderModsPage(): string {
   return renderMods(state.mods, state.config.paths.modsDir, state.config.launch.disableNativeMods, modsLocked())
 }
 
+function wireModDetails(): void {
+  const list = document.querySelector<HTMLElement>('.mod-list')
+  const panel = el('mod-info')
+  if (!list || !panel || state.subTab !== 'Installed') return
+  const rows = [...list.querySelectorAll<HTMLElement>('.mod-row')]
+  function show(row: HTMLElement): void {
+    if (!panel || row.classList.contains('focused')) return
+    for (const item of rows) item.classList.toggle('focused', item === row)
+    const title = document.createElement('h2')
+    title.textContent = row.querySelector('bdi')!.textContent
+    panel.replaceChildren(title)
+    for (const value of [row.querySelector('small')?.textContent, row.dataset.file, row.querySelector('.mod-value')?.textContent?.trim()]) {
+      if (!value) continue
+      const detail = document.createElement('p')
+      detail.dir = 'auto'
+      detail.textContent = value
+      panel.append(detail)
+    }
+  }
+  for (const row of rows) {
+    row.onpointerenter = () => show(row)
+    row.querySelector('input')!.onfocus = () => show(row)
+    row.onkeydown = event => {
+      if (event.key === 'ArrowLeft' || event.key === 'ArrowRight' || event.key === 'Enter') {
+        event.preventDefault()
+        row.querySelector('input')?.click()
+      } else if (event.key === 'ArrowUp' || event.key === 'ArrowDown') {
+        event.preventDefault()
+        const controls = [...list.querySelectorAll<HTMLInputElement>('[data-mod]:enabled')]
+        const index = controls.indexOf(event.target as HTMLInputElement)
+        controls[(index + (event.key === 'ArrowUp' ? -1 : 1) + controls.length) % controls.length]?.focus()
+      }
+    }
+  }
+  const selected = rows.find(row => row.contains(document.activeElement)) ?? rows[0]
+  if (selected) show(selected)
+}
+
 const modsPage: Page = {
-  render: renderModsPage, restoreFocus: true,
+  render: renderModsPage, restoreFocus: true, mounted: wireModDetails,
 }
 
 async function runModAction(name: string, triggerBtn?: HTMLButtonElement): Promise<void> {

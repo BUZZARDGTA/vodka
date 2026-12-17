@@ -1,3 +1,4 @@
+import { parents } from './pages/settings/sections'
 import { requiredSetupFailure, syncRunnerControls } from './runner-settings'
 import { actionbar, requestPlayAfterFocus, updateActionbar, updateTopbarLiveChip } from './actionbar'
 import { applyGraphicsPreset, resetExperimental, undoGraphicsPreset } from './graphics-presets'
@@ -11,7 +12,7 @@ import { updateCrashCard } from './pages/crash-card'
 import { refreshBindings } from './pages/keybinds'
 import { logsPage, renderLogActions, runLogAction } from './pages/logs'
 import { modsPage, refreshMods, runModAction } from './pages/mods'
-import { playHeading, playPage, updateFactsBar, updateQuickGraphics, updateShaderDrawer } from './pages/play'
+import { launchNotices, playHeading, playPage, updateFactsBar, updateQuickGraphics, updateShaderDrawer } from './pages/play'
 import { refreshSaveSources, runSaveAction, savesPage } from './pages/saves'
 import {
   drawSettingsTabContent,
@@ -56,7 +57,7 @@ import {
   selectedRuntimes,
   tx,
 } from './render'
-import { profileEditBlocked, refreshProfileControls, renderProfileControls, runProfileAction } from './profiles'
+import { profileEditBlocked, refreshProfileControls, runProfileAction } from './profiles'
 import { state } from './state'
 import { type ProcessKind, type Tab } from './types'
 import { esc } from './ui'
@@ -87,7 +88,11 @@ function getTopbarSubtitle(): string {
       return ''
     case 'Settings':
       // Launcher writes load at startup; only the in-game F10 menu applies changes live.
-      return state.process?.active && state.process.kind === 'play' ? t('Changes here apply the next time you start the game. Press F10 in game to change settings now.') : ''
+      if (state.process?.active && state.process.kind === 'play') {
+        return t('Changes here apply the next time you start the game. Press F10 in game to change settings now.')
+      }
+      return state.settingsTab === 'advanced' && !state.search && !state.changedOnly
+        ? t('For troubleshooting and testing. The defaults are best for most players.') : ''
     case 'Mods':
       return t('Changes apply the next time you play.')
     case 'Saves':
@@ -142,27 +147,35 @@ function updateChrome(): void {
   const pane = el('pane')
   if (pane) pane.inert = state.editingProfile || state.updateInstalling
   syncRunnerControls()
-  for (const btn of document.querySelectorAll<HTMLButtonElement>('.rail-nav [role="tab"][data-tab]')) {
-    const selected = btn.dataset.tab === state.tab
+  for (const btn of document.querySelectorAll<HTMLButtonElement>('.nav [role="tab"][data-tab]')) {
+    const selected = btn.dataset.tab === primaryTab()
     btn.setAttribute('aria-selected', String(selected))
     btn.tabIndex = selected ? 0 : -1
   }
 
   updateSystemBadge()
+  positionMarks()
+  updateHints()
+  const nextLaunch = el('next-launch')
+  if (nextLaunch) nextLaunch.hidden = !state.process?.active || state.process.kind !== 'play'
+  updateShaderDrawer()
 
   const consoleDot = el('nav-dot-console')
   if (consoleDot) consoleDot.hidden = !state.process?.active
 
   updateActionbar()
-  if (state.tab !== 'Play') el('play-facts')?.setAttribute('hidden', '')
+  updateFactsBar()
   const titleEl = el('topbar-title')
   const metaEl = el('topbar-meta')
   if (titleEl) titleEl.innerHTML = getPageTitleHtml()
   if (metaEl) metaEl.textContent = getTopbarSubtitle()
   const recheck = el<HTMLButtonElement>('setup-recheck')
   if (recheck) {
-    recheck.hidden = state.tab !== 'System'
+    recheck.hidden = state.tab !== 'System' || state.subTab === 'Runtimes'
     recheck.disabled = state.setupLoading || !!state.setupBusy || state.runtimeLoading || state.runtimeBusy
+  }
+  for (const button of document.querySelectorAll<HTMLButtonElement>('#setup-apply-all, .setup-row [data-fix]')) {
+    button.disabled = !!state.setupBusy || state.setupLoading || state.runtimeBusy || state.updateInstalling || state.starting
   }
   updatePaletteTrigger()
 
@@ -174,16 +187,19 @@ function updateChrome(): void {
   for (const btn of document.querySelectorAll<HTMLButtonElement>('[data-process]')) {
     const kind = btn.dataset.process as ProcessKind
     const valid = pathsReady(kind, state.pathStates) && (kind === 'profile' || !requiredSetupFailure())
-    btn.disabled = state.editingProfile || isBusyProcess() || state.runtimeBusy || !!state.setupBusy || state.updateInstalling || !valid
+    const installing = !!state.runtimeAuto?.active
+    btn.disabled = state.editingProfile || !!state.process?.active || state.runtimeBusy ||
+      (kind === 'play' ? state.starting && (!installing || !!state.runtimeAuto?.canceling) : state.starting || installing) ||
+      !!state.setupBusy || state.updateInstalling || !valid
     if (kind === 'shaders') {
-      btn.title = valid ? t("Translate and cache the game's shaders ahead of play") : t('Finish setup on the Play page first')
+      btn.title = valid ? t("Translate and cache the game's shaders ahead of play") : t('Finish setup to play')
     }
   }
   for (const btn of document.querySelectorAll<HTMLButtonElement>('[data-runtime]')) {
-    btn.disabled = isBusyProcess() || state.runtimeBusy || !!state.setupBusy || state.updateInstalling || btn.dataset.unavailable === 'true'
+    btn.disabled = isBusyProcess() || state.runtimeBusy || !!state.runtimeAuto?.active || !!state.setupBusy || state.updateInstalling || btn.dataset.unavailable === 'true'
   }
   for (const btn of document.querySelectorAll<HTMLButtonElement>('[data-action="install-dlss-fg"]')) {
-    btn.disabled = isBusyProcess() || state.runtimeBusy || !!state.setupBusy || state.updateInstalling || !state.config.paths.larpExe
+    btn.disabled = isBusyProcess() || state.runtimeBusy || !!state.runtimeAuto?.active || !!state.setupBusy || state.updateInstalling || !state.config.paths.larpExe
   }
 }
 
@@ -329,18 +345,102 @@ function applyTokenColorChange(tokenKey: string, hexValue: string, fromCoreAccen
   scheduleColorSave()
 }
 
+const primary: Tab[] = ['Settings', 'Saves', 'Mods', 'System']
+const subTabs: Partial<Record<Tab, string[]>> = {
+  Saves: ['Saves', 'Backups'], Mods: ['Installed', 'Folders'], System: ['Health', 'Runtimes', 'Logs'],
+}
+
+function primaryTab(): Tab {
+  return state.tab === 'Logs' ? 'System' : state.tab === 'Play' ? 'Settings' : state.tab
+}
+
+function sectionTabs(): string {
+  const tabs = subTabs[primaryTab()]
+  if (!tabs) return ''
+  return `<kbd>Q</kbd><div class="tab-track" role="tablist" aria-label="${tx(primaryTab())}">
+    <span class="ul"></span>${tabs.map(label => `<button class="tab" role="tab" aria-controls="pane"
+      data-sub="${label}" tabindex="${state.subTab === label ? 0 : -1}" aria-selected="${state.subTab === label}">${tx(label)}</button>`).join('')}
+    </div><kbd>E</kbd>
+    ${state.tab === 'Mods' || state.tab === 'Saves' ? `<span class="section-note">${esc(getTopbarSubtitle())}</span>` : ''}`
+}
+
+export function selectSub(label: string): void {
+  if (primaryTab() === 'System') selectTab(label === 'Health' ? 'Setup' : label)
+  else {
+    state.subTab = label
+    renderPane()
+    el('canvas')?.scrollTo(0, 0)
+  }
+  document.querySelector<HTMLElement>('[data-sub][aria-selected=true]')?.focus()
+}
+
+export function positionMarks(): void {
+  for (const mark of document.querySelectorAll<HTMLElement>('.slab, .ul')) {
+    const selected = mark.parentElement?.querySelector<HTMLElement>('[aria-selected=true]')
+    const inset = mark.classList.contains('ul') ? 9 : 0
+    mark.style.setProperty('--x', (selected ? selected.offsetLeft + inset : 0) + 'px')
+    mark.style.setProperty('--w', (selected ? selected.offsetWidth - 2 * inset : 0) + 'px')
+    // Paint the initial selection at full width. Only subsequent moves slide.
+    if (selected && !mark.classList.contains('placed')) {
+      mark.getBoundingClientRect()
+      mark.classList.add('placed')
+    }
+    selected?.scrollIntoView({ block: 'nearest', inline: 'nearest' })
+  }
+}
+
+function updateHints(): void {
+  const hints = el('key-hints')
+  if (!hints) return
+  const back = parents[state.settingsTab]
+  hints.innerHTML = state.tab !== 'Settings' ? '' : `
+    <span><kbd>↑</kbd><kbd>↓</kbd>${tx('Select')}</span>
+    <span><kbd>←</kbd><kbd>→</kbd>${tx('Change')}</span>
+    <button data-row-reset><kbd>R</kbd>${tx('Default')}</button>
+    ${back ? `<button data-settings-tab="${back}"><kbd>Esc</kbd>${tx('Back')}</button>` : ''}`
+}
+
+export function navigate(event: KeyboardEvent): boolean {
+  if (event.isComposing || event.altKey || state.editingProfile) return false
+  if (event.ctrlKey && /^[1-4]$/.test(event.key)) {
+    selectTab(primary[Number(event.key) - 1], true)
+  } else if (!event.ctrlKey && !event.metaKey && !event.shiftKey && /^[qe]$/i.test(event.key) &&
+      !(event.target as Element).closest('input:not([type=range],[type=checkbox]), textarea, select, [contenteditable], :popover-open')) {
+    const items = [...document.querySelectorAll<HTMLButtonElement>('.tab-track [role=tab]')]
+    if (!items.length) return false
+    const index = items.findIndex(item => item.getAttribute('aria-selected') === 'true')
+    items[(index + (event.key.toLowerCase() === 'q' ? -1 : 1) + items.length) % items.length].click()
+  } else return false
+  event.preventDefault()
+  return true
+}
+
 function renderPane(): void {
   const canvas = el('canvas')
   const pane = el('pane')
   if (!canvas || !pane) return
-  const profiles = el('settings-profile-bar')
-  if (profiles) {
-    profiles.hidden = state.tab !== 'Settings'
-    profiles.innerHTML = state.tab === 'Settings' ? renderProfileControls() : ''
+  if (state.tab === 'Play' && !state.firstRunPending) state.tab = 'Settings'
+  canvas.dataset.screen = state.tab
+  canvas.dataset.sub = state.subTab
+  const tools = el('section-tools')!
+  tools.hidden = state.tab !== 'System' || state.subTab === 'Runtimes'
+  const sub = el('section-tabs')!
+  // Keep the track mounted so the underline can slide and focus survives refreshes.
+  const section = primaryTab()
+  if (sub.dataset.section !== section) {
+    sub.innerHTML = sectionTabs()
+    sub.dataset.section = section
+  } else {
+    for (const tab of sub.querySelectorAll<HTMLButtonElement>('[data-sub]')) {
+      const active = tab.dataset.sub === state.subTab
+      tab.tabIndex = active ? 0 : -1
+      tab.setAttribute('aria-selected', String(active))
+    }
   }
+  sub.hidden = !sub.innerHTML
 
   canvas.classList.toggle('is-console', state.tab === 'Logs')
-  pane.setAttribute('aria-labelledby', 'tab-' + state.tab)
+  pane.setAttribute('aria-labelledby', 'tab-' + primaryTab())
 
   const { page } = pages[state.tab]
   const html = page.render()
@@ -352,10 +452,19 @@ function renderPane(): void {
 }
 
 async function launchProcess(kind: ProcessKind, playAfter = false): Promise<void> {
-  if (state.editingProfile || isBusyProcess() || state.setupBusy || state.runtimeBusy || state.modsBusy || state.updateInstalling) return
+  const installing = kind === 'play' ? state.runtimeAuto?.active : undefined
+  if (state.starting && installing) {
+    const stopped = state.runtimeAuto!.stop(true)
+    updateChrome()
+    await stopped
+    return
+  }
+  if (state.editingProfile || isBusyProcess() || state.setupBusy || state.runtimeBusy ||
+      (kind !== 'play' && state.runtimeAuto?.active) || state.modsBusy || state.updateInstalling) return
   if (state.boot?.platform?.importPath || (kind !== 'profile' && requiredSetupFailure())) return
   if (kind === 'profile' && state.boot?.platform?.profile === false) return
   if (!pathsReady(kind, state.pathStates)) return
+  if (kind === 'play') state.runtimeAuto?.beginPlay()
   state.starting = true
   updateChrome()
 
@@ -377,7 +486,14 @@ async function launchProcess(kind: ProcessKind, playAfter = false): Promise<void
     // A rejected blur can finish before this click. Preserve its error and the
     // previous run's counters until launch passes validation. The first active
     // status resets the counters for the new child.
-    setNotice()
+    if (!installing) setNotice()
+    // Recheck edits and setup after waiting for the DLL writer to release its lock.
+    if (kind === 'play' && state.runtimeAuto) {
+      await state.runtimeAuto.beforePlay(installing)
+      await flushPendingWrites()
+      if (requiredSetupFailure() || state.process?.active || state.runtimeBusy || state.setupBusy || state.updateInstalling ||
+          edit !== state.cacheEdit || revision !== state.updateRevision || !pathsReady(kind, state.pathStates)) return
+    }
     if (kind === 'shaders') setPlayWhenDone(playAfter)
     await invoke<void>('start_process', { config: state.config, kind, changes: {} })
   } catch (error) {
@@ -387,6 +503,7 @@ async function launchProcess(kind: ProcessKind, playAfter = false): Promise<void
   } finally {
     state.starting = false
     updateChrome()
+    state.runtimeAuto?.settled()
   }
 }
 
@@ -415,13 +532,16 @@ function normalizeTab(value: string): Tab {
     case 'Mods':
     case 'System':
     case 'Logs': return value
-    default: return 'Play'
+    default: return 'Settings'
   }
 }
 
 function selectTab(destination: string, focus = false): void {
-  const next = normalizeTab(destination)
-  if (state.tab !== next) {
+  const next = destination === 'Play' && !state.firstRunPending ? 'Settings' : normalizeTab(destination)
+  const sub = destination === 'Runtimes' ? 'Runtimes' : destination === 'Setup' ? 'Health'
+    : next === state.tab ? state.subTab : next === 'Logs' ? 'Logs' : subTabs[next]?.[0] ?? ''
+  if (state.tab !== next || sub !== state.subTab) {
+    state.subTab = sub
     state.tab = next
     if (state.tab === 'Mods') state.mods = undefined
     if (state.notice && !state.notice.error) setNotice()
@@ -431,12 +551,12 @@ function selectTab(destination: string, focus = false): void {
     if (state.tab === 'Settings' || state.tab === 'Play') void refreshSettings()
     if (state.tab === 'System') {
       void refreshPcChecks().then(updateSystemBadge)
-      if (!state.runtimeBusy) void refreshRuntimes()
+      if (!state.runtimeBusy && !state.runtimeAuto?.active) void refreshRuntimes()
     }
     if (state.tab === 'Saves') void refreshSaveSources()
     if (state.tab === 'Mods') void refreshMods()
   }
-  if (focus) el('tab-' + next)?.focus()
+  if (focus) el('tab-' + primaryTab())?.focus()
   if (destination === 'Runtimes') el('runtime-section')?.scrollIntoView({ block: 'start' })
   if (destination === 'Setup') {
     const canvas = el('canvas')
@@ -447,6 +567,7 @@ function selectTab(destination: string, focus = false): void {
 async function runAction(name: string, triggerBtn?: HTMLButtonElement): Promise<void> {
   if (name === 'manage-profiles') {
     selectTab('Settings')
+    el('settings-profile-bar')?.showPopover()
     el('settings-profile')?.focus()
     return
   }
@@ -467,7 +588,7 @@ async function runAction(name: string, triggerBtn?: HTMLButtonElement): Promise<
       break
     case 'view-crash':
       state.capturingBind = null
-      selectTab('Play')
+      selectTab('Setup')
       el('crash-card')?.focus()
       break
     case 'notice-open-setup':
@@ -502,13 +623,13 @@ async function runAction(name: string, triggerBtn?: HTMLButtonElement): Promise<
       await stopProcess()
       break
     case 'rail-status':
-      if (state.runtimeBusy) {
+      if (state.runtimeBusy || state.runtimeAuto?.active) {
         const id = state.runtimeProgress?.id
-        selectTab('System', true)
+        selectTab('Runtimes', true)
         const row = (id && el('progress-' + id)?.closest('.runtime-row')) || el('runtime-section')
         row?.scrollIntoView({ block: 'center' })
       } else if (state.process?.active || state.process?.failed) selectTab('Logs')
-      else selectTab('Play')
+      else selectTab(state.firstRunPending ? 'Play' : 'Settings')
       break
     case 'open-palette':
       setPaletteOpen(!state.paletteOpen)
@@ -589,7 +710,7 @@ async function runAction(name: string, triggerBtn?: HTMLButtonElement): Promise<
       el('canvas')?.scrollTo(0, 0)
       break
     case 'refresh-runtimes':
-      await refreshRuntimes()
+      if (!state.runtimeBusy && !state.runtimeAuto?.active) await refreshRuntimes()
       break
     case 'copy-runtime-dir': {
       const dir = larpRootDir()
@@ -642,7 +763,7 @@ async function runAction(name: string, triggerBtn?: HTMLButtonElement): Promise<
       break
     case 'show-saves':
       if (state.pathStates.dataDir.state !== 'ok') {
-        selectSettingsSection('folders', selectTab, 'dataDir')
+        selectSettingsSection('launcher', selectTab, 'dataDir')
       } else {
         selectTab('Saves')
         el('saves-heading')?.focus()
@@ -690,6 +811,8 @@ async function syncWindowMaxState(): Promise<void> {
 
 function mountShell(): void {
   state.tab = normalizeTab(state.tab)
+  window.addEventListener('resize', positionMarks)
+  void document.fonts.ready.then(positionMarks)
   app.innerHTML = `
     <div class="app-frame" id="app-frame">
       <div class="titlebar" data-tauri-drag-region>
@@ -700,58 +823,31 @@ function mountShell(): void {
         </div>
       </div>
 
-      <div class="shell">
-        <aside class="rail" aria-label="${tx('Launcher navigation')}">
-          <div class="wordmark" data-tauri-drag-region aria-label="VODKA ${tx('by skuza')}">
-            <span class="wordmark-name" data-tauri-drag-region>VODKA</span>
-            <span class="wordmark-by" data-tauri-drag-region>${tx('by skuza')}</span>
-          </div>
-          <nav class="rail-nav" role="tablist" aria-orientation="vertical" aria-label="${tx('Primary views')}">
-            ${Object.entries(pages).map(
-              ([id, item]) => `
-              <button type="button" class="nav-item" id="tab-${id}" role="tab"
-                data-tab="${id}" title="${tx(item.label)}" aria-controls="pane" aria-selected="${id === state.tab}">
-                ${item.icon}
-                <span class="nav-label">${tx(item.label)}</span>
-                <span class="nav-meta">
-                  ${id === 'System' ? '<span class="nav-pill" id="nav-badge-system" aria-hidden="true" hidden>0</span>' : ''}
-                  ${id === 'Logs' ? '<span class="dot live" id="nav-dot-console" hidden></span>' : ''}
-                </span>
-              </button>`,
-            ).join('')}
-          </nav>
-          <div class="rail-footer">
-            <div class="rail-links">
-              <button type="button" class="rail-link fluxer" data-action="open-link" data-link="fluxer" title="${tx('Join the VODKA server on Fluxer')}">
-                <span class="rail-link-icon">${icons.fluxer}</span>
-                <span class="rail-link-text"><strong>${tx('Join Fluxer')}</strong><small>${tx('VODKA community')}</small></span>
-              </button>
-              <button type="button" class="rail-link kofi" data-action="open-link" data-link="kofi" title="${tx('Support VODKA on Ko-fi')}">
-                <span class="rail-link-icon">${icons.kofi}</span>
-                <span class="rail-link-text"><strong>${tx('Support VODKA')}</strong><small>${tx('Buy me a Ko-fi')}</small></span>
-              </button>
-            </div>
+      <header class="top" data-tauri-drag-region>
+        <div class="brand" data-tauri-drag-region><span class="mk"><i></i><i></i></span><b data-tauri-drag-region>VODKA</b></div>
+        <nav class="nav" role="tablist" aria-label="${tx('Primary views')}">
+          <span class="slab"></span>
+          ${primary.map(id => `<button class="nv" id="tab-${id}" role="tab" data-tab="${id}" aria-controls="pane"
+            aria-selected="${id === primaryTab()}">${tx(id)}
+            ${id === 'System' ? '<span class="badge" id="nav-badge-system" aria-hidden="true" hidden></span>' : ''}
+          </button>`).join('')}
+        </nav>
+      </header>
+      <div id="section-tabs" class="tabs" hidden></div>
+      <main class="canvas" id="canvas">
+        <div class="canvas-inner">
+          <div class="notice" id="notice" role="status" hidden></div>
+          <div class="launch-notices">${launchNotices()}</div>
+          <div id="section-tools" class="details-card" hidden>
+            <h2>${tx('System')}</h2>
+            <div id="play-facts"></div>
             ${updateMenu()}
+            <button type="button" class="btn sm" id="setup-recheck" data-action="setup-recheck">${icons.refresh}<span>${tx('Recheck all')}</span></button>
           </div>
-        </aside>
-
-        <div class="workspace">
-          <main class="canvas" id="canvas">
-            <div class="canvas-inner">
-              <header class="page-head">
-                <h1 class="page-title" id="topbar-title">${tx('Play')}</h1>
-                <p class="page-meta" id="topbar-meta"></p>
-                ${renderLogActions()}
-                <button type="button" class="btn sm" id="setup-recheck" data-action="setup-recheck" hidden>${icons.refresh}<span>${tx('Recheck all')}</span></button>
-                <div class="facts-bar" id="play-facts" hidden></div>
-              </header>
-              <div class="notice" id="notice" role="status" hidden></div>
-              <div id="pane" role="tabpanel"></div>
-            </div>
-          </main>
-          <div id="settings-profile-bar" hidden></div>
+          ${renderLogActions()}
+          <div id="pane" role="tabpanel"></div>
         </div>
-      </div>
+      </main>
 
       ${actionbar()}
       <div class="update-banner" id="update-progress" role="status" hidden></div>

@@ -98,7 +98,7 @@ fn measure(hw: &Hardware, config: &Config, values: &Values, observed: i64) -> Co
     );
     add(
         "neural_rendering",
-        "Neural Rendering (DLSS 5)",
+        "Neural rendering",
         c.neural,
         "experimental",
     );

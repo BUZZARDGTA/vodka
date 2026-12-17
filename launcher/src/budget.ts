@@ -115,7 +115,7 @@ function measure(hw: Hardware | undefined, launch: LaunchOptions, values: Values
     m.rr[tier] - (s.dlssInt8 !== 'off' ? m.int8_discount : 0) + extra, 'experimental')
   if (nvidia && enabled && s.neuralRendering === 'on' && !linux) {
     const nr = ['25%', '50%', '75%'].includes(s.neuralRenderingScale) ? parseInt(s.neuralRenderingScale) / 100 : 1
-    add('neural_rendering', 'Neural Rendering (DLSS 5)',
+    add('neural_rendering', 'Neural rendering',
       m.neural_base + round(m.neural_rate * (out / (m.output_pixels / 1e6)) * nr * nr), 'experimental')
   }
   const fg = enabled ? m.fg[['2x', '3x', '4x'].indexOf(s.frameGeneration)] : 0

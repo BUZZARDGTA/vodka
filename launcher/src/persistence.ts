@@ -41,6 +41,7 @@ function saveConfig(flashLabel?: string, edit?: ConfigEdit, retryEdit?: () => Pr
     'gameLanguage',
     'disableNativeMods',
     'autoMinimize',
+    'autoRuntimes',
     'gpuCrashDiagnostics',
   ])
   if (state.config.activeProfile === 'Default' && Object.keys(state.boot.defaultLaunch)
@@ -82,6 +83,7 @@ function saveConfig(flashLabel?: string, edit?: ConfigEdit, retryEdit?: () => Pr
   })
   state.configQueue = write
     .then(() => {
+      if (edit?.key !== 'larpExe') state.runtimeAuto?.changed()
       if (flashLabel) flashSaved(t('Saved · {0}', t(flashLabel)))
     })
     .catch(error => {
@@ -106,7 +108,7 @@ function flushSettingWrites(flashLabel?: string): Promise<void> {
   state.pendingSettingWrites = {}
 
   if (!state.config.paths.dataDir) {
-    reportSaveFailure(t('Set the data folder in Settings → Folders to save settings.ini.'))
+    reportSaveFailure(t('Set the data folder in Settings → Launcher → Folders to save settings.ini.'))
     return Promise.resolve()
   }
 
@@ -127,6 +129,7 @@ function flushSettingWrites(flashLabel?: string): Promise<void> {
     .then(result => {
       if (request !== state.settingsRequest) return
       state.values = result
+      state.runtimeAuto?.changed()
       if (flashLabel) flashSaved(t('Saved · {0}', t(flashLabel)))
     })
     .catch(error => {
@@ -206,8 +209,9 @@ async function refreshSettings(report = false): Promise<void> {
     state.settingsLoaded = true
     state.values = snapshot
     if (changed) {
+      state.runtimeAuto?.changed()
       if (state.tab === 'Play') views.updateQuickGraphics()
-      else if (state.tab === 'Settings' && (state.search || state.changedOnly || state.settingsTab !== 'folders')) views.refreshSettingsViewPreservingFocus()
+      else if (state.tab === 'Settings' && (state.search || state.changedOnly || state.settingsTab !== 'launcher')) views.refreshSettingsViewPreservingFocus()
     }
     if (report) setNotice(t('Reloaded settings.ini from disk.'))
   } catch (error) {

@@ -1,8 +1,9 @@
+import { experimentalOverrides } from '../../graphics-presets'
 import { renderPins } from '../../runner-settings'
-import {
-  advancedEngineFields, advancedGroup, advancedGroups, advancedOverrideFields,
-  gameTabLaunchFields, gameTabPathKeys, icons,
-} from '../../controls'
+import { advancedGroup, advancedGroups, gameTabPathKeys, hdrSliderFields, icons } from '../../controls'
+import { renderSubviewLink } from './links'
+import { groups } from './sections'
+import { selectedFrameGenProvider, settingValue } from '../../render'
 import { LAUNCHER_LANGUAGES, t } from '../../i18n'
 import {
   PALETTE_PRESETS, detectActivePreset, getPreset, hasCustomTokenOverrides, resolveEffectiveTokens,
@@ -13,7 +14,7 @@ import { state } from '../../state'
 import { esc } from '../../ui'
 import { renderKeybindsTab } from '../keybinds'
 import { renderLauncherRows } from '../settings-launcher-rows'
-import { consoleField, renderConsoleProfileControl, renderDlssRuntimeCallouts } from './presets'
+import { renderPresetRow, consoleField, renderConsoleProfileControl, renderDlssRuntimeCallouts } from './presets'
 import type { Section } from './sections'
 
 function renderAppearanceSection(): string {
@@ -44,7 +45,7 @@ function renderAppearanceSection(): string {
 
   return `
     <div class="adv-section">
-      <h3 class="adv-section-title">${esc(t('Appearance & Language'))}</h3>
+      <h3 class="adv-section-title">${esc(t('Appearance'))}</h3>
       <div class="flat-rows">
         <div class="setting-row" data-row-key="language">
           <div class="setting-info">
@@ -92,42 +93,20 @@ function renderAppearanceSection(): string {
     </div>`
 }
 
-function gameRows(): string {
-  return `
-    ${renderAppearanceSection()}
-    <div class="flat-rows">
-      <div class="setting-row" data-row-key="version">
-        <div class="setting-info">
-          <span class="setting-label">${tx('VODKA version')}</span>
-        </div>
-        <div class="setting-control-cell">
-          ${state.boot?.platform?.updateMode === 'manual'
-            ? `<button type="button" class="btn sm" data-action="open-link" data-link="releases">${icons.download}${tx('Open releases')}</button>`
-            : `<button type="button" class="btn sm" data-action="previous-versions">
-            ${icons.revert}<span>${tx('Other versions')}</span>
-          </button>`}
-        </div>
-      </div>
-      ${renderLauncherRows()}
-      ${state.boot?.platform?.runnerChoices.length ? renderPins() : ''}
-      ${gameTabLaunchFields.map(renderFieldByKey).join('')}
-    </div>`
-}
-
-function folderRows(): string {
-  return `<div class="flat-rows">
-      ${gameTabPathKeys.map(renderPathSettingRow).join('')}
-      <div class="setting-row" data-row-key="importSaves">
-        <div class="setting-info">
-          <span class="setting-label">${tx('Saves')}</span>
-        </div>
-        <div class="setting-control-cell">
-          <button type="button" class="btn sm" data-tab="Saves">
-            ${icons.folder}<span>${tx('Import saves')}</span>
-          </button>
-        </div>
-      </div>
-      ${state.boot?.platform?.profile !== false && isNvidiaGpu() ? `<div class="setting-row" data-row-key="driverProfile">
+function fields(keys: string[], filtering = false): string {
+  return `<div class="flat-rows">${keys.map(key => {
+    if (key === 'rain_fix' && settingValue(key) === 'default') return ''
+    if (!filtering) {
+      if (hdrSliderFields.includes(key) && settingValue('hdr') !== 'on') return ''
+      if (key === 'panel_scale' && !state.config.launch.perfOverlay) return ''
+      if (key === 'useMfgUnlocker' && selectedFrameGenProvider() !== 'unlocker') return ''
+    }
+    switch (key) {
+      case 'preset': return renderPresetRow()
+      case 'console': return renderLaunchFieldRow(consoleField, renderConsoleProfileControl())
+      case 'experimental': return renderSubviewLink('experimental')
+      case 'shaderReplace': return renderPathSettingRow('shaderReplace')
+      case 'driverProfile': return state.boot?.platform?.profile !== false && isNvidiaGpu() ? `<div class="setting-row" data-row-key="driverProfile">
         <div class="setting-info">
           <div class="setting-label-row">
             <span class="setting-label">${tx('NVIDIA Driver Shader Profile')}</span>
@@ -137,15 +116,10 @@ function folderRows(): string {
         <div class="setting-control-cell">
           <button type="button" class="btn sm" data-process="profile">${icons.spark}<span>${tx('Apply NV Profile')}</span></button>
         </div>
-      </div>` : ''}
-    </div>`
-}
-
-function fields(keys: string[]): string {
-  const rows = keys.map(key => key === 'console'
-    ? renderLaunchFieldRow(consoleField, renderConsoleProfileControl())
-    : renderFieldByKey(key))
-  return `<div class="flat-rows">${rows.join('')}</div>`
+      </div>` : ''
+      default: return renderFieldByKey(key)
+    }
+  }).join('')}</div>`
 }
 
 function group(label: string, contents: string): string {
@@ -154,28 +128,37 @@ function group(label: string, contents: string): string {
 
 export function renderSection(section: Section, filtering: boolean): string {
   switch (section.id) {
-    case 'upscaling':
-      return (filtering ? '' : renderDlssRuntimeCallouts()) + fields(section.keys)
+    case 'controls':
+      return renderKeybindsTab(false) + group('Controller', fields(groups.controls![2][1]))
     case 'keybinds':
       return renderKeybindsTab()
-    case 'game':
-      return gameRows()
-    case 'folders':
-      return folderRows()
-    case 'advanced':
-      return `${filtering ? '' : `<button type="button" class="btn sm ghost reload-ini" data-action="reload-settings"
-          title="${tx('Reload settings.ini from disk')}">${icons.refresh}<span>${tx('Reload INI')}</span></button>`}
-        ${group('DLSS and performance', fields(advancedEngineFields))}
-        ${group('Overrides & Entitlements', fields(advancedOverrideFields) + renderPathSettingRow('shaderReplace'))}`
-    case 'experimental':
+    case 'launcher':
+      return renderAppearanceSection() +
+        group('Behavior', fields(['autoMinimize', 'autoRuntimes']) + renderLauncherRows() + renderSubviewLink('version')) +
+        group('Folders', gameTabPathKeys.map(renderPathSettingRow).join('')) +
+        (state.boot?.platform?.runnerChoices.length ? renderPins() : '')
+    case 'version':
+      return filtering ? '' : `<div class="version-view">
+        <h2>${tx('Installed v{0}', state.boot.appVersion)}</h2>
+        ${state.boot.platform?.updateMode === 'manual'
+          ? `<button class="btn" data-action="open-link" data-link="releases">${icons.download}${tx('Open releases')}</button>`
+          : `<button class="btn" data-action="check-update">${icons.refresh}${tx('Check for updates')}</button>
+            <button class="btn" data-action="previous-versions">${icons.revert}${tx('Other versions')}</button>`}
+      </div>`
+    case 'experimental': {
+      const count = experimentalOverrides().length
       return `<div class="experimental-warning" role="note">
           <strong>${tx('Untested engine settings')}</strong>
           ${tx('Untested on PC. May cause rendering errors.')}
+          ${count ? `<span>${tx('{0} experimental overrides active', count)}</span>
+            <button type="button" class="btn sm" data-action="reset-experimental">${tx('Reset')}</button>` : ''}
         </div>` + advancedGroups.map(label => {
           const keys = section.keys.filter(key => advancedGroup(state.definitions.get(key)!) === label)
           return keys.length ? group(label, fields(keys)) : ''
         }).join('')
+    }
     default:
-      return fields(section.keys)
+      return (section.id === 'graphics' && !filtering ? renderDlssRuntimeCallouts() : '') +
+        groups[section.id]!.map(([label, keys]) => group(label, fields(keys, filtering))).join('')
   }
 }

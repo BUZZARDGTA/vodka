@@ -297,6 +297,7 @@ async function installUpdate(version?: string): Promise<void> {
   state.updateProgress = { stage: 'checking', message: 'Starting update…', bytes: 0, total: null }
   views.updateChrome()
   try {
+    if (state.runtimeAuto?.active) await state.runtimeAuto.stop()
     await flushPendingWrites()
     await invoke<UpdateInfo>('install_update', { larpExe: state.config.paths.larpExe, version: version ?? null })
   } catch (error) {
@@ -304,6 +305,7 @@ async function installUpdate(version?: string): Promise<void> {
     state.updateProgress = undefined
     setNotice(error, true)
     views.updateChrome()
+    state.runtimeAuto?.settled()
   }
 }
 

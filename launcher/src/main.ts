@@ -71,7 +71,7 @@ import {
   mountShell,
   renderPane,
   runAction,
-  selectTab,
+  selectTab, navigate, selectSub,
   setPaletteOpen,
   syncWindowMaxState,
   updateChrome,
@@ -81,6 +81,7 @@ import {
 } from './shell'
 import { editProfile, profileEditBlocked, showProfileEditor } from './profiles'
 import { state } from './state'
+import { createRuntimeAuto } from './runtime-auto'
 import {
   type Bootstrap,
   type Hardware,
@@ -100,6 +101,8 @@ import './mods.css'
 import './theme.css'
 import './style.css'
 import './shell.css'
+import './redesign.css'
+import { showRow, stepRow } from './pages/settings/selector'
 
 function wireEvents(): void {
   app.addEventListener('click', async event => {
@@ -114,10 +117,22 @@ function wireEvents(): void {
     }
 
     const button = target.closest<HTMLButtonElement>('button')
+    const row = target.closest<HTMLElement>('#settings-content .setting-row')
+    if (row && !state.updateInstalling) {
+      if (!row.classList.contains('focused')) showRow(row)
+      if (button?.dataset.step || (event.isTrusted && target.closest('.choice:has(.segmented, .theme-presets-inline)'))) {
+        row.focus({ preventScroll: true })
+        stepRow(row, Number(button?.dataset.step ?? 1))
+        return
+      }
+      if (!button && !target.closest('label, input, select, .picker')) row.querySelector<HTMLButtonElement>('.sub-link')?.click()
+    }
     if (!button || (state.updateInstalling && !button.closest('.win-controls'))) return
 
     try {
-      if (button.dataset.runnerAction) {
+      if (button.dataset.rowReset !== undefined) document.querySelector<HTMLButtonElement>('.focused .revert-btn, .focused [data-clear-path]')?.click()
+      else if (button.dataset.sub) selectSub(button.dataset.sub)
+      else if (button.dataset.runnerAction) {
         await runRunnerAction(button.dataset.runnerAction)
       } else if (button.dataset.uiScale) {
         writeUiScale(button.dataset.uiScale)
@@ -277,7 +292,8 @@ function wireEvents(): void {
     } else if (target.dataset.option) {
       handleLaunchInput(target, target.dataset.option as keyof LaunchOptions)
     } else if (handleBindingChange(target)) {
-      syncSettingsCounts()
+      if (target.dataset.kbBool === 'nativeAim') drawSettingsTabContent()
+      else syncSettingsCounts()
       if (state.changedOnly && !target.closest('.is-modified')) drawSettingsTabContent()
       return
     } else if (target.dataset.swatchHex) {
@@ -299,8 +315,7 @@ function wireEvents(): void {
       state.cacheEdit = { value: target.value }
     } else if (target.id === 'setting-search') {
       state.search = target.value
-      const canvas = el('canvas')
-      if (canvas) canvas.scrollTop = 0
+      el('settings-content')?.scrollTo(0, 0)
       drawSettingsTabContent()
     } else if (target.dataset.slider) {
       const key = target.dataset.slider
@@ -385,7 +400,7 @@ function wireEvents(): void {
         el('settings-profile')?.focus()
         return
       }
-      if (handleSettingsShortcut(event)) return
+      if (navigate(event) || handleSettingsShortcut(event)) return
       if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 'k') {
         event.preventDefault()
         if (state.tab !== 'Settings') selectTab('Settings')
@@ -497,6 +512,8 @@ function handleProcessStatus(payload: DiagnosticStatus): void {
   const autoPlay = wasActive && !state.process.active && state.process.kind === 'shaders' && finishPreparation()
   if (!state.process.active) {
     state.stopping = false
+    // Run an automatic runtime install that waited for the game to exit.
+    if (wasActive) state.runtimeAuto?.settled()
     if (state.process.kind === 'shaders') {
       state.shaderStats.compileLimit = null
       state.shaderResult = { interrupted: state.process.cancelled || state.process.failed }
@@ -523,6 +540,7 @@ async function main(): Promise<void> {
   state.config = state.boot.config.linux ? structuredClone(state.boot.config) : state.boot.config
   state.config.rememberWindowState ??= true
   state.firstRunPending = state.boot.firstRun
+  if (state.firstRunPending) state.tab = 'Play'
   await setLanguage(state.config.language, state.boot.systemLanguage).catch(() => setLanguage('en', null))
   if (state.boot.platform?.importPath) {
     applyThemeToDocument(state.config.theme)
@@ -537,9 +555,10 @@ async function main(): Promise<void> {
       appendLogs(payload, formatTimestamp())
     }),
     listen<RuntimeProgress>('runtime-progress', ({ payload }) => {
+      if (state.runtimeProgress?.id !== payload.id) return
       state.runtimeProgress = payload
       updateTopbarLiveChip()
-      if (state.tab === 'System') drawRuntimeProgress()
+      if (state.tab === 'System' || state.tab === 'Settings') drawRuntimeProgress()
     }),
     listen<UpdateProgress>('update-progress', ({ payload }) => {
       state.updateProgress = payload
@@ -565,11 +584,9 @@ async function main(): Promise<void> {
   deliverStartupStatus(state.boot.startupStatus)
 
   void refreshReady()
-  void refreshSettings()
+  const settings = refreshSettings()
   void refreshBindings()
-  if (state.config.paths.larpExe) {
-    void refreshRuntimes(false)
-  }
+  const runtimes = state.config.paths.larpExe ? refreshRuntimes(false) : undefined
   drawUpdateUi()
   if (state.boot.platform?.updateMode !== 'manual') window.setTimeout(() => {
     void checkForUpdates(false)
@@ -578,7 +595,9 @@ async function main(): Promise<void> {
   // Keep the Play checklist visible while recommendations load in the background.
   void refreshSetup()
 
-  void detectHardware().catch(error => setNotice(error, true))
+  const hardware = detectHardware().catch(error => setNotice(error, true))
+  // Runtime selection depends on both settings.ini and the detected adapter.
+  state.runtimeAuto?.start(Promise.all([settings, runtimes, hardware]))
 }
 
 async function detectHardware(): Promise<void> {
@@ -598,6 +617,7 @@ async function detectHardware(): Promise<void> {
   }
 }
 
+state.runtimeAuto = createRuntimeAuto()
 void main().catch(error => {
   if (!el('notice')) mountShell()
   setNotice(error, true)

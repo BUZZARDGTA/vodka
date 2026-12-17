@@ -59,8 +59,9 @@ export function runtimePlan(packages: Package[], gpu: Hardware | undefined, sele
   }
   if (rtx && selected.frameWarp === 'on') wanted.add('dlss-latewarp')
   if (!['default', 'off'].includes(selected.generation)) {
-    wanted.add(fg)
-    if (fg === 'dlss') {
+    // Streamline includes the DLSS frame generator independently of the upscaler.
+    if (fg !== 'dlss') wanted.add(fg)
+    else {
       wanted.add('streamline')
       const stack = frameGenProvider(gpu?.arch, selected.int8, selected.generation)
       if (stack === 'int8') wanted.add('dlss-int8')

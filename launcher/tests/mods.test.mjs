@@ -114,3 +114,13 @@ test('an installed package with a mismatched hash still needs repair', () => {
   assert.deepEqual(plan.pending.map(p => p.id), ['fsr'])
   assert.equal(plan.verified, 2)
 })
+
+test('DLSS frame generation alone does not install the DLSS upscaling package', () => {
+  for (const upscaler of ['fsr', 'off', 'dlss', 'default']) {
+    const plan = runtimePlan(packages, { arch: 'ada', vendorId: 0x10de },
+      { ...settings, upscaler, generator: 'dlss', generation: '2x' })
+    const ids = plan.recommended.map(pkg => pkg.id)
+    assert.equal(ids.includes('streamline'), true)
+    assert.equal(ids.includes('dlss'), ['dlss', 'default'].includes(upscaler))
+  }
+})

@@ -301,7 +301,7 @@ test('inline discovery failure replaces only the startup save notice and offers 
     assert.equal(s.saveSourcesNotice, undefined)
     assert.equal(s.html.match(/Folder unavailable/g)?.length, 1)
     assert.match(s.html, /data-action="saves-refresh"/)
-    const repair = /data-jump-settings="folders" data-focus-path="dataDir">Choose data folder/
+    const repair = /data-jump-settings="launcher" data-focus-path="dataDir">Choose data folder/
     assert.match(s.html, repair)
     s.config.paths.dataDir = ''
     assert.match(s.renderSaves(), repair)

@@ -108,13 +108,13 @@ function saveChangesBlocked(): boolean {
 
 function renderSaves(): string {
   const dataDir = state.config.paths.dataDir
-  if (!dataDir) return `<button type="button" class="btn sm" data-jump-settings="folders" data-focus-path="dataDir">${tx('Choose data folder')}</button>`
+  if (!dataDir) return `<button type="button" class="btn sm" data-jump-settings="launcher" data-focus-path="dataDir">${tx('Choose data folder')}</button>`
   const overview = state.saveOverview?.dataDir === dataDir ? state.saveOverview : undefined
   if (overview?.currentError && overview.currentError === overview.sourcesError && overview.currentError === overview.backupsError) {
     return `<section class="card save-current" id="saves-heading" tabindex="-1">
       <bdi dir="ltr" class="runtime-detail save-path">${esc(dataDir)}</bdi>
       ${saveError(overview.currentError)}
-      <button type="button" class="btn sm" data-jump-settings="folders" data-focus-path="dataDir">${tx('Choose data folder')}</button>
+      <button type="button" class="btn sm" data-jump-settings="launcher" data-focus-path="dataDir">${tx('Choose data folder')}</button>
     </section>`
   }
   const current = overview?.current

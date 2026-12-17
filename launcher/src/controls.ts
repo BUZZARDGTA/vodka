@@ -201,6 +201,12 @@ export const launchFields: LaunchFieldMeta[] = [
     ],
   },
   {
+    key: 'autoRuntimes',
+    label: 'Install runtimes automatically',
+    description: 'Downloads the components your GPU and settings need, such as DLSS or FSR Frame Generation, before you play.',
+    control: 'toggle',
+  },
+  {
     key: 'autoMinimize',
     label: 'Minimize Launcher While Playing',
     description: 'Restores the launcher when you quit the game.',
@@ -342,16 +348,12 @@ export const launchFields: LaunchFieldMeta[] = [
 ]
 
 export const settingsTabs: { id: SettingsTab; label: string }[] = [
-  { id: 'graphics', label: 'Display' },
-  { id: 'upscaling', label: 'Upscaling & Frame Gen' },
-  { id: 'quality', label: 'Quality & World' },
-  { id: 'effects', label: 'Effects & Camera' },
-  { id: 'keybinds', label: 'Mouse & Keyboard' },
-  { id: 'controller', label: 'Controller' },
-  { id: 'game', label: 'Game & Launcher' },
-  { id: 'folders', label: 'Folders' },
+  { id: 'graphics', label: 'Graphics' },
+  { id: 'display', label: 'Display' },
+  { id: 'controls', label: 'Controls' },
+  { id: 'game', label: 'Game' },
+  { id: 'launcher', label: 'Launcher' },
   { id: 'advanced', label: 'Advanced' },
-  { id: 'experimental', label: 'Experimental' },
 ]
 
 export interface KeybindActionMeta {
@@ -714,9 +716,9 @@ export const segmentedTitleControls: Record<string, SegmentedOption[]> = {
   ],
   taa: [
     { value: 'default', label: 'Auto' },
-    { value: '0', label: 'Off (0)' },
-    { value: '1', label: '1' },
-    { value: '2', label: '2' },
+    { value: '0', label: 'Off' },
+    { value: '1', label: 'On' },
+    { value: '2', label: 'On (alternate)' },
   ],
   motion_blur: automaticSwitchOptions,
 }

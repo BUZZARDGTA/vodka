@@ -213,14 +213,15 @@ pub(crate) fn check_nvprofile(facts: &Facts, exe: &Path, root: &Path) -> Option<
     if facts.vendor != 0x10de {
         return None;
     }
-    crate::instance::probe(exe.parent()?, || {
-        let code = command(exe)
-            .current_dir(root)
-            .arg("nvprofile")
-            .status()
-            .ok()?
-            .code();
-        Some(nvprofile_check(code))
+    let result = crate::instance::probe(exe.parent()?, || {
+        command(exe).current_dir(root).arg("nvprofile").status().ok()?.code()
+    });
+    Some(match result {
+        Err(error) if error.is::<crate::instance::InstallBusy>() => Check::new(
+            "nvprofile", "NVIDIA shader cache profile", Status::Info,
+            "Check pending. Recheck when the installation is no longer in use.",
+        ),
+        other => nvprofile_check(other.ok().flatten()),
     })
 }
 
@@ -711,6 +712,19 @@ pub(crate) fn apply(id: &str, config: &Config, root: &Path) -> Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn busy_nvidia_profile_check_stays_visible_without_running_the_core() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let _guard = crate::instance::lock_install(root).unwrap();
+        let facts = Facts { vendor: 0x10de, ..Default::default() };
+        let check = check_nvprofile(&facts, &root.join("absent.exe"), root).unwrap();
+        assert_eq!(check.id, "nvprofile");
+        assert_eq!(check.status, Status::Info);
+        assert!(check.detail.contains("Recheck"));
+        assert!(check.fix.is_none());
+    }
 
     #[test]
     fn setup_queries_only_the_displayed_nvidia_card_even_without_a_driver_version() {

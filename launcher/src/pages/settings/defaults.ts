@@ -8,15 +8,15 @@ import { isFieldModified, tx } from '../../render'
 import { applyUiScale, readUiScale, writeUiScale } from '../../scale'
 import { state } from '../../state'
 import { views } from '../../views'
-import { persistBindings } from '../keybinds'
-import { bindingChanged, resetBinding } from './bindings'
+import { persistBindings, refreshBindings } from '../keybinds'
+import { bindingDefaults, bindingChanged, resetBinding } from './bindings'
 import { settingsSections, type Section } from './sections'
 
 export function changedSettings(sections: Section[]): Set<string> {
   const changed = new Set<string>()
   for (const section of sections) {
     for (const key of section.keys) {
-      if (section.id === 'keybinds') {
+      if (section.id === 'keybinds' || Object.hasOwn(bindingDefaults, key)) {
         if (state.bindingsState && bindingChanged(state.bindingsState, key)) changed.add(key)
       } else if (key.startsWith('runner-') && state.config.linux) {
         const id = key.slice(7) as Pin
@@ -73,7 +73,19 @@ export async function resetActiveSettingsTab(hooks: ResetHooks): Promise<void> {
   if (state.updateInstalling || state.tab !== 'Settings' || state.settingsTab !== section.id) return
   if (section.id === 'keybinds') {
     state.capturingBind = null
-    await persistBindings(t('Keybinds reset'), true)
+    if (state.bindingsLoading) return
+    if (!state.bindingsState) {
+      // A malformed file still has a digest. Retry a failed read first so
+      // reset never replaces an unseen revision or a newly repaired file.
+      if (!state.bindingsSource) await refreshBindings(true)
+      if (state.bindingsError && state.bindingsSource && !state.bindingsState) {
+        await persistBindings(t('Keybinds reset'), true)
+      }
+      return
+    }
+    for (const key of section.keys) resetBinding(state.bindingsState, key)
+    await persistBindings(t('Keybinds reset'))
+    views.drawSettingsTabContent()
     return
   }
   const changed = changedSettings(sections)
@@ -81,8 +93,9 @@ export async function resetActiveSettingsTab(hooks: ResetHooks): Promise<void> {
   const overrides = section.keys.filter(key => changed.has(key) && key.startsWith('runner-'))
   if (overrides.length) await resetOverrides(overrides)
   let launchChanged = false
+  let bindingsChanged = false
   if (keys.includes('console')) {
-    // Display reset must also leave Pro, without clearing unrelated custom detail.
+    // Restore curated Pro overrides before clearing the Graphics section.
     if (activeConsoleProfile() === 'ps5-pro') {
       const { settings } = consoleProfileEdit(state.boot.defaultLaunch.console)
       for (const [key, value] of Object.entries(settings)) {
@@ -94,7 +107,10 @@ export async function resetActiveSettingsTab(hooks: ResetHooks): Promise<void> {
     clearPresetHistory()
   }
   for (const key of keys) {
-    if (Object.hasOwn(state.boot.defaultLaunch, key)) {
+    if (section.id === 'controls' && state.bindingsState && Object.hasOwn(bindingDefaults, key)) {
+      resetBinding(state.bindingsState, key)
+      bindingsChanged = true
+    } else if (Object.hasOwn(state.boot.defaultLaunch, key)) {
       Object.assign(state.config.launch, { [key]: state.boot.defaultLaunch[key as keyof typeof state.boot.defaultLaunch] })
       launchChanged = true
     } else if (state.definitions.has(key)) {
@@ -105,9 +121,11 @@ export async function resetActiveSettingsTab(hooks: ResetHooks): Promise<void> {
   const label = t('{0} reset', t(section.label))
   const writes: Promise<void>[] = [flushSettingWrites(label)]
   if (launchChanged) writes.push(saveConfig(label))
+  if (bindingsChanged) writes.push(persistBindings(label))
   views.drawSettingsTabContent()
   await Promise.all(writes)
   for (const key of keys) {
+    if (bindingsChanged && Object.hasOwn(bindingDefaults, key)) continue
     if (!state.definitions.has(key) && !Object.hasOwn(state.boot.defaultLaunch, key)) await resetSetting(key, hooks)
   }
 }

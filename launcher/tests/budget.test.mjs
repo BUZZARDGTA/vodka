@@ -47,6 +47,7 @@ test('trim and undo contain only affected controls and skip inactive features an
   const values = Object.freeze({ ...stacked })
   const fit = evaluateConfigFit(ampere, cfg, values)
   assert.equal(fit.estimated_gb * 1024, 11076)
+  assert.equal(fit.segments.find(s => s.id === 'neural_rendering').labelKey, 'Neural rendering')
   assert.deepEqual(fit.trim_actions.map(a => a.key), [
     'neural_rendering', 'ray_reconstruction', 'frame_warp', 'dlssPreset', 'texture_detail', 'texture_detail', 'frame_generation', 'upscaler_mode',
   ])

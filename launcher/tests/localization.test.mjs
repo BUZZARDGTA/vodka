@@ -410,26 +410,19 @@ test('Frame Warp and reach show localized requirements and preserve degree choic
   }
 })
 
-test('the Play page keeps preparation results and cancellation available while the data folder needs setup', () => {
-  const render = statements.find(node => ts.isFunctionDeclaration(node) && node.name?.text === 'renderPlay')
-  const state = {
-    config: { activeProfile: 'Mine', profiles: {} }, tx: esc, icons: {}, renderFactsBarInner: () => '', renderFirstRunSetup: () => 'SETUP',
-    showFirstRun: () => !state.ready || state.firstRunPending,
-    renderQuickGraphicsInner: () => 'QUICK', renderProfileSelect: id => '<select id="' + id + '"></select>',
-  }
+test('the shared shell keeps preparation results and cancellation available during setup', () => {
+  const render = statements.find(node => ts.isFunctionDeclaration(node) && node.name?.text === 'launchNotices')
+  const state = { tx: esc, icons: {} }
   const bar = statements.find(node => ts.isFunctionDeclaration(node) && node.name?.text === 'actionbar')
-  const profiles = statements.find(node => ts.isFunctionDeclaration(node) && node.name?.text === 'renderPlayProfiles')
-  runInNewContext(launcherScript(profiles.getText().replace(/^export /, '') + '\n' + render.getText() + '\n' + bar.getText()), state)
+  runInNewContext(launcherScript(render.getText().replace(/^export /, '') + '\n' + bar.getText()), state)
   const ok = { state: 'ok' }
   for (const dataDir of [{ state: 'missing' }, ok]) {
     const paths = { gameDir: ok, larpExe: ok, cacheDir: ok, dataDir }
     assert.equal(pathsReady('shaders', paths), true)
     state.ready = pathsReady('play', paths)
-    const html = state.renderPlay()
-    assert.match(html, /id="play-profile"/)
-    assert.match(html, /data-action="manage-profiles"/)
-    assert.equal(html.includes('SETUP'), !state.ready)
-    assert.equal(html.includes('QUICK'), state.ready)
+    const html = state.launchNotices()
+    assert.match(html, /id="crash-card"/)
+    assert.doesNotMatch(html, /quick-graphics|play-profile/)
     const footer = state.actionbar()
     assert.equal(footer.split('data-action="topbar-launch"').length, 2)
     for (const id of ['shader-progress', 'shader-pct', 'shader-track', 'shader-eta', 'play-after']) {
@@ -439,9 +432,8 @@ test('the Play page keeps preparation results and cancellation available while t
       assert.equal(html.split(`id="${id}"`).length, 2, id)
     }
   }
-  state.firstRunPending = true
-  assert.match(state.renderPlay(), /SETUP/)
-  assert.doesNotMatch(state.renderPlay(), /QUICK|play-facts/)
+  assert.match(read('../src/shell.ts'), /launchNotices\(\)/)
+  assert.match(read('../src/pages/settings.ts'), /renderProfileControls\(\)/)
 })
 
 test('shader progress toggle and drawer messages are translated in all 13 locales', async () => {
@@ -610,6 +602,7 @@ function requiredMessages() {
     "Enabled in Windows settings but still inactive on this card. You may need to restart Windows.",
     "Enabled in Windows settings. The current state could not be checked.",
     "Disabled in Windows settings. The current state could not be checked.",
+    "Check pending. Recheck when the installation is no longer in use.",
     "The driver's shader heap is raised for vodka.exe (fewer 0x887A0005 device resets).",
     "Missing shader-replace folder next to vodka.exe. Extract the full vodka-win64.zip archive (including shader-replace) into one folder.",
     "Downloading official archive",
@@ -658,10 +651,11 @@ test('startup recovery renders localized notices and opens only the relevant des
     }
   }
   const state = {
+    primaryTab: () => state.tab, subTabs: {}, navigate: () => false,
     Element, capturedButton: null, drawSettingsTabContent() {}, settingsTab: "keybinds", async refreshPcChecks() {}, updateSystemBadge() {},
     app: { addEventListener(type, handler) { handlers[type] = handler } },
     document: {
-      addEventListener(type, handler) { capture[type] = handler },
+      querySelector() {}, addEventListener(type, handler) { capture[type] = handler },
       createElement() { return { dataset: {}, append(...children) { this.children = children } } },
     },
     window: { addEventListener() {}, setInterval() {} },
@@ -951,7 +945,8 @@ test('on-foot layout is a single localized switch reflecting the saved preferenc
     await setLanguage(code, null)
     for (const enabled of [false, true]) {
       state.bindingsState.autoPadLayout = enabled
-      const html = state.renderKeybindsTab()
+      state.renderSubviewLink = () => ''
+      const html = state.renderKeybindsTab(false)
       const controls = html.match(/<input [^>]*data-kb-bool="autoPadLayout"[^>]*>/g)
       assert.equal(controls?.length, 1, code)
       assert.equal(controls[0].includes(' checked'), enabled, code)
@@ -1037,6 +1032,9 @@ test('catalogs cover launcher controls, messages and runtime descriptions', asyn
     }
     await setLanguage(code, null)
     assert.equal(t('Play'), catalog.Play)
+    for (const key of ['Dynamic weather fix', 'Rain fix', 'Neural rendering']) {
+      assert.doesNotMatch(catalog[key], /[(（]/, code + ' duplicates a row tag for ' + key)
+    }
     assert.equal(backendText('containers   scanning for shaders (files scanned: 9, unique shaders: 7, processed: 4)'),
       t('{0} files scanned · {1} shaders found · {2} processed', '9', '7', '4'))
     assert.equal(backendText('Headlights accepts only one key. Remove extra bindings before saving.'),

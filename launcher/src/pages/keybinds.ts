@@ -1,3 +1,4 @@
+import { renderSubviewLink } from './settings/links'
 import { bindingConflicts } from './settings/bindings'
 import { backendText } from '../backend-text'
 import {
@@ -185,7 +186,7 @@ async function refreshBindings(notify = false): Promise<void> {
   } finally {
     if (revision === state.bindingsRevision) {
       state.bindingsLoading = false
-      if (state.tab === 'Settings' && (state.settingsTab === 'keybinds' || state.search || state.changedOnly)) {
+      if (state.tab === 'Settings' && (state.settingsTab === 'controls' || state.settingsTab === 'keybinds' || state.search || state.changedOnly)) {
         views.drawSettingsTabContent()
       } else if (state.tab === 'Settings') views.syncSettingsCounts()
     }
@@ -301,12 +302,13 @@ function renderBindingSwitch(key: keyof Bindings, label: string, description = '
     </div>`
 }
 
-function renderKeybindsTab(): string {
+function renderKeybindsTab(bindingsOnly = true): string {
   if (state.bindingsLoading && !state.bindingsState) {
     return `<div class="empty-state">${tx('Loading bindings.ini…')}</div>`
   }
   if (!state.bindingsState) {
-    return `<div class="empty-state">${esc(state.bindingsError ? backendText(state.bindingsError) : t('Could not load bindings.ini.'))}
+    return `${bindingsOnly ? '' : renderSubviewLink('keybinds')}
+      <div class="empty-state">${esc(state.bindingsError ? backendText(state.bindingsError) : t('Could not load bindings.ini.'))}
       <div style="margin-top:10px"><button type="button" class="btn sm" data-action="reload-bindings">${icons.refresh}<span>${tx('Retry')}</span></button></div>
     </div>`
   }
@@ -399,7 +401,7 @@ function renderKeybindsTab(): string {
     })
     .join('')
 
-  return `
+  if (bindingsOnly) return `
     <div class="kb-toolbar">
       <div class="kb-toolbar-meta">
         <span id="kb-toolbar-path" class="kb-toolbar-path" title="${esc(state.bindingsSource?.path ?? '')}">${esc(state.bindingsSource?.path || 'bindings.ini')}${state.bindingsSource?.digest ? '' : tx(' (will be created on edit)')}</span>
@@ -410,8 +412,10 @@ function renderKeybindsTab(): string {
       </button>
     </div>
 
-    <div class="adv-section">
-      <h3 class="adv-section-title">${tx('Mouse, Aim & Sprint')}</h3>
+    ${groupsHtml}`
+
+  return `<div class="adv-section">
+      <h3 class="adv-section-title">${tx('Mouse')}</h3>
       <div class="flat-rows">
         ${renderBindingSwitch('nativeAim', 'Native 1:1 Mouse Aim',
           'Raw PC mouse aiming without controller acceleration.')}
@@ -451,6 +455,15 @@ function renderKeybindsTab(): string {
         ${renderBindingSwitch('menuMouse', 'Menu & Map Mouse Cursor',
           'Use your mouse to click menus and drag the map.')}
 
+        ${renderBindingSwitch('wheelWeaponSwitch', 'Scroll-Wheel Weapon Switch',
+          'Scroll wheel cycles weapons on foot and in the Weapon Wheel.')}
+
+      </div>
+    </div>
+    <div class="adv-section">
+      <h3 class="adv-section-title">${tx('Keyboard')}</h3>
+      <div class="flat-rows">
+        ${renderSubviewLink('keybinds')}
         <div class="setting-row" data-row-key="prompts">
           <div class="setting-info">
             <div class="setting-label-row"><span class="setting-label">${tx('On-Screen Button Prompts')}</span></div>
@@ -464,9 +477,6 @@ function renderKeybindsTab(): string {
           'Use the game’s keyboard controls for driving and other actions.')}
 
         ${renderBindingSwitch(autoPadLayoutControl.key, autoPadLayoutControl.label, autoPadLayoutControl.description)}
-
-        ${renderBindingSwitch('wheelWeaponSwitch', 'Scroll-Wheel Weapon Switch',
-          'Scroll wheel cycles weapons on foot and in the Weapon Wheel.')}
 
         ${renderBindingSwitch('keyboardDriving', 'Per-Seat Keyboard Driving & Aircraft',
           'Enables PC driving and flight controls. Press F5 in game to toggle.')}
@@ -490,9 +500,7 @@ function renderKeybindsTab(): string {
           </div>
         </div>
       </div>
-    </div>
-
-    ${groupsHtml}`
+    </div>`
 }
 
 function handleBindingClick(button: HTMLButtonElement): boolean {

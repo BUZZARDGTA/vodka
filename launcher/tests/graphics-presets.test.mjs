@@ -7,7 +7,7 @@ import { launcherScript, modules, statements } from './launcher-source.mjs'
 import { defaultUpscalerMode, launchFields, outputSize, segmentedTitleControls } from '../src/controls.ts'
 
 const source = modules.find(m => m.fileName === 'graphics-presets.ts')
-const names = ['frameGenProvider', 'warnNeuralRendering', 'selectedFrameGenProvider', 'neuralRenderingWarning', 'settingValue', 'dlssFgStackState', 'renderPresetRow', 'graphicsSummary', 'renderQuickGraphicsInner',
+const names = ['runtimeInstallStatus', 'runtimePercent', 'drawRuntimeProgress', 'frameGenProvider', 'warnNeuralRendering', 'selectedFrameGenProvider', 'neuralRenderingWarning', 'settingValue', 'dlssFgStackState', 'renderPresetRow', 'graphicsSummary',
   'applySetupFix', 'recommendedPreset',
   'renderConsoleProfileControl', 'renderChoices', 'renderSegmentedHtml', 'renderLaunchFieldRow', 'fields',
   'displayChoice', 'renderPlayProfiles', 'renderDlssRuntimeCallouts', 'defaultResolutionLabel', 'formatChoiceLabel']
@@ -28,7 +28,7 @@ function fixture(arch = 'ampere') {
     settingsLoaded: true, hardwarePending: false, hardware: { arch, vramBytes: 12 * 2 ** 30, displayWidth: 1920, displayHeight: 1080 },
     definitions: new Map(advanced.map(([, key]) => [key, { key, advanced: true }])),
     values: { frame_rate: '40', motion_blur: 'on', depth_of_field: 'off', hdr: 'on', gamma: '10', panel_scale: '75%' },
-    writes: [], pendingSettingWrites: {}, packages: [], runtimesChecked: true,
+    hdrSliderFields: [], writes: [], pendingSettingWrites: {}, packages: [], runtimesChecked: true,
     t, tx: t, esc: String, icons: {}, launchFields, consoleField: launchFields.find(f => f.key === 'console'),
     isLaunchModified: () => false, defaultUpscalerMode, outputSize, segmentedTitleControls,
     isNvidiaGpu: () => arch !== 'rdna3', isBusyProcess: () => false, getFieldDimState: () => ({ disabled: false }),
@@ -172,7 +172,7 @@ test('smart 2x requires verified runtimes for older RTX, respects Linux pins and
     for (const key of Object.keys(app.config.linux.pins)) assert.ok(!(key in app.writes[0]))
     assert.equal(app.config.launch.useMfgUnlocker, false)
     assert.equal(app.graphicsPresets().find(app.matchesPreset).id, 'quality')
-    assert.match(app.graphicsSummary(), /FSR Balanced.*Frame Gen Off/)
+    assert.match(app.graphicsSummary(), /FSR Balanced.*1920×1080/)
   }
 })
 
@@ -196,7 +196,7 @@ test('smart presets use Streamline and preserve neural rendering when choosing 2
       app.applyGraphicsPreset('balanced')
       assert.equal(app.config.launch.useMfgUnlocker, false)
       assert.equal(app.values.neural_rendering, 'on')
-      assert.doesNotMatch(app.renderQuickGraphicsInner(), /openNR/)
+      assert.doesNotMatch(app.neuralRenderingWarning(), /openNR/)
     }
   }
 })
@@ -204,25 +204,23 @@ test('smart presets use Streamline and preserve neural rendering when choosing 2
 test('Play warns about a manual DLSS conflict before launch and clears it at native 2x', () => {
   const app = fixture('ada')
   Object.assign(app.values, { neural_rendering: 'on', frame_generation: '3x' })
-  assert.match(app.renderQuickGraphicsInner(), /role="note".*openNR.*GPU hang/s)
+  assert.match(app.neuralRenderingWarning(), /role="note".*openNR.*GPU hang/s)
   app.values.frame_generation = '2x'
   app.config.launch.useMfgUnlocker = true
-  assert.doesNotMatch(app.renderQuickGraphicsInner(), /openNR/)
+  assert.doesNotMatch(app.neuralRenderingWarning(), /openNR/)
 })
 
-test('Play shows five controls, honest Custom, gated Pro and a profile-scoped one-step Undo', () => {
+test('Graphics shows the active preset, gated Pro and a profile-scoped one-step Undo', () => {
   const app = fixture()
-  const html = app.renderQuickGraphicsInner()
-  assert.equal(html.match(/class="quick-item/g).length, 5)
-  assert.match(html, /Console profile.*Graphics preset.*Resolution.*Frame generation.*FPS cap.*Auto caps at 60 FPS/s)
-  assert.match(html, /Custom.*Reset to Balanced/s)
+  const html = app.fields(['preset','console'])
+  assert.match(html, /Quality preset.*Console profile/s)
+  assert.match(html, /data-profile="balanced"/)
   assert.doesNotMatch(app.renderPresetRow(), /aria-checked="true"/)
-  assert.match(html, /Auto \(1920x1080\)/)
-  const choices = key => [...html.matchAll(new RegExp('data-seg-key="' + key + '" data-seg-value="([^"]+)"', 'g'))].map(m => m[1])
-  assert.deepEqual(choices('console'), ['series-s', 'series-x', 'ps5-pro'])
-  assert.deepEqual(choices('frame_generation'), ['default', '2x'])
-  assert.deepEqual(choices('frame_rate'), ['default', '30', '40', '60', '120'])
-  assert.doesNotMatch(app.renderPlayProfiles(), /<select>/)
+  assert.match(app.defaultResolutionLabel(), /Auto \(1920x1080\)/)
+  const choices = [...html.matchAll(/data-seg-key="console" data-seg-value="([^"]+)"/g)].map(m => m[1])
+  assert.deepEqual(choices, ['series-s', 'series-x', 'ps5-pro'])
+  assert.deepEqual(segmentedTitleControls.frame_generation.map(o => o.value), ['default', '2x', '3x', '4x'])
+  assert.deepEqual(segmentedTitleControls.frame_rate.map(o => o.value), ['default', '20', '30', '40', '60', '120'])
   app.hardware.vramBytes = 11.49 * 2 ** 30
   app.applyConsoleProfile('ps5-pro')
   assert.equal(app.writes.length, 0)
@@ -232,13 +230,14 @@ test('Play shows five controls, honest Custom, gated Pro and a profile-scoped on
   app.applyConsoleProfile('ps5-pro')
   app.hardware.vramBytes = 8 * 2 ** 30
   assert.doesNotMatch(app.renderConsoleProfileControl(), /Needs 12 GB VRAM/)
-  assert.match(app.renderPlayProfiles(), /<select>/)
+  assert.equal(app.config.activeProfile, 'Mine')
   app.applyGraphicsPreset('performance')
   app.config.launch.resolution = '1280x720'
   Object.assign(app.values, { frame_rate: '60', hdr: 'off', motion_blur: 'off', depth_of_field: 'on', frame_generation: 'off' })
   assert.equal(app.graphicsPresets().find(app.matchesPreset).id, 'performance')
   app.values.draw_scale = '90%'
-  assert.match(app.renderPresetRow(), /Custom.*Reset to Performance.*Undo/s)
+  assert.doesNotMatch(app.renderPresetRow(), /aria-checked="true"/)
+  assert.match(app.renderPresetRow(), /undo-preset/)
   app.config.activeProfile = 'Other'
   app.undoGraphicsPreset()
   assert.equal(app.writes.length, 2)
@@ -298,17 +297,41 @@ test('experimental reset keeps curated Pro controls and targeted runtime install
     const app = fixture(arch)
     app.applyConsoleProfile('ps5-pro')
     app.values.lod_scale = '2'
-    assert.match(app.renderPresetRow(), /1 experimental overrides active/)
+    assert.equal(app.experimentalOverrides().length, 1)
     app.resetExperimental()
     assert.equal(app.activeConsoleProfile(), 'ps5-pro')
     app.values.neural_rendering = 'on'
     app.values.frame_warp = 'on'
     app.packages = ['dlss-nr', 'dlss-nr-compat', 'dlss-latewarp'].map(id => ({ id, status: 'Missing' }))
     const html = app.renderDlssRuntimeCallouts()
+    assert.match(html, /Install Neural rendering/)
+    assert.doesNotMatch(html, /DLSS 5/)
     assert.ok(html.includes('data-runtime="' + (arch === 'blackwell' ? 'dlss-nr' : 'dlss-nr-compat') + '"'))
     assert.equal(html.match(/data-runtime=/g).length, 2)
     assert.match(html, /data-runtime="dlss-latewarp"/)
     for (const pkg of app.packages) pkg.status = 'Verified'
     assert.equal(app.renderDlssRuntimeCallouts(), '')
   }
+})
+
+test('Graphics distinguishes queued, installing and manual DLSS and updates only the progress text', () => {
+  const s = fixture()
+  s.tab = 'Settings'
+  s.packages = [{ id: 'dlss', status: 'Missing' }]
+  s.runtimeAuto = { manages: () => true, queuedIds: [] }
+  assert.equal(s.renderDlssRuntimeCallouts(), '')
+  s.runtimeAuto.queuedIds.push('dlss')
+  s.runtimeProgress = { id: 'sdl', bytes: 4, total: 5 }
+  assert.match(s.renderDlssRuntimeCallouts(), /Installing DLSS…/)
+  assert.doesNotMatch(s.renderDlssRuntimeCallouts(), /button|80%/)
+  s.runtimeProgress = { id: 'dlss', bytes: 52, total: 100 }
+  assert.match(s.renderDlssRuntimeCallouts(), /data-runtime-percent="dlss">52%/)
+  const slot = { dataset: { runtimePercent: 'dlss' } }
+  s.document = { querySelectorAll: () => [slot] }
+  s.runtimeProgress.bytes = 73
+  s.drawRuntimeProgress()
+  assert.equal(slot.textContent, '73%')
+  s.runtimeProgress = undefined
+  s.runtimeAuto = { manages: () => false, queuedIds: [] }
+  assert.match(s.renderDlssRuntimeCallouts(), /data-runtime="dlss"/)
 })
