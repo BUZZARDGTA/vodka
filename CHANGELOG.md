@@ -41,7 +41,7 @@
 ### Preparation and diagnostics
 - Skip previously prepared pipelines only after a driver cache check succeeds. Reuse shader validation across GPU profiles and limit lockfile hashing to shader dependencies. Release builds check shader keys and the replacement pack checksum.
 - Improve GPU residency and allocation diagnostics (@icalx212 [#3693](https://github.com/skuza-oss/vodka/pull/3693)). Release telemetry and experiments with asynchronous texture uploads, scoped barriers, heap placement and ray-tracing allocation remain opt-in.
-- Add opt-in diagnostics for Reflex and D3D12 background processing. `LARP_SL_REFLEX_LIMIT`, `LARP_SL_REFLEX_MARKERS_OPT`, `LARP_SL_REFLEX_SLEEP`, `LARP_REFLEX_WITH_XEFG` and `LARP_D3D12_BG_MODE` are all `RUNTIME_ONLY` and leave defaults unchanged.
+- Align Streamline Reflex with NVIDIA's SDK and Tequila (`0704de8a`, `cbae3edd`): default `use_markers_to_optimize` off (`LARP_SL_REFLEX_MARKERS_OPT=1` opts in), end RenderSubmit before blocking flip-pacing waits, tightly bracket DXGI `Present()` with `PresentStart`/`PresentEnd`, and rebase per-event-kind flip deadlines on missed blocking waits (`LARP_FLIP_REBASE=0` disables). Add opt-in `RUNTIME_ONLY` diagnostics `LARP_SL_REFLEX_LIMIT`, `LARP_SL_REFLEX_SLEEP`, `LARP_REFLEX_WITH_XEFG`, `LARP_PRESENT_MAX_INFLIGHT` and `LARP_D3D12_BG_MODE`, and surface significant Reflex sleeps at `INFO`.
 
 ## 0.7.7 - Shareable profiles, Photo Mode PNGs and GPU-specific shader caching
 
