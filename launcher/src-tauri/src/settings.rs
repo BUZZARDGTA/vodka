@@ -5,7 +5,7 @@ use std::{
 };
 
 use anyhow::{Context, Result, ensure};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 #[allow(dead_code)]
 #[path = "../../../crates/larp-game/src/settings.rs"]
@@ -14,6 +14,130 @@ pub use title::{Page, SETTINGS};
 
 pub type Values = BTreeMap<String, String>;
 pub const DEFAULT: &str = "default";
+
+// PS5 Pro preset adapted from recompdev/tequila v0.3.0 49973e7
+// (GPL-3.0). Tequila wrote DLSS, Ray Reconstruction and Reflex Boost on
+// every card. VODKA keeps those on NVIDIA and uses FSR without the
+// NVIDIA-only features elsewhere ([`PS5_PRO_OTHER_GPU`]).
+const PS5_PRO_PRESET: &[(&str, &str)] = &[
+    ("upscaler", "dlss"),
+    ("upscaler_mode", "quality"),
+    ("ray_reconstruction", "on"),
+    ("frame_generation", "off"),
+    ("frame_generator", "dlss"),
+    ("frame_rate", "60"),
+    ("first_person", "off"),
+    ("motion_blur", "off"),
+    ("reflex", "boost"),
+    ("draw_scale", "150%"),
+    ("bvh_quality", "ultra"),
+    ("rt_directional_shadows", "low"),
+    ("rt_lod_light_shadows", "on"),
+    ("rt_dynamic_shadows", "on"),
+    ("global_illumination_quality", "high"),
+    ("reflection_quality", "high"),
+    ("mirror_quality", "high"),
+    ("directional_shadow_quality", "medium"),
+    ("local_shadow_quality", "low"),
+    ("shadow_soft_shadows", "low"),
+    ("directional_screen_space_shadow_quality", "2"),
+    ("desired_fps", "60"),
+    ("graphics_quality_preset", "3"),
+    ("lighting_quality", "high"),
+    ("particle_quality", "high"),
+    ("subsurface_scatter_quality", "high"),
+    ("tessellation", "high"),
+    ("texture_quality", "high"),
+    ("volumetrics_quality", "medium"),
+    ("water_quality", "high"),
+    ("async_compute_enabled", "on"),
+    ("damage_models_enabled", "on"),
+    ("decal_quality", "high"),
+    ("decoration_resolution_shift", "0"),
+    ("deepsurface_quality", "high"),
+    ("fur_display_quality", "high"),
+    ("hair_gpu_memory_budget", "high"),
+    ("hair_simulation_quality", "high"),
+    ("texture_streaming_quality", "medium"),
+    ("ped_max_texture_quality", "high"),
+    ("ped_prop_max_texture_quality", "high"),
+    ("pom_quality", "high"),
+    ("shadow_alpha_shadow_quality", "high"),
+    ("shadow_alpha_tinted_shadows", "on"),
+    ("shadow_grass_shadows", "high"),
+    ("shadow_long_shadows", "on"),
+    ("shadow_particle_shadows", "on"),
+    ("tree_tessellation_enabled", "on"),
+    ("vehicle_max_texture_quality", "ultra"),
+    ("vehicle_hd_count", "2"),
+    ("volumetrics_lighting_quality", "medium"),
+    ("volumetrics_raymarch_resolution_unclamped", "on"),
+    ("water_lighting_quality", "high"),
+    ("water_simulation_quality", "high"),
+    ("water_surface_wave_sim_quality", "high"),
+    ("weapon_max_texture_quality", "medium"),
+    ("map_msaa", "on"),
+    ("vrs_enabled", "on"),
+    ("timecycle_quality", "medium"),
+];
+
+/// The preset's upscaling on a card without DLSS (AMD RX 6000 and newer):
+/// FSR Quality with FSR frame generation chosen but off, and no Ray
+/// Reconstruction or Reflex.
+const PS5_PRO_OTHER_GPU: &[(&str, &str)] = &[
+    ("upscaler", "fsr"),
+    ("upscaler_mode", "quality"),
+    ("ray_reconstruction", "off"),
+    ("frame_generation", "off"),
+    ("frame_generator", "fsr"),
+    ("reflex", "off"),
+];
+
+/// The player's own choices the preset keeps: the window, HDR and gamma
+/// calibration, sync, the first-person field of view, the rain fix, the
+/// overlays and the pad's sticks. Every other option returns to its default
+/// unless the preset sets it.
+const PS5_PRO_KEEPS: &[&str] = &[
+    "display_mode",
+    "hdr",
+    "hdr_peak_brightness",
+    "hdr_black_level",
+    "hdr_brightness",
+    "hdr_paper_white",
+    "gamma",
+    "sync_interval",
+    "first_person_fov",
+    "rain_fix",
+    "panel_scale",
+    "perf_alerts",
+    "left_stick_sensitivity",
+    "left_stick_curve",
+    "right_stick_sensitivity",
+    "right_stick_curve",
+];
+
+/// The PS5 Pro preset's backup beside `settings.ini`: launcher-owned JSON
+/// ([`Backup`]) that records the profile it belongs to and whether the file
+/// existed, so Restore can never confuse an absent file with an empty one or
+/// write one profile's settings into another.
+const BACKUP_FILE: &str = "settings-ps5pro-backup.json";
+const BACKUP_VERSION: u32 = 1;
+/// The largest `settings.ini` the preset backs up (the launcher's own is a
+/// few KiB) and the largest backup Restore reads.
+const SETTINGS_MOST: u64 = 1 << 20;
+const BACKUP_MOST: u64 = 8 << 20;
+
+#[derive(Debug, PartialEq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct Backup {
+    version: u32,
+    /// The launcher profile that was active when the preset was applied.
+    profile: String,
+    /// Whether `settings.ini` existed. Restore removes it if not.
+    existed: bool,
+    /// Its exact text; empty when it did not exist.
+    content: String,
+}
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -153,6 +277,198 @@ pub fn path(data_dir: &Path) -> std::path::PathBuf {
 
 pub fn load(data_dir: &Path) -> Result<Values> {
     Ok(parse(&read_optional(&path(data_dir))?))
+}
+
+fn backup_path(data_dir: &Path) -> std::path::PathBuf {
+    path(data_dir).with_file_name(BACKUP_FILE)
+}
+
+/// Whether `path` is a regular file (`false`: none). A symbolic link or
+/// junction is refused, so the preset never reads or replaces through one.
+/// Cloud placeholders (OneDrive) are regular files here.
+fn regular_file(path: &Path) -> Result<bool> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) => {
+            ensure!(meta.file_type().is_file(), "{} is not a regular file", path.display());
+            Ok(true)
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error).with_context(|| format!("Checking {}", path.display())),
+    }
+}
+
+fn read_limited(path: &Path, most: u64) -> Result<Vec<u8>> {
+    use std::io::Read;
+    let mut bytes = Vec::new();
+    fs::File::open(path)
+        .and_then(|file| file.take(most + 1).read_to_end(&mut bytes))
+        .with_context(|| format!("Reading {}", path.display()))?;
+    ensure!(bytes.len() as u64 <= most, "{} is too large", path.display());
+    Ok(bytes)
+}
+
+/// The backup, checked whole before anything relies on it.
+fn read_backup(data_dir: &Path) -> Result<Option<Backup>> {
+    let file = backup_path(data_dir);
+    if !regular_file(&file)? {
+        return Ok(None);
+    }
+    let backup: Backup = serde_json::from_slice(&read_limited(&file, BACKUP_MOST)?)
+        .with_context(|| format!("{} is damaged", file.display()))?;
+    ensure!(
+        backup.version == BACKUP_VERSION
+            && !backup.profile.is_empty()
+            && (backup.existed || backup.content.is_empty())
+            && backup.content.len() as u64 <= SETTINGS_MOST
+            && !backup.content.contains('\0'),
+        "{} is damaged",
+        file.display()
+    );
+    Ok(Some(backup))
+}
+
+/// Whether Restore can put back the settings the preset replaced for
+/// `profile`. A damaged backup, or one of another profile, is not offered.
+pub fn has_settings_backup(data_dir: &Path, profile: &str) -> Result<bool> {
+    Ok(matches!(read_backup(data_dir), Ok(Some(backup)) if backup.profile == profile))
+}
+
+/// The preset's values for the card: DLSS, Ray Reconstruction and Reflex
+/// Boost on NVIDIA, FSR without them on any other card.
+fn ps5_pro_values(nvidia: bool) -> Values {
+    let other = if nvidia { &[][..] } else { PS5_PRO_OTHER_GPU };
+    PS5_PRO_PRESET
+        .iter()
+        .chain(other)
+        .map(|&(key, value)| (key.into(), value.into()))
+        .collect()
+}
+
+/// Saves the exact `settings.ini` (or that there was none) for `profile`,
+/// then writes the preset over every option but the player's own
+/// ([`PS5_PRO_KEEPS`]). Comments and lines the launcher does not know stay.
+/// Applying it again unchanged keeps the first backup.
+pub fn apply_ps5_pro_preset(data_dir: &Path, profile: &str, nvidia: bool) -> Result<Values> {
+    // The launcher copies Default into a new profile first: Default keeps
+    // its defaults and never holds a backup.
+    ensure!(!profile.is_empty() && profile != "Default", "Choose a profile other than Default");
+    let current = path(data_dir);
+    let existed = regular_file(&current)?;
+    let file = backup_path(data_dir);
+    let previous = if regular_file(&file)? { Some(read_limited(&file, BACKUP_MOST)?) } else { None };
+    let before = if existed {
+        String::from_utf8(read_limited(&current, SETTINGS_MOST)?)
+            .with_context(|| format!("Reading {}", current.display()))?
+    } else {
+        String::new()
+    };
+    // Never write a backup that Restore would refuse.
+    ensure!(!before.contains('\0'), "{} is not a settings file", current.display());
+    let mut changes: Values = launcher_settings()
+        .filter(|def| !def.at_launch() && !PS5_PRO_KEEPS.contains(&def.key))
+        .map(|def| (def.key.to_owned(), DEFAULT.to_owned()))
+        .collect();
+    changes.extend(ps5_pro_values(nvidia));
+    let after = rewrite(&before, &changes)?;
+    if existed && before == after && has_settings_backup(data_dir, profile)? {
+        return Ok(parse(&after));
+    }
+    let backup = Backup {
+        version: BACKUP_VERSION,
+        profile: profile.to_owned(),
+        existed,
+        content: before,
+    };
+    atomic_write(&file, &serde_json::to_vec_pretty(&backup)?)?;
+    if let Err(error) = atomic_write(&current, after.as_bytes()) {
+        // settings.ini is unchanged: so is the backup, or a profile name used
+        // again later could find one for a preset never applied.
+        let undo = match &previous {
+            Some(bytes) => atomic_write(&file, bytes),
+            None => fs::remove_file(&file).map_err(Into::into),
+        };
+        if let Err(undo) = undo {
+            eprintln!("PS5 Pro preset backup after a failed apply: {undo:#}");
+        }
+        return Err(error);
+    }
+    Ok(parse(&after))
+}
+
+/// Puts back the exact `settings.ini` the preset replaced for `profile`
+/// (none, if there was none) and removes the backup. Nothing is changed
+/// unless the backup is whole and belongs to `profile`.
+pub fn restore_settings_backup(data_dir: &Path, profile: &str) -> Result<Values> {
+    let backup = read_backup(data_dir)?.context("There is no PS5 Pro preset backup to restore")?;
+    ensure!(backup.profile == profile, "The PS5 Pro preset backup belongs to another profile");
+    let current = path(data_dir);
+    regular_file(&current)?;
+    if backup.existed {
+        atomic_write(&current, backup.content.as_bytes())?;
+    } else {
+        match fs::remove_file(&current) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => {
+                return Err(error).with_context(|| format!("Removing {}", current.display()));
+            }
+        }
+    }
+    let file = backup_path(data_dir);
+    fs::remove_file(&file).with_context(|| format!("Removing {}", file.display()))?;
+    load(data_dir)
+}
+
+/// Forgets the backup before another profile's settings replace the file it
+/// was taken from. An error (a locked file) is returned, so the profile change
+/// stops instead of leaving a backup a profile of the same name could find
+/// later. Removing a link removes the link alone; a folder is never a backup.
+pub(crate) fn discard_settings_backup(data_dir: &Path) -> Result<()> {
+    let file = backup_path(data_dir);
+    match fs::symlink_metadata(&file) {
+        Ok(meta) if meta.is_dir() => return Ok(()),
+        Ok(_) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error).with_context(|| format!("Checking {}", file.display())),
+    }
+    match fs::remove_file(&file) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error).with_context(|| format!("Removing {}", file.display())),
+    }
+}
+
+/// Removes the backup like [`discard_settings_backup`] and returns its bytes,
+/// so a profile change that then fails can put it back. Propagates read errors
+/// before removing the file so a transient failure cannot lose Restore.
+pub(crate) fn take_settings_backup(data_dir: &Path) -> Result<Option<Vec<u8>>> {
+    let file = backup_path(data_dir);
+    let saved = match fs::symlink_metadata(&file) {
+        Ok(meta) if meta.file_type().is_file() => Some(read_limited(&file, BACKUP_MOST)?),
+        Ok(_) => None,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+        Err(error) => return Err(error).with_context(|| format!("Reading {}", file.display())),
+    };
+    discard_settings_backup(data_dir)?;
+    Ok(saved)
+}
+
+/// Puts back what [`take_settings_backup`] returned.
+pub(crate) fn reinstate_settings_backup(data_dir: &Path, bytes: &[u8]) -> Result<()> {
+    atomic_write(&backup_path(data_dir), bytes)
+}
+
+/// Moves the backup to the profile `to` when `from`, still holding the same
+/// `settings.ini`, is copied or renamed. Another profile's backup stays as it is.
+pub(crate) fn move_settings_backup(data_dir: &Path, from: &str, to: &str) -> Result<()> {
+    let Some(mut backup) = read_backup(data_dir)? else {
+        return Ok(());
+    };
+    if backup.profile != from || from == to {
+        return Ok(());
+    }
+    backup.profile = to.to_owned();
+    atomic_write(&backup_path(data_dir), &serde_json::to_vec_pretty(&backup)?)
 }
 
 fn comment_only(line: &str) -> Option<String> {
@@ -307,6 +623,263 @@ pub fn save(data_dir: &Path, changes: &Values) -> Result<Values> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn ps5_pro_vendor(values: &Values) -> [&str; 6] {
+        ["upscaler", "upscaler_mode", "ray_reconstruction", "frame_generation", "frame_generator", "reflex"]
+            .map(|key| values[key].as_str())
+    }
+
+    #[test]
+    fn ps5_pro_preset_matches_title_choices_for_both_vendors_and_round_trips() {
+        assert_eq!(PS5_PRO_PRESET.len(), 59);
+        let keys: HashSet<_> = PS5_PRO_PRESET.iter().map(|&(key, _)| key).collect();
+        assert_eq!(keys.len(), PS5_PRO_PRESET.len(), "duplicate preset key");
+        for &(key, value) in PS5_PRO_PRESET.iter().chain(PS5_PRO_OTHER_GPU) {
+            let def = launcher_settings().find(|def| def.key == key).expect(key);
+            assert!(!def.at_launch(), "{key}");
+            assert!(def.choices.iter().any(|choice| choice.text == value), "{key} = {value}");
+            assert_eq!(parse_value(def, value), Some(value), "{key} = {value}");
+        }
+        for &(key, _) in PS5_PRO_OTHER_GPU {
+            assert!(keys.contains(key), "{key}");
+        }
+        for key in PS5_PRO_KEEPS {
+            let def = launcher_settings().find(|def| def.key == *key).expect(key);
+            assert!(!def.at_launch() && !keys.contains(key), "{key}");
+        }
+        for nvidia in [true, false] {
+            let values = ps5_pro_values(nvidia);
+            assert_eq!(values.len(), 59);
+            assert_eq!(parse(&rewrite("", &values).unwrap()), values);
+            assert_eq!(values["draw_scale"], "150%");
+            assert_eq!(values["frame_rate"], "60");
+            assert_eq!(values["bvh_quality"], "ultra");
+        }
+        assert_eq!(
+            ps5_pro_vendor(&ps5_pro_values(true)),
+            ["dlss", "quality", "on", "off", "dlss", "boost"]
+        );
+        assert_eq!(
+            ps5_pro_vendor(&ps5_pro_values(false)),
+            ["fsr", "quality", "off", "off", "fsr", "off"]
+        );
+        let (nvidia, other) = (ps5_pro_values(true), ps5_pro_values(false));
+        let differ: Vec<_> = nvidia.keys().filter(|key| nvidia[*key] != other[*key]).collect();
+        assert_eq!(differ, ["frame_generator", "ray_reconstruction", "reflex", "upscaler"]);
+    }
+
+    fn backup_of(dir: &Path) -> Backup {
+        serde_json::from_slice(&fs::read(backup_path(dir)).unwrap()).unwrap()
+    }
+
+    #[test]
+    fn ps5_pro_preset_resets_graphics_keeps_player_choices_and_restores_exact_bytes() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path();
+        let original = concat!(
+            "\u{feff}; custom settings\r\n[picture]\r\nhdr = on ; keep this\r\n",
+            "frame_rate = 30\r\nleft_stick_curve = quadratic\r\ntexture_detail = 1 level down\r\n",
+            "[untested]\r\nalpha_transmission = ultra\r\nunknown_key = untouched\r\n",
+        );
+        atomic_write(&path(dir), original.as_bytes()).unwrap();
+        for nvidia in [true, false] {
+            let mut expected = ps5_pro_values(nvidia);
+            expected.insert("hdr".into(), "on".into());
+            expected.insert("left_stick_curve".into(), "quadratic".into());
+            assert_eq!(apply_ps5_pro_preset(dir, "Mine", nvidia).unwrap(), expected);
+            assert_eq!(load(dir).unwrap(), expected);
+            assert!(has_settings_backup(dir, "Mine").unwrap());
+            let backup = backup_of(dir);
+            assert_eq!((backup.version, backup.profile.as_str(), backup.existed), (1, "Mine", true));
+            assert_eq!(backup.content, original);
+            let text = fs::read_to_string(path(dir)).unwrap();
+            assert!(text.starts_with("\u{feff}; custom settings\r\n[picture]\r\n"));
+            for kept in ["hdr = on ; keep this", "unknown_key = untouched", "left_stick_curve = quadratic"] {
+                assert!(text.contains(kept), "{kept}");
+            }
+            for gone in ["alpha_transmission", "texture_detail", "frame_rate = 30"] {
+                assert!(!text.contains(gone), "{gone}");
+            }
+            assert_eq!(restore_settings_backup(dir, "Mine").unwrap(), parse(original));
+            assert_eq!(fs::read(path(dir)).unwrap(), original.as_bytes());
+            assert!(!backup_path(dir).exists());
+            assert!(!has_settings_backup(dir, "Mine").unwrap());
+        }
+    }
+
+    #[test]
+    fn ps5_pro_preset_restores_an_absent_file_as_absent_and_an_empty_one_as_empty() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path();
+        assert!(!has_settings_backup(dir, "Mine").unwrap());
+        apply_ps5_pro_preset(dir, "Mine", false).unwrap();
+        assert!(!backup_of(dir).existed);
+        assert!(restore_settings_backup(dir, "Mine").unwrap().is_empty());
+        assert!(!path(dir).exists());
+        assert!(!has_settings_backup(dir, "Mine").unwrap());
+
+        // Text that looks like a marker is still the player's file.
+        for original in ["", "; there was no settings.ini\r\n"] {
+            atomic_write(&path(dir), original.as_bytes()).unwrap();
+            apply_ps5_pro_preset(dir, "Mine", true).unwrap();
+            assert!(backup_of(dir).existed);
+            assert!(restore_settings_backup(dir, "Mine").unwrap().is_empty());
+            assert_eq!(fs::read(path(dir)).unwrap(), original.as_bytes());
+        }
+    }
+
+    #[test]
+    fn ps5_pro_preset_applied_twice_keeps_the_first_backup() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path();
+        atomic_write(&path(dir), b"[picture]\nframe_rate = 40\n").unwrap();
+        let first = apply_ps5_pro_preset(dir, "Mine", true).unwrap();
+        assert_eq!(apply_ps5_pro_preset(dir, "Mine", true).unwrap(), first);
+        assert_eq!(backup_of(dir).content, "[picture]\nframe_rate = 40\n");
+        // A changed result (another card) backs up what it replaces.
+        apply_ps5_pro_preset(dir, "Mine", false).unwrap();
+        assert_eq!(parse(&backup_of(dir).content), first);
+    }
+
+    #[test]
+    fn ps5_pro_restore_refuses_another_profile_and_damaged_backups_without_changes() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path();
+        let original = b"[picture]\nframe_rate = 40\n";
+        atomic_write(&path(dir), original).unwrap();
+        apply_ps5_pro_preset(dir, "Mine", true).unwrap();
+        let applied = fs::read(path(dir)).unwrap();
+        let good = fs::read(backup_path(dir)).unwrap();
+        assert!(!has_settings_backup(dir, "Other").unwrap());
+        assert!(restore_settings_backup(dir, "Other").is_err());
+        assert_eq!(fs::read(path(dir)).unwrap(), applied);
+        assert_eq!(fs::read(backup_path(dir)).unwrap(), good);
+
+        let damaged: [&[u8]; 6] = [
+            b"not json",
+            br#"{"version":2,"profile":"Mine","existed":true,"content":"x"}"#,
+            br#"{"version":1,"profile":"","existed":true,"content":"x"}"#,
+            br#"{"version":1,"profile":"Mine","existed":false,"content":"x"}"#,
+            br#"{"version":1,"profile":"Mine","existed":true,"content":"a\u0000b"}"#,
+            br#"{"version":1,"profile":"Mine","existed":true,"content":"x","extra":1}"#,
+        ];
+        for bytes in damaged {
+            atomic_write(&backup_path(dir), bytes).unwrap();
+            assert!(!has_settings_backup(dir, "Mine").unwrap());
+            assert!(restore_settings_backup(dir, "Mine").is_err());
+            assert_eq!(fs::read(path(dir)).unwrap(), applied);
+            assert_eq!(fs::read(backup_path(dir)).unwrap(), bytes);
+        }
+    }
+
+    #[test]
+    fn ps5_pro_backup_moves_with_a_copied_profile_and_is_discarded_cleanly() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path();
+        move_settings_backup(dir, "Mine", "Copy").unwrap();
+        apply_ps5_pro_preset(dir, "Mine", true).unwrap();
+        move_settings_backup(dir, "Other", "Copy").unwrap();
+        assert!(has_settings_backup(dir, "Mine").unwrap());
+        move_settings_backup(dir, "Mine", "Copy").unwrap();
+        assert!(!has_settings_backup(dir, "Mine").unwrap());
+        assert!(has_settings_backup(dir, "Copy").unwrap());
+        discard_settings_backup(dir).unwrap();
+        discard_settings_backup(dir).unwrap();
+        assert!(!has_settings_backup(dir, "Copy").unwrap());
+    }
+
+    #[test]
+    fn ps5_pro_preset_failures_leave_settings_and_backup_intact() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path();
+        atomic_write(&path(dir), b"original").unwrap();
+        assert!(restore_settings_backup(dir, "Mine").is_err());
+        assert!(apply_ps5_pro_preset(dir, "", true).is_err());
+        fs::create_dir(backup_path(dir)).unwrap();
+        assert!(!has_settings_backup(dir, "Mine").unwrap());
+        assert!(apply_ps5_pro_preset(dir, "Mine", true).is_err());
+        assert_eq!(fs::read(path(dir)).unwrap(), b"original");
+        fs::remove_dir(backup_path(dir)).unwrap();
+
+        apply_ps5_pro_preset(dir, "Mine", true).unwrap();
+        let backup = fs::read(backup_path(dir)).unwrap();
+        fs::remove_file(path(dir)).unwrap();
+        fs::create_dir(path(dir)).unwrap();
+        assert!(apply_ps5_pro_preset(dir, "Mine", true).is_err());
+        assert!(restore_settings_backup(dir, "Mine").is_err());
+        assert_eq!(fs::read(backup_path(dir)).unwrap(), backup);
+    }
+
+    #[test]
+    fn ps5_pro_apply_writes_no_backup_restore_would_refuse() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path();
+        assert!(apply_ps5_pro_preset(dir, "Default", true).is_err());
+        assert!(!path(dir).exists() && !backup_path(dir).exists());
+        atomic_write(&path(dir), b"[picture]\nframe_rate = 40\0\n").unwrap();
+        assert!(apply_ps5_pro_preset(dir, "Mine", true).is_err());
+        assert!(!backup_path(dir).exists());
+        let large = vec![b';'; SETTINGS_MOST as usize + 1];
+        atomic_write(&path(dir), &large).unwrap();
+        assert!(apply_ps5_pro_preset(dir, "Mine", true).is_err());
+        assert!(!backup_path(dir).exists());
+        assert_eq!(fs::read(path(dir)).unwrap(), large);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_failed_settings_write_puts_the_previous_backup_back() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path();
+        let original = b"[picture]\nframe_rate = 40\n";
+        atomic_write(&path(dir), original).unwrap();
+        // Shared for reading only: the preset reads settings.ini but cannot
+        // replace it.
+        let hold = || fs::OpenOptions::new().read(true).share_mode(1).open(path(dir)).unwrap();
+        let held = hold();
+        assert!(apply_ps5_pro_preset(dir, "Mine", true).is_err());
+        assert!(!backup_path(dir).exists());
+        drop(held);
+        apply_ps5_pro_preset(dir, "Mine", true).unwrap();
+        let backup = fs::read(backup_path(dir)).unwrap();
+        let held = hold();
+        assert!(apply_ps5_pro_preset(dir, "Mine", false).is_err());
+        assert_eq!(fs::read(backup_path(dir)).unwrap(), backup);
+        drop(held);
+        assert_eq!(restore_settings_backup(dir, "Mine").unwrap(), parse(std::str::from_utf8(original).unwrap()));
+    }
+
+    #[test]
+    fn ps5_pro_preset_refuses_linked_settings_and_backups() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path();
+        let outside = dir.join("outside.ini");
+        fs::write(&outside, b"[picture]\nframe_rate = 40\n").unwrap();
+        fs::create_dir_all(path(dir).parent().unwrap()).unwrap();
+        #[cfg(windows)]
+        let linked = std::os::windows::fs::symlink_file(&outside, path(dir));
+        #[cfg(unix)]
+        let linked = std::os::unix::fs::symlink(&outside, path(dir));
+        // Creating links on Windows needs Developer Mode or elevation.
+        if linked.is_err() {
+            return;
+        }
+        assert!(apply_ps5_pro_preset(dir, "Mine", true).is_err());
+        assert!(!backup_path(dir).exists());
+        assert_eq!(fs::read(&outside).unwrap(), b"[picture]\nframe_rate = 40\n");
+        fs::remove_file(path(dir)).unwrap();
+        apply_ps5_pro_preset(dir, "Mine", true).unwrap();
+        fs::remove_file(backup_path(dir)).unwrap();
+        #[cfg(windows)]
+        std::os::windows::fs::symlink_file(&outside, backup_path(dir)).unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&outside, backup_path(dir)).unwrap();
+        assert!(!has_settings_backup(dir, "Mine").unwrap());
+        assert!(restore_settings_backup(dir, "Mine").is_err());
+        assert!(apply_ps5_pro_preset(dir, "Mine", false).is_err());
+        assert_eq!(fs::read(&outside).unwrap(), b"[picture]\nframe_rate = 40\n");
+    }
 
     #[test]
     fn persist_retries_only_permission_denied_and_keeps_the_staged_file() {

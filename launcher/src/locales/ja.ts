@@ -1678,5 +1678,16 @@ export default {
   "Open NVIDIA Profile Inspector and select the profile that contains vodka.exe.": "NVIDIA Profile Inspector を開き、vodka.exe を含むプロファイルを選択します。",
   "Find the setting DXR (ID 0x00DE429A) and note its current value so you can put it back later.": "DXR 設定 (ID 0x00DE429A) を探し、後で戻せるように現在の値を控えておきます。",
   "Set it to enabled (1) for that profile only and click Apply changes.": "そのプロファイルだけ enabled (1) に設定し、Apply changes をクリックします。",
-  "Close VODKA completely, start it again and press Recheck all.": "VODKA を完全に終了してから再度起動し、「すべて再確認」を押します。"
+  "Close VODKA completely, start it again and press Recheck all.": "VODKA を完全に終了してから再度起動し、「すべて再確認」を押します。",
+  "PS5 Pro preset": "PS5 Pro プリセット",
+  "High console-style detail aimed at 60 FPS with {0}: ultra BVH and vehicle textures, high global illumination, reflections, water and lighting, tuned shadows and volumetrics, and 150% draw distance. Made for GPUs with 12 GB of VRAM or more.": "{0} で 60 FPS を目指すコンソール風の高画質設定です。BVH と車両テクスチャはウルトラ、グローバルイルミネーション・反射・水・ライティングは高、影とボリュメトリックは調整済み、描画距離は 150% です。VRAM 12 GB 以上の GPU 向けです。",
+  "DLSS Quality, Ray Reconstruction and Reflex Boost, frame generation off": "DLSS 品質、Ray Reconstruction、Reflex Boost、フレーム生成オフ",
+  "FSR Quality, frame generation off": "FSR 品質、フレーム生成オフ",
+  "Replaces your graphics settings and keeps window, HDR, overlay and controller choices. Restore brings back your exact previous settings.ini for this profile until you select another profile.": "グラフィック設定を置き換えますが、ウィンドウ、HDR、オーバーレイ、コントローラーの設定はそのまま残します。別のプロファイルを選ぶまでは、「復元」でこのプロファイルの以前の settings.ini をそのまま戻せます。",
+  "Apply PS5 Pro preset": "PS5 Pro プリセットを適用",
+  "Restore previous settings": "以前の設定を復元",
+  "PS5 Pro preset applied. Restore brings back your previous settings.ini.": "PS5 Pro プリセットを適用しました。「復元」で以前の settings.ini を戻せます。",
+  "Previous settings.ini restored.": "以前の settings.ini を復元しました。",
+  "Could not apply the PS5 Pro preset.": "PS5 Pro プリセットを適用できませんでした。",
+  "Could not restore the previous settings.": "以前の設定を復元できませんでした。"
 } satisfies Record<string, string>

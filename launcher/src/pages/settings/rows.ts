@@ -13,6 +13,7 @@ import { state } from '../../state'
 import { esc } from '../../ui'
 import { renderKeybindsTab } from '../keybinds'
 import { renderLauncherRows } from '../settings-launcher-rows'
+import { renderPs5ProPreset } from './ps5-pro'
 import { renderDlssRuntimeCallouts, renderUpscalingPreset } from './presets'
 import type { Section } from './sections'
 
@@ -151,6 +152,8 @@ function group(label: string, contents: string): string {
 
 export function renderSection(section: Section, filtering: boolean): string {
   switch (section.id) {
+    case 'graphics':
+      return (filtering ? '' : renderPs5ProPreset()) + fields(section.keys)
     case 'upscaling':
       return (filtering ? '' : renderUpscalingPreset() + renderDlssRuntimeCallouts()) + fields(section.keys)
     case 'keybinds':

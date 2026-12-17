@@ -52,7 +52,7 @@ import {
   resolveEffectiveTokens,
 } from './palette'
 import { changePath, pickPath, refreshReady } from './paths'
-import { refreshSettings, saveConfig, saveTitleSetting } from './persistence'
+import { refreshSettings, refreshSettingsBackup, saveConfig, saveTitleSetting } from './persistence'
 import { el, formatTimestamp } from './render'
 import { beginPreparation, finishPreparation } from './preparation'
 import { applyUiScale, writeUiScale } from './scale'
@@ -445,11 +445,13 @@ function wireEvents(): void {
   window.addEventListener('focus', () => {
     if (state.tab === 'Mods') void refreshMods()
     void refreshSettings()
+    void refreshSettingsBackup()
   })
 
   window.setInterval(() => {
     if (!document.hidden && (state.tab === 'Settings' || state.tab === 'Play')) {
       void refreshSettings()
+      if (state.tab === 'Settings') void refreshSettingsBackup()
     }
   }, 2500)
 
@@ -554,6 +556,7 @@ async function main(): Promise<void> {
 
   void refreshReady()
   void refreshSettings()
+  void refreshSettingsBackup()
   void refreshBindings()
   if (state.config.paths.larpExe) {
     void refreshRuntimes(false)

@@ -1753,5 +1753,16 @@ export default {
   "Open NVIDIA Profile Inspector and select the profile that contains vodka.exe.": "Ouvrez NVIDIA Profile Inspector et sélectionnez le profil qui contient vodka.exe.",
   "Find the setting DXR (ID 0x00DE429A) and note its current value so you can put it back later.": "Trouvez le réglage DXR (ID 0x00DE429A) et notez sa valeur actuelle pour pouvoir la remettre plus tard.",
   "Set it to enabled (1) for that profile only and click Apply changes.": "Réglez-le sur « enabled » (1) pour ce profil uniquement et cliquez sur « Apply changes ».",
-  "Close VODKA completely, start it again and press Recheck all.": "Fermez complètement VODKA, relancez-le et cliquez sur « Tout revérifier »."
+  "Close VODKA completely, start it again and press Recheck all.": "Fermez complètement VODKA, relancez-le et cliquez sur « Tout revérifier ».",
+  "PS5 Pro preset": "Préréglage PS5 Pro",
+  "High console-style detail aimed at 60 FPS with {0}: ultra BVH and vehicle textures, high global illumination, reflections, water and lighting, tuned shadows and volumetrics, and 150% draw distance. Made for GPUs with 12 GB of VRAM or more.": "Détails élevés façon console visant 60 FPS avec {0} : BVH et textures des véhicules en ultra, illumination globale, réflexions, eau et éclairage en élevé, ombres et effets volumétriques ajustés, et distance d’affichage à 150 %. Conçu pour les GPU avec 12 Go de VRAM ou plus.",
+  "DLSS Quality, Ray Reconstruction and Reflex Boost, frame generation off": "DLSS Qualité, Ray Reconstruction et Reflex Boost, génération d’images désactivée",
+  "FSR Quality, frame generation off": "FSR Qualité, génération d’images désactivée",
+  "Replaces your graphics settings and keeps window, HDR, overlay and controller choices. Restore brings back your exact previous settings.ini for this profile until you select another profile.": "Remplace vos réglages graphiques et conserve vos choix de fenêtre, HDR, superpositions et manette. Restaurer remet exactement le settings.ini précédent de ce profil jusqu’à ce que vous choisissiez un autre profil.",
+  "Apply PS5 Pro preset": "Appliquer le préréglage PS5 Pro",
+  "Restore previous settings": "Restaurer les réglages précédents",
+  "PS5 Pro preset applied. Restore brings back your previous settings.ini.": "Préréglage PS5 Pro appliqué. Restaurer remet votre settings.ini précédent.",
+  "Previous settings.ini restored.": "settings.ini précédent restauré.",
+  "Could not apply the PS5 Pro preset.": "Impossible d’appliquer le préréglage PS5 Pro.",
+  "Could not restore the previous settings.": "Impossible de restaurer les réglages précédents."
 } satisfies Record<string, string>

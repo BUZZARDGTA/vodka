@@ -1727,5 +1727,16 @@ export default {
   "Open NVIDIA Profile Inspector and select the profile that contains vodka.exe.": "NVIDIA Profile Inspector를 열고 vodka.exe가 포함된 프로필을 선택합니다.",
   "Find the setting DXR (ID 0x00DE429A) and note its current value so you can put it back later.": "DXR 설정(ID 0x00DE429A)을 찾아 나중에 되돌릴 수 있도록 현재 값을 적어 둡니다.",
   "Set it to enabled (1) for that profile only and click Apply changes.": "해당 프로필에서만 enabled (1)로 설정하고 Apply changes를 클릭합니다.",
-  "Close VODKA completely, start it again and press Recheck all.": "VODKA를 완전히 닫은 뒤 다시 시작하고 '모두 다시 점검'을 누릅니다."
+  "Close VODKA completely, start it again and press Recheck all.": "VODKA를 완전히 닫은 뒤 다시 시작하고 '모두 다시 점검'을 누릅니다.",
+  "PS5 Pro preset": "PS5 Pro 프리셋",
+  "High console-style detail aimed at 60 FPS with {0}: ultra BVH and vehicle textures, high global illumination, reflections, water and lighting, tuned shadows and volumetrics, and 150% draw distance. Made for GPUs with 12 GB of VRAM or more.": "{0}(으)로 60 FPS를 목표로 하는 콘솔 스타일 고품질 설정입니다. BVH와 차량 텍스처는 울트라, 전역 조명·반사·물·조명은 높음, 그림자와 볼류메트릭은 조정되었고 그리기 거리는 150%입니다. VRAM 12GB 이상 GPU용입니다.",
+  "DLSS Quality, Ray Reconstruction and Reflex Boost, frame generation off": "DLSS 품질, Ray Reconstruction 및 Reflex Boost, 프레임 생성 끔",
+  "FSR Quality, frame generation off": "FSR 품질, 프레임 생성 끔",
+  "Replaces your graphics settings and keeps window, HDR, overlay and controller choices. Restore brings back your exact previous settings.ini for this profile until you select another profile.": "그래픽 설정을 바꾸되 창, HDR, 오버레이, 컨트롤러 설정은 유지합니다. 다른 프로필을 선택하기 전까지 복원을 누르면 이 프로필의 이전 settings.ini가 그대로 돌아옵니다.",
+  "Apply PS5 Pro preset": "PS5 Pro 프리셋 적용",
+  "Restore previous settings": "이전 설정 복원",
+  "PS5 Pro preset applied. Restore brings back your previous settings.ini.": "PS5 Pro 프리셋을 적용했습니다. 복원을 누르면 이전 settings.ini가 돌아옵니다.",
+  "Previous settings.ini restored.": "이전 settings.ini를 복원했습니다.",
+  "Could not apply the PS5 Pro preset.": "PS5 Pro 프리셋을 적용할 수 없습니다.",
+  "Could not restore the previous settings.": "이전 설정을 복원할 수 없습니다."
 } satisfies Record<string, string>

@@ -284,6 +284,7 @@ test('profile operations refresh fit and drop Trim Undo even for identical setti
       boot: {}, settingsRequest: 7, settingsLoaded: false,
       updateChrome() {}, el() {}, document: { querySelectorAll: () => [] },
       flushPendingWrites: async () => { calls.push('flush') },
+      refreshSettingsBackup: async () => { calls.push('backup') },
       invoke: async command => { calls.push(command); return [next, values] },
       setNotice(message) { assert.equal(message, undefined) },
       renderPane() {
@@ -293,7 +294,7 @@ test('profile operations refresh fit and drop Trim Undo even for identical setti
       },
     })
     await app.editProfile({ kind, name: 'New' })
-    assert.deepEqual(calls, ['flush', 'edit_profile', 'render'])
+    assert.deepEqual(calls, ['flush', 'edit_profile', 'backup', 'render'])
     assert.equal(app.settingsRequest, 8)
     assert.equal(app.config, next)
     assert.equal(app.values, values)

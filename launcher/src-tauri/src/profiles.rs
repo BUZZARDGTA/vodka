@@ -153,7 +153,63 @@ fn available_name<'a>(config: &Config, name: &'a str) -> Result<&'a str> {
     Ok(name)
 }
 
-pub(crate) fn edit(base: &Path, mut config: Config, action: Action) -> Result<(Config, Values)> {
+// The PS5 Pro preset's backup is bound to the profile it was taken in, so it
+// is never restored into another. Profile names can be used again, so no edit
+// may leave a backup under a name that no longer holds its settings.ini.
+pub(crate) fn edit(base: &Path, config: Config, action: Action) -> Result<(Config, Values)> {
+    let previous = config.active_profile.clone();
+    let dir = if config.paths.data_dir.as_os_str().is_empty() {
+        None
+    } else {
+        crate::config::data_dir(&config.paths.data_dir).ok()
+    };
+    let Some(dir) = dir else {
+        return change(base, config, action);
+    };
+    match &action {
+        // Another profile's settings replace settings.ini: the backup goes
+        // first, and a backup that cannot be removed stops the change. A
+        // change that fails (an invalid import) leaves the profile, so its
+        // backup is put back.
+        Action::Select(_) | Action::Import(_) | Action::Delete => {
+            let saved = settings::take_settings_backup(&dir)?;
+            let result = change(base, config, action);
+            if result.is_err()
+                && let Some(bytes) = saved
+                && let Err(error) = settings::reinstate_settings_backup(&dir, &bytes)
+            {
+                eprintln!("PS5 Pro preset backup after a failed profile change: {error:#}");
+            }
+            result
+        }
+        // A rename frees the old name: the backup moves first and moves back
+        // if the rename fails.
+        Action::Rename(name) => {
+            let to = name.trim().to_owned();
+            settings::move_settings_backup(&dir, &previous, &to)?;
+            let result = change(base, config, action);
+            if result.is_err() {
+                let back = settings::move_settings_backup(&dir, &to, &previous)
+                    .or_else(|_| settings::discard_settings_backup(&dir));
+                if let Err(error) = back {
+                    eprintln!("PS5 Pro preset backup after a failed rename: {error:#}");
+                }
+            }
+            result
+        }
+        // A copy keeps the old profile with the same settings.ini, so a backup
+        // left under its name if the move fails still belongs to it.
+        Action::Create(_) => {
+            let (config, values) = change(base, config, action)?;
+            if let Err(error) = settings::move_settings_backup(&dir, &previous, &config.active_profile) {
+                eprintln!("PS5 Pro preset backup after copying a profile: {error:#}");
+            }
+            Ok((config, values))
+        }
+    }
+}
+
+fn change(base: &Path, mut config: Config, action: Action) -> Result<(Config, Values)> {
     let path = if config.paths.data_dir.as_os_str().is_empty() {
         None
     } else {
@@ -358,6 +414,114 @@ mod tests {
         assert_eq!(config.active_profile, "Default");
         assert!(values.is_empty());
         assert!(edit(base, config, Action::Delete).is_err());
+    }
+
+    #[test]
+    fn ps5_pro_restore_stays_with_the_profile_it_replaced() {
+        let root = tempfile::tempdir().unwrap();
+        let base = root.path();
+        let mut config = Config::default();
+        config.paths.data_dir = base.join("data");
+        config.save(base).unwrap();
+        let dir = crate::config::data_dir(&config.paths.data_dir).unwrap();
+        let path = settings::path(&dir);
+        settings::atomic_write(&path, b"[picture]\nframe_rate = 30\n").unwrap();
+        let (config, _) = edit(base, config, Action::Create("Mine".into())).unwrap();
+        settings::apply_ps5_pro_preset(&dir, "Mine", true).unwrap();
+        // Copying or renaming the profile takes the backup along.
+        let (config, _) = edit(base, config, Action::Create("Console".into())).unwrap();
+        assert!(!settings::has_settings_backup(&dir, "Mine").unwrap());
+        assert!(settings::has_settings_backup(&dir, "Console").unwrap());
+        let (config, _) = edit(base, config, Action::Rename("PS5 Pro".into())).unwrap();
+        assert!(settings::has_settings_backup(&dir, "PS5 Pro").unwrap());
+        let (config, values) = edit(base, config, Action::Select("Mine".into())).unwrap();
+        assert!(!settings::has_settings_backup(&dir, "Mine").unwrap());
+        assert!(!settings::has_settings_backup(&dir, "PS5 Pro").unwrap());
+        assert!(settings::restore_settings_backup(&dir, "Mine").is_err());
+        assert_eq!(values["upscaler"], "dlss");
+        settings::apply_ps5_pro_preset(&dir, "Mine", false).unwrap();
+        let (_, values) = edit(base, config, Action::Delete).unwrap();
+        assert!(values.is_empty());
+        assert!(!settings::has_settings_backup(&dir, "Mine").unwrap());
+        assert!(!settings::has_settings_backup(&dir, "Default").unwrap());
+    }
+
+    #[test]
+    fn a_profile_name_used_again_never_finds_an_old_preset_backup() {
+        let root = tempfile::tempdir().unwrap();
+        let base = root.path();
+        let mut config = Config::default();
+        config.paths.data_dir = base.join("data");
+        config.save(base).unwrap();
+        let dir = crate::config::data_dir(&config.paths.data_dir).unwrap();
+        let (config, _) = edit(base, config, Action::Create("Mine".into())).unwrap();
+        settings::apply_ps5_pro_preset(&dir, "Mine", true).unwrap();
+        let (config, _) = edit(base, config, Action::Delete).unwrap();
+        let (config, _) = edit(base, config, Action::Create("Mine".into())).unwrap();
+        assert!(!settings::has_settings_backup(&dir, "Mine").unwrap());
+        assert!(settings::restore_settings_backup(&dir, "Mine").is_err());
+
+        // A rename that fails moves the backup back to the profile.
+        let (config, _) = edit(base, config, Action::Create("Other".into())).unwrap();
+        settings::apply_ps5_pro_preset(&dir, "Other", false).unwrap();
+        let (config, _) = edit(base, config, Action::Rename("Default".into())).map_or_else(
+            |_| (Config::load(base).unwrap(), Values::new()),
+            |_| panic!("Default is reserved"),
+        );
+        assert!(settings::has_settings_backup(&dir, "Other").unwrap());
+        assert!(!settings::has_settings_backup(&dir, "Default").unwrap());
+
+        // A backup that cannot be removed stops the switch.
+        let file = settings::path(&dir).with_file_name("settings-ps5pro-backup.json");
+        let held = hold(&file);
+        if held.is_some() {
+            let active = config.active_profile.clone();
+            assert!(edit(base, config, Action::Delete).is_err());
+            assert_eq!(Config::load(base).unwrap().active_profile, active);
+            assert!(settings::has_settings_backup(&dir, &active).unwrap());
+        }
+        drop(held);
+    }
+
+    #[test]
+    fn a_failed_import_or_switch_keeps_the_profile_and_its_preset_backup() {
+        let root = tempfile::tempdir().unwrap();
+        let base = root.path();
+        let mut config = Config::default();
+        config.paths.data_dir = base.join("data");
+        config.save(base).unwrap();
+        let dir = crate::config::data_dir(&config.paths.data_dir).unwrap();
+        settings::atomic_write(&settings::path(&dir), b"[picture]\nframe_rate = 40\n").unwrap();
+        let (config, _) = edit(base, config, Action::Create("Mine".into())).unwrap();
+        settings::apply_ps5_pro_preset(&dir, "Mine", true).unwrap();
+        let backup = settings::path(&dir).with_file_name("settings-ps5pro-backup.json");
+        let saved = fs::read(&backup).unwrap();
+        let applied = fs::read(settings::path(&dir)).unwrap();
+
+        let invalid = base.join("Invalid.json");
+        fs::write(&invalid, r#"{"name":"Invalid","launch":{},"settings":{"frame_rate":"invalid"}}"#).unwrap();
+        let missing = base.join("missing.json");
+        for action in [Action::Import(invalid), Action::Import(missing), Action::Select("Nobody".into())] {
+            assert!(edit(base, config.clone(), action).is_err());
+            assert_eq!(Config::load(base).unwrap().active_profile, "Mine");
+            assert_eq!(fs::read(&backup).unwrap(), saved);
+            assert_eq!(fs::read(settings::path(&dir)).unwrap(), applied);
+            assert!(settings::has_settings_backup(&dir, "Mine").unwrap());
+        }
+        let values = settings::restore_settings_backup(&dir, "Mine").unwrap();
+        assert_eq!(values["frame_rate"], "40");
+    }
+
+    /// Opens `path` without delete sharing (Windows), so removing it fails.
+    #[cfg(windows)]
+    fn hold(path: &Path) -> Option<fs::File> {
+        use std::os::windows::fs::OpenOptionsExt;
+        fs::OpenOptions::new().read(true).share_mode(1).open(path).ok()
+    }
+
+    #[cfg(not(windows))]
+    fn hold(_: &Path) -> Option<fs::File> {
+        None
     }
 
     #[test]

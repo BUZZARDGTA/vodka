@@ -208,9 +208,29 @@ async function refreshSettings(report = false): Promise<void> {
   }
 }
 
+// Whether Restore can bring back the settings.ini the PS5 Pro preset replaced
+// for the selected profile. The backup of any other profile is never offered.
+async function refreshSettingsBackup(): Promise<void> {
+  const dataDir = state.config.paths.dataDir
+  const profile = state.config.activeProfile
+  let present = false
+  if (dataDir) {
+    try {
+      present = await invoke<boolean>('has_settings_backup', { dataDir, profile })
+    } catch {
+      return // Keep the last known state.
+    }
+  }
+  if (dataDir !== state.config.paths.dataDir || profile !== state.config.activeProfile || present === state.settingsBackup) return
+  state.settingsBackup = present
+  if (state.tab === 'Settings') views.refreshSettingsViewPreservingFocus()
+}
+
 export {
   flushSettingWrites,
+  forkDefaultProfile,
   refreshSettings,
+  refreshSettingsBackup,
   reportSaveFailure,
   saveConfig,
   saveTitleSetting,

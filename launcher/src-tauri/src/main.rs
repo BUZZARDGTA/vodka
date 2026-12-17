@@ -326,6 +326,42 @@ fn save_settings(state: State<'_, Launcher>, data_dir: PathBuf, changes: Values)
     reply(config::data_dir(&data_dir).and_then(|dir| settings::save(&dir, &changes)))
 }
 
+// The PS5 Pro preset replaces settings.ini while holding the same guards as a
+// profile switch, so no game, install or profile change races its backup.
+// Its backup belongs to the active profile the launcher names.
+#[tauri::command]
+fn apply_ps5_pro_preset(
+    state: State<'_, Launcher>,
+    data_dir: PathBuf,
+    profile: String,
+    nvidia: bool,
+) -> Reply<Values> {
+    let (_operation, _settings) = begin_operation(&state, "profile-busy")?;
+    if state.runner.busy() {
+        return Err("profile-busy".into());
+    }
+    reply(config::data_dir(&data_dir).and_then(|dir| settings::apply_ps5_pro_preset(&dir, &profile, nvidia)))
+}
+
+#[tauri::command]
+fn restore_settings_backup(
+    state: State<'_, Launcher>,
+    data_dir: PathBuf,
+    profile: String,
+) -> Reply<Values> {
+    let (_operation, _settings) = begin_operation(&state, "profile-busy")?;
+    if state.runner.busy() {
+        return Err("profile-busy".into());
+    }
+    reply(config::data_dir(&data_dir).and_then(|dir| settings::restore_settings_backup(&dir, &profile)))
+}
+
+#[tauri::command]
+fn has_settings_backup(state: State<'_, Launcher>, data_dir: PathBuf, profile: String) -> Reply<bool> {
+    let _lock = state.settings_io.lock().unwrap();
+    reply(config::data_dir(&data_dir).and_then(|dir| settings::has_settings_backup(&dir, &profile)))
+}
+
 #[tauri::command]
 fn load_bindings(
     state: State<'_, Launcher>,
@@ -786,6 +822,9 @@ fn main() {
             export_profile,
             load_settings,
             save_settings,
+            apply_ps5_pro_preset,
+            restore_settings_backup,
+            has_settings_backup,
             load_bindings,
             save_bindings,
             reset_bindings,

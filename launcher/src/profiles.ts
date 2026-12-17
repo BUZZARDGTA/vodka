@@ -6,17 +6,13 @@ import { icons } from './controls'
 import { setNotice } from './feedback'
 import { t } from './i18n'
 import { flushPendingWrites } from './pages/settings'
-import { el, isBusyProcess, tx } from './render'
+import { refreshSettingsBackup } from './persistence'
+import { el, profileEditBlocked, tx } from './render'
 import { state } from './state'
 import type { Config, Values } from './types'
 import { esc } from './ui'
 import { views } from './views'
 import { clearTrimUndo } from './vram-fit'
-
-function profileEditBlocked(): boolean {
-  return state.editingProfile || isBusyProcess() || state.stopping || state.runtimeBusy || state.modsBusy ||
-    !!state.setupBusy || state.updateInstalling || !!state.boot.platform?.importPath
-}
 
 function profileLabel(name: string): string {
   if (name === 'Default') return t('Default')
@@ -113,6 +109,8 @@ async function editProfile(action: ProfileOperation): Promise<void> {
     state.settingsLoaded = true
     state.saveFlashText = ''
     clearTrimUndo()
+    // Selecting another profile discards the PS5 Pro preset's backup.
+    void refreshSettingsBackup()
     setNotice()
     views.renderPane()
   } catch (error) {

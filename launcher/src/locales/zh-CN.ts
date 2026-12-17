@@ -1711,5 +1711,16 @@ export default {
   "Open NVIDIA Profile Inspector and select the profile that contains vodka.exe.": "打开 NVIDIA Profile Inspector，选择包含 vodka.exe 的配置文件。",
   "Find the setting DXR (ID 0x00DE429A) and note its current value so you can put it back later.": "找到 DXR 设置（ID 0x00DE429A），记下其当前值以便之后恢复。",
   "Set it to enabled (1) for that profile only and click Apply changes.": "仅为该配置文件将其设为 enabled (1)，然后点击 Apply changes。",
-  "Close VODKA completely, start it again and press Recheck all.": "完全关闭 VODKA，重新启动并点击“全部重新检查”。"
+  "Close VODKA completely, start it again and press Recheck all.": "完全关闭 VODKA，重新启动并点击“全部重新检查”。",
+  "PS5 Pro preset": "PS5 Pro 预设",
+  "High console-style detail aimed at 60 FPS with {0}: ultra BVH and vehicle textures, high global illumination, reflections, water and lighting, tuned shadows and volumetrics, and 150% draw distance. Made for GPUs with 12 GB of VRAM or more.": "使用 {0} 以 60 FPS 为目标的主机风格高画质：BVH 和车辆纹理为极高，全局光照、反射、水面和光照为高，阴影和体积效果经过调整，绘制距离 150%。适用于 12 GB 或以上显存的 GPU。",
+  "DLSS Quality, Ray Reconstruction and Reflex Boost, frame generation off": "DLSS 质量、Ray Reconstruction 和 Reflex Boost，帧生成关闭",
+  "FSR Quality, frame generation off": "FSR 质量，帧生成关闭",
+  "Replaces your graphics settings and keeps window, HDR, overlay and controller choices. Restore brings back your exact previous settings.ini for this profile until you select another profile.": "替换图形设置，保留窗口、HDR、叠加层和手柄设置。在选择其他配置文件之前，“恢复”可原样还原此配置文件之前的 settings.ini。",
+  "Apply PS5 Pro preset": "应用 PS5 Pro 预设",
+  "Restore previous settings": "恢复之前的设置",
+  "PS5 Pro preset applied. Restore brings back your previous settings.ini.": "已应用 PS5 Pro 预设。“恢复”可还原之前的 settings.ini。",
+  "Previous settings.ini restored.": "已恢复之前的 settings.ini。",
+  "Could not apply the PS5 Pro preset.": "无法应用 PS5 Pro 预设。",
+  "Could not restore the previous settings.": "无法恢复之前的设置。"
 } satisfies Record<string, string>

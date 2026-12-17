@@ -1516,5 +1516,16 @@ export default {
   "Open NVIDIA Profile Inspector and select the profile that contains vodka.exe.": "NVIDIA Profile Inspector'ı açın ve vodka.exe'yi içeren profili seçin.",
   "Find the setting DXR (ID 0x00DE429A) and note its current value so you can put it back later.": "DXR ayarını (ID 0x00DE429A) bulun ve daha sonra geri koyabilmek için geçerli değerini not edin.",
   "Set it to enabled (1) for that profile only and click Apply changes.": "Yalnızca o profil için \"enabled\" (1) olarak ayarlayın ve \"Apply changes\" düğmesine tıklayın.",
-  "Close VODKA completely, start it again and press Recheck all.": "VODKA'yı tamamen kapatın, yeniden başlatın ve \"Tümünü yeniden denetle\" düğmesine basın."
+  "Close VODKA completely, start it again and press Recheck all.": "VODKA'yı tamamen kapatın, yeniden başlatın ve \"Tümünü yeniden denetle\" düğmesine basın.",
+  "PS5 Pro preset": "PS5 Pro ön ayarı",
+  "High console-style detail aimed at 60 FPS with {0}: ultra BVH and vehicle textures, high global illumination, reflections, water and lighting, tuned shadows and volumetrics, and 150% draw distance. Made for GPUs with 12 GB of VRAM or more.": "{0} ile 60 FPS hedefleyen konsol tarzı yüksek ayrıntı: BVH ve araç dokuları ultra, küresel aydınlatma, yansımalar, su ve aydınlatma yüksek, ayarlanmış gölgeler ve hacimsel efektler, %150 çizim mesafesi. 12 GB veya daha fazla VRAM içeren GPU'lar için.",
+  "DLSS Quality, Ray Reconstruction and Reflex Boost, frame generation off": "DLSS Kalite, Ray Reconstruction ve Reflex Boost, kare oluşturma kapalı",
+  "FSR Quality, frame generation off": "FSR Kalite, kare oluşturma kapalı",
+  "Replaces your graphics settings and keeps window, HDR, overlay and controller choices. Restore brings back your exact previous settings.ini for this profile until you select another profile.": "Grafik ayarlarınızı değiştirir; pencere, HDR, katman ve kumanda seçimlerinizi korur. Geri Yükle, başka bir profil seçene kadar bu profilin önceki settings.ini dosyasını aynen geri getirir.",
+  "Apply PS5 Pro preset": "PS5 Pro ön ayarını uygula",
+  "Restore previous settings": "Önceki ayarları geri yükle",
+  "PS5 Pro preset applied. Restore brings back your previous settings.ini.": "PS5 Pro ön ayarı uygulandı. Geri Yükle önceki settings.ini dosyanızı geri getirir.",
+  "Previous settings.ini restored.": "Önceki settings.ini geri yüklendi.",
+  "Could not apply the PS5 Pro preset.": "PS5 Pro ön ayarı uygulanamadı.",
+  "Could not restore the previous settings.": "Önceki ayarlar geri yüklenemedi."
 } satisfies Record<string, string>

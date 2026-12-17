@@ -157,6 +157,13 @@ function isBusyProcess(): boolean {
   return state.starting || !!state.process?.active
 }
 
+// Profile edits and whole-file settings changes (the PS5 Pro preset) share
+// these guards. Kept here so settings pages can check them without a cycle.
+function profileEditBlocked(): boolean {
+  return state.editingProfile || isBusyProcess() || state.stopping || state.runtimeBusy || state.modsBusy ||
+    !!state.setupBusy || state.updateInstalling || !!state.boot.platform?.importPath
+}
+
 function settingValue(key: string): string {
   const pins = state.config?.linux?.pins
   return pins?.[key as keyof typeof pins] ?? state.pendingSettingWrites[key] ?? state.values[key] ?? 'default'
@@ -723,6 +730,7 @@ export {
   larpRootDir,
   launchChoiceLabel,
   pathIndicator,
+  profileEditBlocked,
   renderFieldByKey,
   renderLaunchFieldRow,
   renderPathSettingRow,
