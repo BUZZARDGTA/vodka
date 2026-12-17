@@ -1,6 +1,6 @@
 //! Independent observations of original, unstripped translations. The manifest
-//! framework is adapted from ka1qux / Clancy. No cache, device or replacements.
-use super::{lock, pool};
+//! framework is adapted from ka1qux / Clancy. No translation cache, device or replacements.
+use super::{Fingerprints, load_fingerprints, lock, pool, save_fingerprints};
 use crate::shader::{MAX_FILE, Source, sources};
 use anyhow::{Context, Result, ensure};
 use larp_shader::{
@@ -101,6 +101,8 @@ pub(crate) struct Metadata {
 pub(crate) struct Inventory {
     pub rows: Vec<Observation>,
     pub meta: Metadata,
+    // Never serialized into inventory facts or passed to the reversed child.
+    prior_validation: Fingerprints,
 }
 
 fn hex(full: [u8; 32]) -> String {
@@ -116,7 +118,40 @@ pub(crate) fn sidecar(path: &Path, suffix: &str) -> PathBuf {
     name.push(suffix);
     name.into()
 }
+fn validation_scope(validator_hash: &str) -> blake3::Hash {
+    let mut hash = blake3::Hasher::new();
+    hash.update(b"manifest-validation-v1");
+    hash.update(validator_hash.as_bytes());
+    hash.finalize()
+}
+
 impl Inventory {
+    // Only publish after the DLL recheck and independent child comparison.
+    // Count calls and hits per row, including duplicate outputs within a profile.
+    pub fn finish_validation(&mut self, path: Option<&Path>) -> Result<(usize, usize)> {
+        let mut prior = std::mem::take(&mut self.prior_validation);
+        let mut new = Vec::new();
+        let mut reused = 0;
+        for row in &self.rows {
+            if let Some(dxil) = row.dxil {
+                ensure!(row.validation == Validation::Pass, "unvalidated DXIL");
+                if prior.contains(&dxil) {
+                    reused += 1;
+                } else {
+                    new.push(dxil);
+                }
+            }
+        }
+        let count = new.len();
+        if let Some(path) = path {
+            let dll = &self.meta.facts["validator"];
+            ensure!(!dll.is_empty(), "missing validator fingerprint");
+            prior.extend(new);
+            save_fingerprints(path, validation_scope(dll), &prior)?;
+        }
+        Ok((count, reused))
+    }
+
     pub fn tsv(&self) -> String {
         let mut out = String::new();
         for r in &self.rows {
@@ -154,11 +189,24 @@ fn validate_copy(dxil: &[u8], validate: impl FnOnce(&mut [u8]) -> Result<(), Str
     validate(&mut dxil.to_vec())
 }
 
+fn validate_dxil(
+    prior: &Fingerprints,
+    digest: &[u8; 32],
+    dxil: &[u8],
+    validate: impl FnOnce(&mut [u8]) -> Result<(), String>,
+) -> Result<(), String> {
+    if prior.contains(digest) {
+        return Ok(());
+    }
+    validate_copy(dxil, validate)
+}
+
 fn observe(
     c: &[u8],
     full: [u8; 32],
     promoted_only: bool,
     validator: &mut Option<Validator>,
+    prior: &Fingerprints,
     details: &mut BTreeMap<String, String>,
 ) -> Vec<Observation> {
     let stage = emit::translation_stage(c).ok();
@@ -188,7 +236,8 @@ fn observe(
             };
             match shader {
                 Ok(shader) => {
-                    row.dxil = Some(*blake3::hash(&shader.dxil).as_bytes());
+                    let digest = *blake3::hash(&shader.dxil).as_bytes();
+                    row.dxil = Some(digest);
                     row.abi = Some(larp_gpu::shader_cache::abi_digest(&shader));
                     row.body = Some(larp_gpu::shader_cache::body_digest(&shader));
                     row.validation = match validator {
@@ -196,7 +245,7 @@ fn observe(
                         // ordinary unvalidated inventory's "off" marker unchanged.
                         None if promoted_only => Validation::Na,
                         None => Validation::Off,
-                        Some(v) => match validate_copy(&shader.dxil, |bytes| v.validate(bytes)) {
+                        Some(v) => match validate_dxil(prior, &digest, &shader.dxil, |bytes| v.validate(bytes)) {
                             Ok(()) => Validation::Pass,
                             Err(error) => {
                                 details.insert(format!("{}.{}", hex(full), form.name()), error);
@@ -222,7 +271,8 @@ fn file_hash(path: &Path) -> Result<String> {
 }
 
 #[derive(Clone, Copy)]
-pub(crate) struct CollectOptions {
+pub(crate) struct CollectOptions<'a> {
+    pub validated_cache: Option<&'a Path>,
     pub validate: bool,
     pub jobs: usize,
     pub promoted_only: bool,
@@ -230,11 +280,12 @@ pub(crate) struct CollectOptions {
 }
 
 pub(crate) fn collect(paths: &[PathBuf], validate: bool, jobs: usize) -> Result<Inventory> {
-    collect_with(paths, CollectOptions { validate, jobs, promoted_only: false, reverse: false })
+    collect_with(paths, CollectOptions { validate, jobs, promoted_only: false, reverse: false, validated_cache: None })
 }
 
 pub(crate) fn collect_with(paths: &[PathBuf], options: CollectOptions) -> Result<Inventory> {
-    let CollectOptions { validate, jobs, promoted_only, reverse } = options;
+    let CollectOptions { validate, jobs, promoted_only, reverse, validated_cache } = options;
+    ensure!(validated_cache.is_none() || (validate && promoted_only && !reverse), "invalid validation cache mode");
     ensure!(jobs > 0, "jobs must be positive");
     let (profile, vendor, device, wine) = FIXTURE.get().context("missing profile")?;
     let dll = validate
@@ -242,6 +293,9 @@ pub(crate) fn collect_with(paths: &[PathBuf], options: CollectOptions) -> Result
         .transpose()?;
     // Fingerprint before loading the validator. Refuse a changed DLL after measurement.
     let validator_hash = dll.as_deref().map(file_hash).transpose()?.unwrap_or_default();
+    let prior_validation = validated_cache
+        .map(|path| load_fingerprints(path, validation_scope(&validator_hash)))
+        .unwrap_or_default();
     let mut rows = Vec::new();
     let mut meta = Metadata::default();
     let counts = Mutex::new(BTreeMap::<[u8; 32], u64>::new());
@@ -305,7 +359,7 @@ pub(crate) fn collect_with(paths: &[PathBuf], options: CollectOptions) -> Result
                         }
                     }
                     let observed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                        observe(&c, full, promoted_only, &mut validator, &mut details)
+                        observe(&c, full, promoted_only, &mut validator, &prior_validation, &mut details)
                     }))
                     .map_err(|_| anyhow::anyhow!("translator panic for {}", hex(full)))?;
                     batch.extend(observed);
@@ -375,7 +429,7 @@ pub(crate) fn collect_with(paths: &[PathBuf], options: CollectOptions) -> Result
         "kills_elsewhere".into(),
         emit::kills_go_on_elsewhere().unwrap_or_default(),
     );
-    Ok(Inventory { rows, meta })
+    Ok(Inventory { rows, meta, prior_validation })
 }
 
 pub(crate) fn run(paths: Vec<PathBuf>, out: &Path, profile: &str, options: CollectOptions) -> Result<()> {
@@ -398,6 +452,52 @@ pub(crate) fn run(paths: Vec<PathBuf>, out: &Path, profile: &str, options: Colle
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn validation_reuse_requires_exact_dxil_and_validator_and_counts_actual_calls() {
+        let nonce = std::time::UNIX_EPOCH.elapsed().unwrap().as_nanos();
+        let path = std::env::temp_dir().join(format!("validated-{}-{nonce}.bin", std::process::id()));
+        let dxil = b"shader";
+        let digest = *blake3::hash(dxil).as_bytes();
+        let mut meta = Metadata::default();
+        meta.facts.insert("validator".into(), "dll-1".into());
+        let row = Observation {
+            full: [1; 32],
+            stage: Some(HwStage::Cs),
+            form: Form::Base,
+            status: Status::Ok,
+            dxil: Some(digest),
+            abi: None,
+            body: None,
+            validation: Validation::Pass,
+            live_fallback: false,
+        };
+        let mut inventory = Inventory { rows: vec![row], meta, prior_validation: Fingerprints::new() };
+        let finish = |i: &mut Inventory| i.finish_validation(Some(&path)).unwrap();
+        assert_eq!(finish(&mut inventory), (1, 0));
+        let prior = load_fingerprints(&path, validation_scope("dll-1"));
+        validate_dxil(&prior, &digest, dxil, |_| panic!("unexpected validator call")).unwrap();
+        let changed = b"shadeR";
+        let other = *blake3::hash(changed).as_bytes();
+        let reject = |_: &mut [u8]| Err(String::from("called"));
+        assert_eq!(validate_dxil(&prior, &other, changed, reject).unwrap_err(), "called");
+        let mismatch = load_fingerprints(&path, validation_scope("dll-2"));
+        assert_eq!(validate_dxil(&mismatch, &digest, dxil, reject).unwrap_err(), "called");
+
+        inventory.prior_validation = prior;
+        let mut second = inventory.rows[0].clone();
+        second.dxil = Some(other);
+        second.validation = Validation::Fail;
+        inventory.rows.push(second);
+        assert!(inventory.finish_validation(Some(&path)).is_err());
+        let prior = load_fingerprints(&path, validation_scope("dll-1"));
+        assert!(!prior.contains(&other));
+        inventory.prior_validation = prior;
+        inventory.rows[1].validation = Validation::Pass;
+        assert_eq!(finish(&mut inventory), (1, 1));
+        assert_eq!(load_fingerprints(&path, validation_scope("dll-1")), Fingerprints::from([digest, other]));
+        std::fs::remove_file(path).unwrap();
+    }
+
     #[test]
     fn pixel_has_four_forms() {
         assert_eq!(
@@ -422,7 +522,7 @@ mod tests {
     #[test]
     fn replacement_failure_cannot_be_hidden() {
         let mut details = BTreeMap::new();
-        let rows = observe(b"invalid", [1; 32], false, &mut None, &mut details);
+        let rows = observe(b"invalid", [1; 32], false, &mut None, &Fingerprints::new(), &mut details);
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].status, Status::NotDxbc);
         assert!(rows[0].body.is_none() && rows[0].abi.is_none() && rows[0].dxil.is_none());
@@ -452,7 +552,7 @@ mod tests {
     }
     #[test]
     fn invalid_arguments_precede_publication() {
-        let options = CollectOptions { validate: false, jobs: 0, promoted_only: false, reverse: false };
+        let options = CollectOptions { validate: false, jobs: 0, promoted_only: false, reverse: false, validated_cache: None };
         assert!(run(vec![], Path::new("unused"), "amd", options).is_err());
         assert!(publish("unknown").is_err());
         assert!(FIXTURE.get().is_none());

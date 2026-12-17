@@ -200,6 +200,8 @@ enum Command {
         jobs: Option<usize>,
         #[arg(long, hide = true)]
         worker: Option<String>,
+        #[arg(long, hide = true, requires = "worker")]
+        validated_cache: Option<PathBuf>,
     },
     /// Verify the embedded translation manifest and optionally compare a prior set.
     ShaderKey {
@@ -359,6 +361,7 @@ fn main() -> Result<()> {
         } => {
             if let (Some(out), Some(profile)) = (digests, profile) {
                 let options = translate::digests::CollectOptions {
+                    validated_cache: None,
                     validate,
                     jobs: jobs.unwrap_or_else(|| {
                         std::thread::available_parallelism().map_or(4, usize::from)
@@ -378,10 +381,17 @@ fn main() -> Result<()> {
             }
             translate::run(paths, validate, pipelines, list, jobs)
         }
-        Command::ShaderManifest { paths, out, check, jobs, worker } => {
+        Command::ShaderManifest { paths, out, check, jobs, worker, validated_cache } => {
             if let Some(profile) = worker {
                 anyhow::ensure!(check, "worker requires --check");
-                return shader_manifest::check_profile(&paths, &profile, jobs.unwrap_or(2), &out).map(|_| ());
+                return shader_manifest::check_profile(
+                    &paths,
+                    &profile,
+                    jobs.unwrap_or(2),
+                    &out,
+                    validated_cache.as_deref(),
+                )
+                .map(|_| ());
             }
             shader_manifest::run(paths, out, check, jobs)
         }

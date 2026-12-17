@@ -62,7 +62,13 @@ fn checked_equal(rows: &str, facts: &str, other: &str, other_facts: &str) -> Res
     Ok(())
 }
 
-pub(crate) fn check_profile(paths: &[PathBuf], profile: &str, jobs: usize, scratch: &Path) -> Result<Inventory> {
+pub(crate) fn check_profile(
+    paths: &[PathBuf],
+    profile: &str,
+    jobs: usize,
+    scratch: &Path,
+    validated_cache: Option<&Path>,
+) -> Result<Inventory> {
     release_environment()?;
     ensure!(jobs > 0 && !paths.is_empty(), "missing paths or zero jobs");
     digests::publish(profile)?;
@@ -74,10 +80,11 @@ pub(crate) fn check_profile(paths: &[PathBuf], profile: &str, jobs: usize, scrat
     let label = format!("[{index}/{}] {profile}", TranslationProfile::ALL.len());
     let start = Instant::now();
     eprintln!("{label}: pass 1/2 ({jobs} threads, validated)...");
-    let primary = digests::collect_with(
+    let mut primary = digests::collect_with(
         paths,
         CollectOptions {
             validate: true,
+            validated_cache,
             jobs,
             promoted_only: true,
             reverse: false,
@@ -122,7 +129,11 @@ pub(crate) fn check_profile(paths: &[PathBuf], profile: &str, jobs: usize, scrat
         sidecar(&out, ".settings"),
         format!("{}\n{}", key::SOURCES_DIGEST, settings.text()),
     )?;
-    eprintln!("{label}: done in {:.1}s", start.elapsed().as_secs_f64());
+    let (validated_new, validated_reused) = primary.finish_validation(validated_cache)?;
+    eprintln!(
+        "{label}: done in {:.1}s (validated {validated_new} new, {validated_reused} reused)",
+        start.elapsed().as_secs_f64()
+    );
     Ok(primary)
 }
 
@@ -256,6 +267,15 @@ pub(crate) fn run(paths: Vec<PathBuf>, out: PathBuf, check: bool, jobs: Option<u
     let paths = crate::default_paths(paths)?;
     let scratch = unique_directory(&std::env::temp_dir())?;
     eprintln!("checked inventories: {}", scratch.display());
+    // The checked inventories remain for inspection. Only this invocation's
+    // sequential workers share validation results, even if a worker fails.
+    struct SessionCache(PathBuf);
+    impl Drop for SessionCache {
+        fn drop(&mut self) {
+            let _ = fs::remove_file(&self.0);
+        }
+    }
+    let validated = SessionCache(scratch.join("validated-dxil.bin"));
     let mut header = format!("format {}\nsources {}\n", key::MANIFEST_FORMAT, key::SOURCES_DIGEST);
     let mut population = None;
     let mut files = Vec::new();
@@ -268,6 +288,8 @@ pub(crate) fn run(paths: Vec<PathBuf>, out: PathBuf, check: bool, jobs: Option<u
             .arg(jobs.to_string())
             .arg("--out")
             .arg(&scratch)
+            .arg("--validated-cache")
+            .arg(&validated.0)
             .arg("--")
             .args(&paths)
             .status()
@@ -484,6 +506,20 @@ mod tests {
         assert!(checked_equal("", facts, "", facts).is_err());
     }
     #[test]
+    fn validation_cache_flag_is_internal_to_profile_workers() {
+        use clap::Parser;
+        let parse = |extra: &[&str]| {
+            crate::Cli::try_parse_from(
+                ["vodka", "shader-manifest", "--check", "--out", "scratch", "--validated-cache", "file"]
+                    .into_iter()
+                    .chain(extra.iter().copied()),
+            )
+        };
+        assert!(parse(&[]).is_err());
+        assert!(parse(&["--worker", "amd"]).is_ok());
+    }
+
+    #[test]
     fn digests_deterministic_across_jobs() {
         const CHILD: &str = "TEST_INVENTORY_WORKER";
         if std::env::var_os(CHILD).is_none() {
@@ -522,7 +558,7 @@ mod tests {
         assert!(single.rows.iter().all(|r| r.validation == digests::Validation::Off));
 
         let promoted = |jobs, reverse| {
-            let options = CollectOptions { validate: false, jobs, promoted_only: true, reverse };
+            let options = CollectOptions { validate: false, jobs, promoted_only: true, reverse, validated_cache: None };
             digests::collect_with(std::slice::from_ref(&file), options).unwrap()
         };
         let forward = promoted(1, false);
