@@ -565,6 +565,7 @@ pub(crate) const BUDGET: u32 = 1 << 27;
 /// Each extra part costs an ExecuteIndirect and scratch even when empty.
 // Adapted from readmet3xt-lab/Beer-by-Foxhound 1f0317d (GPL-3.0-or-later).
 pub(crate) const SPLIT: u32 = 6;
+/// Per-axis limit shared by direct compute dispatches and indirect records.
 pub(crate) const PART: u32 = D3D12_CS_DISPATCH_MAX_THREAD_GROUPS_PER_DIMENSION;
 pub(crate) const PART_BYTES: u64 = size_of::<D3D12_DISPATCH_ARGUMENTS>() as u64;
 const SPLIT_BYTES: u64 = SPLIT as u64 * PART_BYTES;

@@ -1846,8 +1846,14 @@ pub(crate) const NONE_THERE: u32 = u32::MAX - 1;
 
 /// Frames between looks at the memory of textures that lack levels.
 const WATCH_FRAMES: u64 = 8;
-/// Textures looked at in one pass, at most.
-const WATCH_MOST: usize = 256;
+// Watch budget and staged mip invalidation adapted from larp-more-better
+// v0.6.1 A1 (GPL-3.0-or-later) via recompdev/tequila 49973e7 (GPL-3.0).
+const WATCH_BUDGET_US: u64 = 500;
+
+/// Take up to 256 for small backlogs, then half the backlog up to 1024.
+fn watch_batch(lacking: usize) -> usize {
+    lacking.min((lacking / 2).clamp(256, 1024))
+}
 
 /// A refill can rearm the same entry while a pass is checking its pages.
 /// The serial identifies the registry event, the generation the exact read.
@@ -1873,17 +1879,13 @@ impl Watches {
         self.entries.insert(address, Watch { serial, generation: self.generation });
     }
 
-    fn batch(&mut self) -> Vec<(u64, Watch)> {
+    fn batch(&self) -> Vec<(u64, Watch)> {
         use std::ops::Bound::{Excluded, Unbounded};
-        let batch: Vec<_> = self.entries.range((Excluded(self.after), Unbounded))
+        self.entries.range((Excluded(self.after), Unbounded))
             .chain(self.entries.range(..=self.after))
-            .take(WATCH_MOST)
+            .take(watch_batch(self.entries.len()))
             .map(|(&address, &watch)| (address, watch))
-            .collect();
-        if let Some(&(last, _)) = batch.last() {
-            self.after = last;
-        }
-        batch
+            .collect()
     }
 
     fn finish(&mut self, address: u64, watch: Watch) {
@@ -1906,6 +1908,11 @@ static FILLED: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 
 fn lacking() -> std::sync::MutexGuard<'static, Watches> {
     LACKING.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Only a change in the visible first level invalidates staged views.
+fn placed_mip_changed(held: u32, before: u32, now: u32, end: u32) -> bool {
+    shown_from_levels(held, before, end) != shown_from_levels(held, now, end)
 }
 
 /// After `late`'s read ([`read_late`]), whose texture noted `before` as its
@@ -1939,11 +1946,11 @@ fn filled_read(late: &Late, before: u32) {
             );
         }
     }
-    if shown_from_levels(held, before, end) == shown_from_levels(held, now, end) {
+    if !placed_mip_changed(held, before, now, end) {
         return;
     }
     let slots = slots_showing_batch(&[late.address]);
-    crate::descriptor::stage::left(late.address, late.address + 1);
+    crate::descriptor::stage::placed_mip_changed(late.address);
     FILLED[1].fetch_add(slots.len() as u64, Relaxed);
     with_queue(|q| q.remakes.extend(slots));
 }
@@ -1951,6 +1958,24 @@ fn filled_read(late: &Late, before: u32) {
 /// Do not touch title memory for a texture the next drain already reads.
 fn retry_needed(present: u32, queued: u32, complete: impl FnOnce() -> u32) -> bool {
     present != NEVER_READ && queued == 0 && complete() < present
+}
+
+/// Return only the last inspected address. Sample time every 16 cheap
+/// checks and immediately after a retry attempt, which takes the event lock.
+fn scan_watches(
+    batch: Vec<(u64, Watch)>,
+    elapsed: impl Fn() -> std::time::Duration,
+    mut inspect: impl FnMut(u64, Watch) -> bool,
+) -> Option<u64> {
+    let mut last = None;
+    for (i, (address, watch)) in batch.into_iter().enumerate() {
+        let retried = inspect(address, watch);
+        last = Some(address);
+        if (retried || (i + 1) % 16 == 0) && elapsed() >= std::time::Duration::from_micros(WATCH_BUDGET_US) {
+            break;
+        }
+    }
+    last
 }
 
 /// Every [`WATCH_FRAMES`] frames (at a drain): the entries whose last read
@@ -1964,8 +1989,12 @@ fn filled_watch() {
         return;
     }
     let addresses = lacking().batch();
+    if addresses.is_empty() {
+        return;
+    }
     let mut done = Vec::new();
-    for (address, watch) in addresses {
+    let began = std::time::Instant::now();
+    let last = scan_watches(addresses, || began.elapsed(), |address, watch| {
         let mut keep_watch = false;
         let Some((shape, hosted)) = with_registry(|r| match r.entries.get(&address) {
             Some(e) if e.serial == watch.serial => Some((e.shape.clone(), e.hosted.clone())),
@@ -1985,15 +2014,15 @@ fn filled_watch() {
             if !keep_watch {
                 done.push((address, watch));
             }
-            continue;
+            return false;
         };
         let present = hosted.present.load(Relaxed);
         if present == shape.held {
             done.push((address, watch));
-            continue;
+            return false;
         }
         if !retry_needed(present, hosted.queued.load(Relaxed), || complete_from(address, &shape)) {
-            continue;
+            return false;
         }
         let _one = EVENT.lock().unwrap_or_else(|e| e.into_inner());
         with_registry(|r| {
@@ -2009,9 +2038,11 @@ fn filled_watch() {
             let shards = texture_shards();
             with_queue(|q| q.enqueue(late, frame, shards));
         });
-    }
-    if !done.is_empty() {
+        true
+    });
+    if let Some(last) = last {
         let mut l = lacking();
+        l.after = last;
         for (address, watch) in done {
             l.finish(address, watch);
         }
@@ -2269,7 +2300,7 @@ fn told(address: u64) {
     if crate::mips::is_handle(address) {
         crate::descriptor::stage::mips_changed(&[address]);
     } else {
-        crate::descriptor::stage::changed(address, address + 1);
+        crate::descriptor::stage::placed_texture_changed(address);
     }
 }
 
@@ -3037,15 +3068,46 @@ pub(crate) fn due() -> Vec<u64> {
     due
 }
 
-/// Slots that show a texture whose memory the title released: the
-/// submission whose lists were the last sent when the drain heard of it,
-/// the frame then, the slot and the texture.
-static LINGER: Mutex<Vec<(u64, u64, u64, Arc<Hosted>)>> = Mutex::new(Vec::new());
+// Two-phase linger adapted from recompdev/tequila 49973e7 (W5A, GPL-3.0).
+/// A slot that shows a texture whose memory the title released.
+struct Lingering {
+    /// The submission whose lists were the last sent when the drain heard
+    /// of it.
+    number: u64,
+    /// The frame then.
+    since: u64,
+    /// The submission after the last started once [`linger_frames`] frames
+    /// had gone by and nothing was queued ahead
+    /// (`crate::slotfree::may_stamp`); 0 until then.
+    stamp: u64,
+    handle: u64,
+    hosted: Arc<Hosted>,
+}
+
+impl Lingering {
+    /// Wait for the frame window, then fence the next ordered submission.
+    /// The original drain number is a lower bound even if started lags it.
+    fn step(&mut self, frame: u64, started: u64, finished: u64, wait: u64, can_stamp: bool) -> bool {
+        if self.stamp == 0 {
+            if can_stamp && self.since.saturating_add(wait) <= frame {
+                self.stamp = started.saturating_add(1).max(self.number);
+            }
+            return false;
+        }
+        self.stamp <= finished
+    }
+}
+
+static LINGER: Mutex<Vec<Lingering>> = Mutex::new(Vec::new());
 static LINGERING: AtomicU64 = AtomicU64::new(0);
 
-/// Frames a slot keeps a released texture: the title's own wait between a
-/// range's last view and its free (`g_frame_render_counter + 2`).
-const LINGER_FRAMES: u64 = 2;
+fn linger_frames_for(buffers: u64) -> u64 {
+    buffers.max(3)
+}
+
+fn linger_frames() -> u64 {
+    linger_frames_for(crate::slotfree::swap_buffers())
+}
 
 /// The slot at `handle` shows `hosted`, whose memory the title released
 /// (the drain ahead of submission `number`, `Host::texture_drain`). The
@@ -3055,11 +3117,18 @@ const LINGER_FRAMES: u64 = 2;
 /// copy): until it is made from a record ([`hold`] takes the released
 /// texture for what the slot shows, and a record of the same texture is
 /// held on it until its copy runs before every reader), or else until
-/// submission `number` and every one before it have finished and
-/// [`LINGER_FRAMES`] frames have gone by ([`lingered`]).
+/// [`linger_frames`] frames have gone by, nothing is queued ahead, and the
+/// submission after the last started then (and so submission `number`) and
+/// every one before it have finished ([`lingered`], [`Lingering::step`]).
 pub(crate) fn linger(handle: u64, hosted: Arc<Hosted>, number: u64) {
     add(LINGER_BEGUN, 1);
-    LINGER.lock().unwrap_or_else(|e| e.into_inner()).push((number, crate::frame::current(), handle, hosted));
+    LINGER.lock().unwrap_or_else(|e| e.into_inner()).push(Lingering {
+        number,
+        since: crate::frame::current(),
+        stamp: 0,
+        handle,
+        hosted,
+    });
     LINGERING.fetch_add(1, Relaxed);
 }
 
@@ -3075,6 +3144,9 @@ pub(crate) fn lingered(finished: u64) -> Vec<(u64, Arc<Hosted>)> {
         return Vec::new();
     }
     let frame = crate::frame::current();
+    let can_stamp = crate::slotfree::may_stamp();
+    let started = crate::host::started();
+    let wait = linger_frames();
     let holding = (HOLDING.load(Relaxed) > 0).then(held);
     let mut over = Vec::new();
     {
@@ -3084,13 +3156,12 @@ pub(crate) fn lingered(finished: u64) -> Vec<(u64, Arc<Hosted>)> {
         let freed_held = |handle: &u64| freed_holding.as_ref().is_some_and(|f| f.contains_key(handle));
         let mut i = 0;
         while i < all.len() {
-            let (number, since, handle, _) = &all[i];
-            if *number <= finished
-                && since + LINGER_FRAMES <= frame
-                && !holding.as_ref().is_some_and(|h| h.contains_key(handle))
-                && !freed_held(handle)
+            let one = &mut all[i];
+            if one.step(frame, started, finished, wait, can_stamp)
+                && !holding.as_ref().is_some_and(|h| h.contains_key(&one.handle))
+                && !freed_held(&one.handle)
             {
-                let (_, _, handle, hosted) = all.swap_remove(i);
+                let Lingering { handle, hosted, .. } = all.swap_remove(i);
                 over.push((handle, hosted));
             } else {
                 i += 1;
@@ -6780,9 +6851,125 @@ mod slots_showing_batch_tests {
 }
 
 #[cfg(test)]
+mod linger_tests {
+    use super::*;
+
+    fn lingering(number: u64, since: u64) -> Lingering {
+        Lingering {
+            number,
+            since,
+            stamp: 0,
+            handle: 0x1000,
+            hosted: Arc::new(Hosted::described(Default::default(), [0; 14], MIP_HANDLE)),
+        }
+    }
+
+    #[test]
+    fn linger_waits_for_the_swap_chain_buffers() {
+        assert_eq!(linger_frames_for(2), 3);
+        assert_eq!(linger_frames_for(3), 3, "triple buffering lingers three frames");
+        assert_eq!(linger_frames_for(4), 4);
+    }
+
+    /// W5A: the linger stamps only once its frames are by and nothing is
+    /// queued ahead, with the submission after the last started, and is
+    /// over only once that one has finished: never in the call that stamps.
+    #[test]
+    fn linger_is_two_phase_and_waits_for_queued_submissions() {
+        let wait = linger_frames_for(3);
+        let mut one = lingering(5, 10);
+        // Frames not by yet, on a quick card: not stamped, not over.
+        for frame in 10..10 + wait {
+            assert!(!one.step(frame, 50, 50, wait, true));
+            assert_eq!(one.stamp, 0);
+        }
+        // Submit-ahead busy (submissions queued, not counted): no stamp,
+        // however long, however far `number` has finished.
+        for frame in 10 + wait..30 {
+            assert!(!one.step(frame, 50, 50, wait, false));
+            assert_eq!(one.stamp, 0);
+        }
+        // The stamp is past everything started: not over in its own call.
+        assert!(!one.step(30, 50, 50, wait, true));
+        assert_eq!(one.stamp, 51);
+        // A later stamp never replaces it.
+        assert!(!one.step(31, 60, 50, wait, true));
+        assert_eq!(one.stamp, 51);
+        assert!(one.step(31, 60, 51, wait, false), "over once 51 has finished, stamping allowed or not");
+    }
+
+    #[test]
+    fn linger_stamp_never_precedes_its_submission() {
+        // Heard of at the drain ahead of submission 9, while `started` still
+        // reads 7: the stamp is 9 at least.
+        let mut one = lingering(9, 0);
+        assert!(!one.step(10, 7, 8, 3, true));
+        assert_eq!(one.stamp, 9);
+        assert!(one.step(10, 9, 9, 3, true));
+    }
+
+    #[test]
+    fn linger_stamps_on_the_third_frame_and_waits_for_completion() {
+        let mut one = lingering(6, 10);
+        let wait = linger_frames_for(2);
+        assert!(!one.step(12, 8, 8, wait, true));
+        assert_eq!(one.stamp, 0);
+        assert!(!one.step(13, 8, 8, wait, true));
+        assert_eq!(one.stamp, 9);
+        assert!(one.step(13, 9, 9, wait, false));
+    }
+}
+
+#[cfg(test)]
 mod filled_tests {
     use super::shown_from_levels;
-    use super::{NEVER_READ, NONE_THERE, WATCH_MOST, Watches, first_complete, make_shape, retry_needed};
+    use super::{NEVER_READ, NONE_THERE, Watches, first_complete, make_shape, placed_mip_changed, retry_needed, scan_watches, watch_batch};
+    use std::time::Duration;
+
+    #[test]
+    fn adaptive_batch_tracks_backlog_and_caps_work() {
+        for (n, want) in [(0, 0), (100, 100), (257, 256), (512, 256), (513, 256), (514, 257),
+                          (1000, 500), (2048, 1024), (usize::MAX, 1024)] {
+            assert_eq!(watch_batch(n), want);
+        }
+    }
+
+    #[test]
+    fn watch_budget_resumes_at_first_uninspected_address_even_across_wrap() {
+        let mut w = Watches::new();
+        for i in 1..=1000 {
+            w.arm(i, i);
+        }
+        w.after = 990;
+        let batch = w.batch();
+        assert_eq!(batch.len(), 500);
+        assert_eq!(w.after, 990);
+        let mut inspected = Vec::new();
+        w.after = scan_watches(batch, || Duration::from_micros(500), |address, _| {
+            inspected.push(address);
+            false
+        }).unwrap();
+        assert_eq!(inspected.len(), 16);
+        assert_eq!(w.after, 6);
+        assert_eq!(w.batch()[0].0, 7);
+        // A retry checks the clock immediately, without waiting for 16.
+        w.after = scan_watches(w.batch(), || Duration::from_micros(500), |address, _| address == 8).unwrap();
+        assert_eq!(w.after, 8);
+        assert_eq!(w.batch()[0].0, 9);
+        // One microsecond below the budget allows the whole batch.
+        assert_eq!(scan_watches(w.batch(), || Duration::from_micros(499), |_, _| true), Some(508));
+    }
+
+    #[test]
+    fn placed_mip_change_tracks_only_the_visible_first_level() {
+        assert!(placed_mip_changed(2, 5, 3, 7));
+        assert!(placed_mip_changed(2, 3, 2, 7));
+        assert!(placed_mip_changed(2, NEVER_READ, 4, 7));
+        assert!(!placed_mip_changed(2, 3, 3, 7));
+        assert!(!placed_mip_changed(2, 1, 2, 7));
+        assert!(!placed_mip_changed(2, NEVER_READ, NONE_THERE, 7));
+        assert!(!placed_mip_changed(2, NONE_THERE, 7, 7));
+    }
 
     #[test]
     fn every_permanent_watch_including_late_tail_is_polled_within_one_rotation() {
@@ -6794,7 +6981,7 @@ mod filled_tests {
         assert_eq!(present, 1);
         assert!(!retry_needed(NEVER_READ, 0, || unreachable!()));
         assert!(!retry_needed(present, 1, || unreachable!()));
-        for n in [257usize, 513] {
+        for n in [257usize, 513, 1000, 2049] {
             let mut watches = Watches::new();
             for i in 1..=n as u64 {
                 watches.arm(i, i);
@@ -6802,11 +6989,12 @@ mod filled_tests {
             for late in [false, true] {
                 let mut seen = std::collections::BTreeSet::new();
                 let mut retries = Vec::new();
-                for _ in 0..n.div_ceil(WATCH_MOST) {
+                for _ in 0..n.div_ceil(watch_batch(n)) {
                     let batch = watches.batch();
                     let unique: std::collections::BTreeSet<_> = batch.iter().map(|p| p.0).collect();
-                    assert_eq!((unique.len(), batch.len()), (WATCH_MOST, WATCH_MOST));
+                    assert_eq!((unique.len(), batch.len()), (watch_batch(n), watch_batch(n)));
                     for (address, _) in batch {
+                        watches.after = address;
                         seen.insert(address);
                         let bytes = if late && address == n as u64 { shape.layout.size } else { coarse };
                         if retry_needed(present, 0, || first_complete(&shape, |at, len| at + len <= bytes)) {

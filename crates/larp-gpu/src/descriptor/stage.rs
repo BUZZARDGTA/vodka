@@ -693,14 +693,18 @@ impl Drop for Live {
     }
 }
 
-/// Changes of the host copies buffer views find by address: a count, and
-/// the last [`LOG`] of them as (count after it, start, end).
+/// Changes to buffer copies and placed textures by address. The last
+/// [`LOG`] changes are kept as (count after it, start, end).
 static SEQ: AtomicU64 = AtomicU64::new(0);
 static CHANGES: Mutex<VecDeque<(u64, u64, u64)>> = Mutex::new(VecDeque::new());
 
+/// Buffer-only readers need no cache-line traffic from texture streaming.
+/// Adapted from recompdev/tequila 49973e7 (GPL-3.0), larp-more-better
+/// v0.6.1 B7 (GPL-3.0-or-later).
+static BUFFER_SEQ: Apart<AtomicU64> = Apart(AtomicU64::new(0));
+
 /// Mip handles are names with bit 62 set, never buffer addresses. Keep
-/// their exchanges out of the buffer history: a change of SEQ also drops
-/// draw's buffer memo and forces vertex and index buffers to be rebound.
+/// their exchanges out of the shared address history.
 /// These stripes protect only views being made. A collision can cause a
 /// concurrent making to be retried, never clear a published unrelated view.
 static MIP_VERSIONS: [AtomicU64; 1 << 14] = [const { AtomicU64::new(0) }; 1 << 14];
@@ -780,11 +784,33 @@ fn mark_met(kept: &Kept) {
 /// the copies' table locked: it takes no lock a making holds while it
 /// finds a copy.
 pub(crate) fn changed(start: u64, end: u64) {
+    invalidate(start, end, true);
+}
+
+/// A texture registry or object lookup changed without replacing any buffer.
+pub(crate) fn placed_texture_changed(address: u64) {
+    invalidate(address, address.saturating_add(1), false);
+}
+
+/// A new first populated mip invalidates both ranged SRVs and the named
+/// entries carried by placed records. Adapted from recompdev/tequila 49973e7
+/// (GPL-3.0), larp-more-better v0.6.1 A1 (GPL-3.0-or-later).
+pub(crate) fn placed_mip_changed(address: u64) {
+    placed_texture_changed(address);
+    left(address, address.saturating_add(1));
+}
+
+fn invalidate(start: u64, end: u64, buffer: bool) {
     if end <= start {
         return;
     }
     {
         let mut log = CHANGES.lock().unwrap_or_else(|e| e.into_inner());
+        // A bind that has seen the new shared stamp must also see the
+        // corresponding buffer invalidation when it samples buffer_seq.
+        if buffer {
+            BUFFER_SEQ.fetch_add(1, SeqCst);
+        }
         // Under the lock: the log's counts are in order. (After the change
         // itself: a making that began after this count saw the change.)
         let seq = SEQ.fetch_add(1, SeqCst) + 1;
@@ -889,11 +915,21 @@ pub(crate) fn moved() -> u64 {
     MOVED.load(Acquire)
 }
 
-/// The count of changes told ([`changed`]): an answer of `crate::shadow`'s
-/// `find` taken while it was this count is what `find` gives while it still
-/// is.
+/// Shared stamp for staged views and cursors into [`changes_in`].
 pub(crate) fn seq() -> u64 {
     SEQ.load(SeqCst)
+}
+
+/// Only for caches of buffer copies. This count cannot index [`changes_in`].
+/// LARP_BUFFER_SEQ_ISOLATE=0 restores invalidation on all address changes.
+#[inline]
+pub(crate) fn buffer_seq() -> u64 {
+    static ISOLATE: OnceLock<bool> = OnceLock::new();
+    if *ISOLATE.get_or_init(|| crate::draw::opt_flag("LARP_BUFFER_SEQ_ISOLATE")) {
+        BUFFER_SEQ.load(SeqCst)
+    } else {
+        seq()
+    }
 }
 
 /// The changes told with counts in `(after, upto]` as (start, end); `None`
@@ -3250,6 +3286,77 @@ pub(super) mod tests {
     use super::*;
 
     #[test]
+    fn buffer_seq_ignores_texture_changes_by_default() {
+        if run_isolated_with("descriptor::stage::tests::buffer_seq_ignores_texture_changes_by_default", |cmd| {
+            cmd.env_remove("LARP_BUFFER_SEQ_ISOLATE");
+        }) {
+            return;
+        }
+        let addr = 0x20000;
+        let (start, buffers) = (seq(), buffer_seq());
+        placed_texture_changed(addr);
+        placed_mip_changed(addr);
+        assert_eq!(buffer_seq(), buffers);
+        assert_eq!(seq(), start + 2);
+        assert_eq!(changes_in(start, seq()), Some(vec![(addr, addr + 1); 2]));
+        changed(addr, addr);
+        assert_eq!((seq(), buffer_seq()), (start + 2, buffers));
+        // Even a one-byte change can replace a buffer.
+        changed(addr, addr + 1);
+        assert_eq!((seq(), buffer_seq()), (start + 3, buffers + 1));
+        assert!(met_since(start + 2, (addr, addr + 1)));
+    }
+
+    #[test]
+    fn buffer_seq_rollback_uses_shared_history() {
+        if run_isolated_with("descriptor::stage::tests::buffer_seq_rollback_uses_shared_history", |cmd| {
+            cmd.env("LARP_BUFFER_SEQ_ISOLATE", "0");
+        }) {
+            return;
+        }
+        let start = buffer_seq();
+        placed_texture_changed(0x20000);
+        assert_eq!(buffer_seq(), start + 1);
+        placed_mip_changed(0x20000);
+        assert_eq!(buffer_seq(), start + 2);
+        changed(0x30000, 0x31000);
+        assert_eq!(buffer_seq(), start + 3);
+        assert_eq!(buffer_seq(), seq());
+    }
+
+    #[test]
+    fn placed_mip_changed_revokes_ranged_and_named_srvs() {
+        if run_isolated("descriptor::stage::tests::placed_mip_changed_revokes_ranged_and_named_srvs") {
+            return;
+        }
+        let addr = 0x20000;
+        let key = 0x5a5a_0000_0000_0001;
+        let (index, generation) = named(key, addr).unwrap();
+        let entry = PLACED_TABLE.made(index).unwrap();
+        let record = Record { i: 11, generation: 5, carried: [0; 5] };
+        let ranged = TABLE.entry(record.i).unwrap();
+        {
+            let _held = ranged.kept.lock().unwrap();
+            let slot = u64::from(record.generation | TEXTURE) << 32 | 42;
+            ranged.publish(std::ptr::null_mut(), 5 << 32 | 11, 0, slot);
+            RANGED.lock().unwrap().get_or_insert_with(Ranged::default)
+                .insert(record.i, record.generation, addr, addr + 64);
+        }
+        assert!(quick(&record).unwrap().texture);
+        assert_eq!(quick_meta(&record).is_some(), quick_meta_enabled());
+        let before = moved();
+        let stamp = seq();
+        placed_mip_changed(addr);
+        assert!(quick(&record).is_none());
+        assert!(quick_meta(&record).is_none());
+        assert!(moved() > before);
+        assert!(met_since(stamp, (addr, addr + 1)));
+        assert!(!met_since(stamp, (addr + 1, addr + 64)));
+        assert_ne!(entry.generation.load(Acquire), generation);
+        assert!(!NAMED.lock().unwrap().as_ref().unwrap().by_record.contains_key(&key));
+    }
+
+    #[test]
     fn quick_meta_preserves_all_shape_and_shift_bits_and_rejects_null_reasons() {
         if run_isolated("descriptor::stage::tests::quick_meta_preserves_all_shape_and_shift_bits_and_rejects_null_reasons") {
             return;
@@ -4043,6 +4150,10 @@ pub(super) mod tests {
 
     // Production table, range index, staging heap and list order are process globals.
     pub(in crate::descriptor) fn run_isolated(test: &str) -> bool {
+        run_isolated_with(test, |_| {})
+    }
+
+    fn run_isolated_with(test: &str, configure: impl FnOnce(&mut std::process::Command)) -> bool {
         const CHILD: &str = "TEST_LARP_STAGE_ISOLATED";
         if std::env::var_os(CHILD).is_none() {
             use std::io::Read;
@@ -4057,7 +4168,9 @@ pub(super) mod tests {
                 })
             }
 
-            let mut child = Command::new(std::env::current_exe().unwrap())
+            let mut cmd = Command::new(std::env::current_exe().unwrap());
+            configure(&mut cmd);
+            let mut child = cmd
                 .args(["--exact", test])
                 .env(CHILD, "1")
                 .env("LARP_ENTRY_BUSY_DIRECT", "1")

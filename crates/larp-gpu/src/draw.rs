@@ -755,7 +755,7 @@ pub(crate) struct State {
     noted_pipelines: crate::host::FastSet<usize>,
     /// Buffered free-threaded `IUnknown` holds flushed via `HostList::keep_batch`.
     kept_unk: Vec<KeptUnk>,
-    /// Recording, title refresh epoch and descriptor stage sequence.
+    /// Recording, title refresh epoch and buffer sequence.
     cbv_cache_key: (u64, u64, u64),
     cbv_epoch: u64,
     cbv_gpu_cache: crate::host::FastMap<(u64, u32), CachedCbv>,
@@ -763,7 +763,7 @@ pub(crate) struct State {
     const_raw_srv: crate::host::FastMap<(usize, u64, u32), u32>,
     /// Heap, resource, byte offset, raw length and whether a CPU shadow was written.
     table_const_raw_srv: crate::host::FastMap<(usize, usize, u64, u64, bool), u32>,
-    /// `(HostList::id, refresh_epoch, stage::seq, objects_emptied)` for which
+    /// `(HostList::id, refresh_epoch, stage::buffer_seq, objects_emptied)` for which
     /// `srv_gpu_cache` holds resolved 16-byte-aligned `(gpu_va, bias)` pairs for
     /// promoted static constant-offset table buffer SRVs keyed by `(i, generation, max_bytes)`.
     srv_cache_key: (u64, u64, u64, u64),
@@ -771,7 +771,7 @@ pub(crate) struct State {
     /// Per-list cache of CPU-padded scratch GPU VAs for truncated fed-heap
     /// promoted SRVs keyed by `(title_addr, view_len, max_bytes)`.
     fed_srv_pad_cache: crate::host::FastMap<(u64, u32, u32), u64>,
-    /// `(HostList::id, refresh_epoch, indirect_epoch, stage::seq, objects_emptied)`
+    /// `(HostList::id, refresh_epoch, indirect_epoch, stage::buffer_seq, objects_emptied)`
     /// scoping `srv_pad_gpu_cache` and `fed_pad_gpu_cache`. Invalidated whenever
     /// any barrier, dispatch, copy, clear, or UAV-writing draw runs on the list,
     /// so consecutive draws inside the same render pass reuse the GPU-padded
@@ -913,7 +913,7 @@ const MEMO_RANGES: usize = 16;
 /// The host copies `crate::shadow::find` gave a list's draws, by span
 /// ([`Memo::range_bounds`]/[`Memo::range_shadows`]) and by exact `(address, length)`
 /// ([`Memo::slots`]); bytes of the fed heap are answered ahead of both ([`Memo::find_ref`]).
-/// An answer stands while no change was told (`crate::descriptor::stage::seq`:
+/// An answer stands while no buffer change was told (`crate::descriptor::stage::buffer_seq`:
 /// every change of what `find` answers for an address is told, `crate::shadow`),
 /// in the frame it was given in. Emptied when the count moves or the frame
 /// changes (at the next ask), and when the list's tables are done or its state
@@ -962,7 +962,7 @@ impl Memo {
             #[cfg(feature = "diagnostics")]
             {
                 drawstat::add(drawstat::RESOLVED_FED, 1);
-                let stamp = crate::descriptor::stage::seq();
+                let stamp = crate::descriptor::stage::buffer_seq();
                 let fresh = crate::shadow::find(address, len);
                 resolved_check::compare(
                     asker.words(),
@@ -981,7 +981,7 @@ impl Memo {
             return Ok(None);
         };
         // Before the find: a change it does not see moves the count after.
-        let seq = crate::descriptor::stage::seq();
+        let seq = crate::descriptor::stage::buffer_seq();
         let frame = crate::frame::current();
         if seq != self.seq || frame != self.frame {
             self.clear();
@@ -1132,7 +1132,11 @@ mod resolved_check {
         // kept answer may be one a change on another thread replaced
         // meanwhile. None: a change of the answer was not told (the
         // premise of the kept answers).
-        let now = crate::descriptor::stage::seq();
+        let now = if range.is_some() {
+            crate::descriptor::stage::seq()
+        } else {
+            crate::descriptor::stage::buffer_seq()
+        };
         let told = match range {
             Some(range) => crate::descriptor::stage::met_since(stamp, range),
             None => now != stamp,
@@ -6507,7 +6511,7 @@ impl State {
     fn input_buffers(&mut self, list: &HostList, slots: u32, indexed: bool) -> bool {
         let l = &list.list;
         // Before the finds: a change they do not see moves the count after.
-        let at = (list.refresh_key(), crate::descriptor::stage::seq(), crate::frame::current());
+        let at = (list.refresh_key(), crate::descriptor::stage::buffer_seq(), crate::frame::current());
         let vertex_key = (at.0, at.1, at.2, slots);
         let index_key = (at.0, at.1, at.2, 0);
         let vertex_stands = self.input_vertex == Some(vertex_key);
@@ -6806,11 +6810,15 @@ impl State {
             let refresh_key = list.refresh_key();
             let indirect_epoch = sent_epochs.1;
             let stage_seq = crate::descriptor::stage::seq();
+            // Mixed tables and promoted stages still depend on texture changes.
+            // Only buffer addresses use the isolated stamp (recompdev/tequila
+            // 49973e7, GPL-3.0, larp-more-better v0.6.1 B7, GPL-3.0-or-later).
+            let buffer_seq = crate::descriptor::stage::buffer_seq();
             self.seen.refreshes_now(list);
             self.seen.textures_now(list);
             self.seen.objects_now();
             if any_promoted_srvs {
-                self.prepare_srv_cache(refresh_key, indirect_epoch, stage_seq);
+                self.prepare_srv_cache(refresh_key, indirect_epoch, buffer_seq);
             }
             if let Some((_, _, heap_key, Some(_), list_id, live_serial)) = list_ctx {
                 self.staged_memo.sync(StagedScope {
@@ -6822,7 +6830,7 @@ impl State {
                     published: crate::descriptor::stage::published(),
                 });
             }
-            self.prepare_cbv_cache(refresh_key, indirect_epoch, stage_seq);
+            self.prepare_cbv_cache(refresh_key, indirect_epoch, buffer_seq);
             Some((refresh_key, indirect_epoch, stage_seq))
         } else {
             None
@@ -8036,10 +8044,14 @@ impl State {
         }
         self.observe_rr_dispatch(p);
         let asked = [x, y, z];
-        let [x, y, z] = if threads { groups_of(p, asked) } else { asked };
+        let groups = if threads { groups_of(p, asked) } else { asked };
+        let ([x, y, z], clamped) = clamp_direct_dispatch(groups, p.group_base.is_some());
+        if clamped {
+            warn_clamped_dispatch(self.pipeline, groups, [x, y, z]);
+        }
         #[cfg(feature = "diagnostics")]
         if threads {
-            let all = |n: [u32; 3]| n.iter().map(|n| u64::from(*n)).product();
+            let all = |n: [u32; 3]| n.into_iter().map(u64::from).fold(1, u64::saturating_mul);
             crate::list::note_dispatch_x(all(asked), all([x, y, z]));
         }
         #[cfg(feature = "diagnostics")]
@@ -8067,11 +8079,9 @@ impl State {
                 // SAFETY: an open list with everything set; the parameter
                 // and dword are the pipeline's.
                 unsafe {
-                    let mut base = 0;
-                    while base < x {
+                    for (base, count) in direct_dispatch_parts(x) {
                         list.list.SetComputeRoot32BitConstant(param, base, dword);
-                        list.list.Dispatch((x - base).min(crate::indirect::PART), y, z);
-                        base += crate::indirect::PART;
+                        list.list.Dispatch(count, y, z);
                     }
                     list.list.SetComputeRoot32BitConstant(param, 0, dword);
                 }
@@ -9543,7 +9553,7 @@ impl State {
                     return Ok(zeros(PromotedNull::Described));
                 }
                 if u64::from(size) >= need {
-                    self.prepare_cbv_cache(list.refresh_key(), list.indirect_epoch(), crate::descriptor::stage::seq());
+                    self.prepare_cbv_cache(list.refresh_key(), list.indirect_epoch(), crate::descriptor::stage::buffer_seq());
                     inc_promoted_srv(7);
                     return Ok((self.promoted_cbv_gpu_tracked(list, compute, table_slot, entry, steady_out)?, 0));
                 }
@@ -10138,7 +10148,7 @@ impl State {
                     inc_promoted_table_srv(if made { 3 } else { 9 });
                     return Some((slot, 0));
                 }
-                self.prepare_cbv_cache(list.refresh_key(), list.indirect_epoch(), stage::seq());
+                self.prepare_cbv_cache(list.refresh_key(), list.indirect_epoch(), stage::buffer_seq());
                 let key = (heap_key, address, size);
                 if let Some(&slot) = self.const_raw_srv.get(&key) {
                     inc_promoted_table_srv(9);
@@ -12797,6 +12807,54 @@ impl State {
     }
 }
 
+/// Only pipelines with a group-base constant can recover the excess X
+/// groups. Other oversized axes lose their tails to keep Dispatch legal.
+/// Adapted from recompdev/tequila 49973e7 (GPL-3.0), larp-more-better
+/// v0.6.1 #100 (GPL-3.0-or-later).
+fn clamp_direct_dispatch(groups: [u32; 3], has_group_base: bool) -> ([u32; 3], bool) {
+    let limit = crate::indirect::PART;
+    let [x, y, z] = groups;
+    let out = [if has_group_base { x } else { x.min(limit) }, y.min(limit), z.min(limit)];
+    (out, out != groups)
+}
+
+/// Advance by the actual count, keeping the running total bounded by X.
+fn direct_dispatch_parts(x: u32) -> impl Iterator<Item = (u32, u32)> {
+    let mut base = 0;
+    std::iter::from_fn(move || {
+        let count = (x - base).min(crate::indirect::PART);
+        if count == 0 {
+            return None;
+        }
+        let part = (base, count);
+        base += count;
+        Some(part)
+    })
+}
+
+const CLAMP_SIGNATURES: usize = 64;
+
+fn first_clamp_signature(seen: &mut Vec<(usize, [u32; 3])>, signature: (usize, [u32; 3])) -> bool {
+    if seen.len() >= CLAMP_SIGNATURES || seen.contains(&signature) {
+        return false;
+    }
+    seen.push(signature);
+    true
+}
+
+#[cold]
+fn warn_clamped_dispatch(pipeline: usize, requested: [u32; 3], clamped: [u32; 3]) {
+    static SEEN: std::sync::Mutex<Vec<(usize, [u32; 3])>> = std::sync::Mutex::new(Vec::new());
+    if first_clamp_signature(&mut SEEN.lock().unwrap_or_else(|e| e.into_inner()), (pipeline, requested)) {
+        tracing::warn!(
+            pipeline = format_args!("{pipeline:#x}"),
+            ?requested,
+            ?clamped,
+            "dispatch: clamped thread groups to the D3D12 per-axis limit"
+        );
+    }
+}
+
 /// The thread groups that hold `threads` threads in each dimension of a
 /// compute pipeline's program: each count divided by the console program's
 /// group size, rounded up. The host starts every lane of the last group.
@@ -13715,6 +13773,54 @@ mod tests {
     use super::*;
 
     #[test]
+    fn direct_dispatch_clamps_only_unsplittable_axes() {
+        const MAX: u32 = u32::MAX;
+        for split in [false, true] {
+            for groups in [[0; 3], [65_535; 3], [0, 65_535, 1]] {
+                assert_eq!(clamp_direct_dispatch(groups, split), (groups, false));
+            }
+            for x in [65_536, 131_072, MAX] {
+                let kept = if split { x } else { 65_535 };
+                assert_eq!(clamp_direct_dispatch([x, 1, 1], split), ([kept, 1, 1], !split));
+                assert_eq!(clamp_direct_dispatch([x, 65_536, 2], split), ([kept, 65_535, 2], true));
+                assert_eq!(clamp_direct_dispatch([x, 0, MAX], split), ([kept, 0, 65_535], true));
+                assert_eq!(clamp_direct_dispatch([x, MAX, MAX], split), ([kept, 65_535, 65_535], true));
+            }
+        }
+    }
+
+    #[test]
+    fn direct_dispatch_parts_cover_x_exactly_through_u32_max() {
+        use crate::indirect::PART;
+        assert_eq!(direct_dispatch_parts(131_072).collect::<Vec<_>>(), [(0, PART), (PART, PART), (2 * PART, 2)]);
+        for x in [0, 1, 65_535, 65_536, 131_072, u32::MAX - 1, u32::MAX] {
+            let mut parts = direct_dispatch_parts(x);
+            let mut total = 0u64;
+            for _ in 0..x.div_ceil(PART) {
+                let (base, count) = parts.next().unwrap();
+                assert_eq!(u64::from(base), total);
+                assert!((1..=PART).contains(&count));
+                total += u64::from(count);
+            }
+            assert_eq!(total, u64::from(x));
+            assert_eq!(parts.next(), None);
+        }
+    }
+
+    #[test]
+    fn direct_dispatch_warnings_are_unique_and_bounded() {
+        let mut seen = Vec::new();
+        let groups = [65_536, 1, 1];
+        assert!(first_clamp_signature(&mut seen, (0, [65_536, 2, 1])));
+        for id in 0..CLAMP_SIGNATURES - 1 {
+            assert!(first_clamp_signature(&mut seen, (id, groups)));
+            assert!(!first_clamp_signature(&mut seen, (id, groups)));
+        }
+        assert!(!first_clamp_signature(&mut seen, (CLAMP_SIGNATURES, groups)));
+        assert_eq!(seen.len(), CLAMP_SIGNATURES);
+    }
+
+    #[test]
     fn adaptive_split_rejects_unknown_and_non_screen_textures() {
         use ResourceType::{Srv, Uav};
         let mut desc = D3D12_RESOURCE_DESC {
@@ -14412,14 +14518,14 @@ mod tests {
         let handle = slot.as_mut_ptr() as u64;
         crate::descriptor::create_cbv(std::ptr::null_mut(), &[address as u32, (address >> 32) as u32, 16, 0], handle);
         state.set_table(false, 0, handle);
-        state.prepare_cbv_cache(list.refresh_key(), list.indirect_epoch(), crate::descriptor::stage::seq());
+        state.prepare_cbv_cache(list.refresh_key(), list.indirect_epoch(), crate::descriptor::stage::buffer_seq());
         let first = state.promoted_cbv_gpu(&list, false, 0, 0).unwrap();
         assert_ne!(first, 0);
         assert_eq!(state.cbv_gpu_cache[&(address, 16)].gpu, first);
         assert_eq!(state.cbv_gpu_cache[&(address, 16)].fill, Some(CbvFill::Title));
         let reuse = State::cbv_scratch_reuse_enabled();
         list.bump_indirect_epoch();
-        state.prepare_cbv_cache(list.refresh_key(), list.indirect_epoch(), crate::descriptor::stage::seq());
+        state.prepare_cbv_cache(list.refresh_key(), list.indirect_epoch(), crate::descriptor::stage::buffer_seq());
         let second = state.promoted_cbv_gpu(&list, false, 0, 0).unwrap();
         if reuse {
             assert_eq!(second, first);
@@ -14444,7 +14550,7 @@ mod tests {
         assert_eq!(promoted_mirror_source(&list, address, 16), PromotedSource::Cpu);
         shadow.gpu_writes(&list, address + 12, 4);
         list.bump_indirect_epoch();
-        state.prepare_cbv_cache(list.refresh_key(), list.indirect_epoch(), crate::descriptor::stage::seq());
+        state.prepare_cbv_cache(list.refresh_key(), list.indirect_epoch(), crate::descriptor::stage::buffer_seq());
         assert_eq!(promoted_mirror_source(&list, address, 16), PromotedSource::Card);
         assert_ne!(state.promoted_cbv_gpu(&list, false, 0, 0).unwrap(), second);
         assert!(!state.cbv_gpu_cache.contains_key(&(address, 16)));
@@ -14460,7 +14566,7 @@ mod tests {
             assert_eq!(&actual[16..], &[0; 16]);
         }
         list.reset();
-        state.prepare_cbv_cache(list.refresh_key(), list.indirect_epoch(), crate::descriptor::stage::seq());
+        state.prepare_cbv_cache(list.refresh_key(), list.indirect_epoch(), crate::descriptor::stage::buffer_seq());
         assert!(state.cbv_gpu_cache.is_empty());
         list.close();
         list.release();
