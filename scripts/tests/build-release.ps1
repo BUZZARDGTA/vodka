@@ -15,7 +15,10 @@ function Set-FixtureFile([string]$Name, [string]$Content) {
 
 # No commits needed. Leave status to Git so the test exercises its real porcelain output.
 function git {
-    if ($args[2] -eq 'rev-parse') { return 'a' * 40 }
+    if ($args[2] -eq 'rev-parse') {
+        $global:LASTEXITCODE = 0
+        return 'a' * 40
+    }
     & git.exe @args
 }
 
@@ -29,9 +32,9 @@ function Assert-MirrorFailure([string]$Pattern) {
     throw "Expected mirror asset validation to fail with '$Pattern'."
 }
 
-function Assert-PackageFailure([string]$Pattern) {
+function Assert-PackageFailure([string]$Pattern, [hashtable]$Options = @{ SkipManifestCheck = $true }) {
     try {
-        & $packager -TargetDir $target -SkipBuild -SkipInstaller
+        & $packager -TargetDir $target -SkipBuild -SkipInstaller @Options
     } catch {
         if ($_.Exception.Message -notmatch $Pattern) { throw }
         return
@@ -107,7 +110,8 @@ try {
     }
     Set-FixtureShaderPackHash ''
     $id = 'VODKA-BUILD-ID:aaaaaaaaaaaa-20260101000000;'
-    Set-FixtureFile 'target/x86_64-pc-windows-msvc/release/vodka.exe' $id
+    $runtime = 'target/x86_64-pc-windows-msvc/release/vodka.exe'
+    Set-FixtureFile $runtime $id
     Set-FixtureFile 'target/launcher/release/larp-launcher.exe' $id
     $native = Join-Path $target 'linux launcher'
     $header = [byte[]]::new(64)
@@ -140,7 +144,7 @@ try {
     try {
         $env:MAKENSIS = 'missing-' + [guid]::NewGuid().ToString('N') + '.exe'
         try {
-            & $packager -TargetDir (Join-Path $fixture 'missing') -SkipBuild
+            & $packager -TargetDir (Join-Path $fixture 'missing') -SkipBuild -SkipManifestCheck
             throw 'Expected the installer preflight to fail.'
         } catch {
             if ($_.Exception.Message -notmatch 'MAKENSIS points to') { throw }
@@ -150,8 +154,92 @@ try {
         else { $env:MAKENSIS = $oldNsis }
     }
 
-    $handle = [IO.File]::Open($setup, 'Open', 'Read', 'None')
-    try { Assert-PackageFailure 'VODKA-Setup\.exe' } finally { $handle.Dispose() }
+    Assert-PackageFailure 'Missing -PgoProfdata' @{ PgoProfdata = (Join-Path $fixture 'missing.profdata') }
+    Assert-PackageFailure 'Invalid -Toolchain' @{ Toolchain = 'stable --config bad' }
+
+    # Exercise an actual native exit code, not a failure to launch a text file.
+    $runtimePath = Join-Path $fixture $runtime
+    $sentinel = 'LARP_TEST_' + [guid]::NewGuid().ToString('N')
+    try {
+        [Environment]::SetEnvironmentVariable($sentinel, 'restore-me')
+        [IO.File]::Delete($runtimePath)
+        Push-Location -LiteralPath (Split-Path -Parent $runtimePath)
+        try {
+            Add-Type -OutputAssembly 'vodka.exe' -OutputType ConsoleApplication -TypeDefinition @'
+public class ManifestFixture {
+    public static int Main(string[] args) {
+        if (args.Length != 1 || args[0] != "shader-key") return 21;
+        foreach (string name in System.Environment.GetEnvironmentVariables().Keys)
+            if (name.StartsWith("LARP_", System.StringComparison.OrdinalIgnoreCase)) return 22;
+        System.Console.Error.WriteLine("Fixture runtime log");
+        return System.IO.File.Exists("dist/valid-key") ? 0 : 23;
+    }
+}
+'@
+        } finally { Pop-Location }
+        [IO.File]::AppendAllText($runtimePath, $id)
+        Assert-PackageFailure 'shader-key failed \(exit 23\).*manifest is stale.*Regenerate' @{} 2>&1 | Out-Null
+        if ([Environment]::GetEnvironmentVariable($sentinel) -ne 'restore-me') { throw 'Lost LARP environment.' }
+        if ([IO.File]::ReadAllText($zip) -ne 'old zip') { throw 'Published zip with stale manifest.' }
+
+        # Exercise the fresh build up to the same gate, entirely offline.
+        & {
+            $bin = Join-Path $fixture 'dist\tools'
+            Set-FixtureFile 'dist/tools/dxc.cmd' '@exit /b 0'
+            Set-FixtureFile 'dist/tools/pnpm.cmd' @'
+@> "%~dp0ui.log" echo %* %CI% %COREPACK_ENABLE_DOWNLOAD_PROMPT%
+@exit /b 1
+'@
+            Set-FixtureFile 'dist/tools/corepack.cmd' @'
+@>> "%~dp0ui.log" echo %* %CI% %COREPACK_ENABLE_DOWNLOAD_PROMPT%
+@exit /b 0
+'@
+            $calls = [Collections.Generic.List[string]]::new()
+            function cargo {
+                $calls.Add("$args|$env:RUSTFLAGS|$env:CARGO_ENCODED_RUSTFLAGS")
+                $global:LASTEXITCODE = 0
+            }
+            $oldPath = $env:PATH
+            $oldDxc = $env:DXC
+            Push-Location -LiteralPath $bin
+            try {
+                $env:PATH = $bin
+                $env:DXC = 'dxc.cmd'
+                foreach ($profileName in 'merged.profdata', 'merged data.profdata') {
+                    Set-FixtureFile "dist/tools/$profileName" 'profile'
+                    $calls.Clear()
+                    try {
+                        & $packager -TargetDir $target -SkipInstaller -AllowDirty -BuildId 'aaaaaaaaaaaa-20260101000000' `
+                            -Toolchain stable -PgoProfdata $profileName 2>&1 | Out-Null
+                        throw 'Fresh build skipped the manifest check.'
+                    } catch {
+                        if ($_.Exception.Message -notmatch 'shader-key failed \(exit 23\)') { throw }
+                    }
+                    $path = (Join-Path $bin $profileName).Replace('\', '/')
+                    $flags = @('-C', 'target-cpu=x86-64-v3', '-C', "profile-use=$path")
+                    $expected = if ($path -match '\s') { '|' + ($flags -join [char]31) } else { ($flags -join ' ') + '|' }
+                    if ($calls.Count -ne 2 -or $calls[0] -cne "+stable build --release --locked -p larp --target x86_64-pc-windows-msvc|$expected" -or
+                        $calls[1] -cne 'build --release --locked||') { throw "Unexpected Cargo calls: $calls" }
+                    $ui = Get-Content -LiteralPath (Join-Path $bin 'ui.log')
+                    if (($ui -join ',') -cne '--version true 0,pnpm --version true 0,pnpm install --frozen-lockfile true 0,pnpm run build true 0') {
+                        throw "Unexpected UI calls: $ui"
+                    }
+                }
+            } finally {
+                Pop-Location
+                $env:PATH = $oldPath
+                $env:DXC = $oldDxc
+            }
+        }
+        # A successful check with redirected stderr must reach the next gate.
+        Set-FixtureFile 'dist/valid-key' 'ok'
+        $handle = [IO.File]::Open($setup, 'Open', 'Read', 'None')
+        try { Assert-PackageFailure 'VODKA-Setup\.exe' @{} 2>&1 | Out-Null } finally { $handle.Dispose() }
+    } finally {
+        Remove-Item -LiteralPath "Env:$sentinel" -ErrorAction SilentlyContinue
+        Set-FixtureFile $runtime $id
+    }
+
     if ([IO.File]::ReadAllText($zip) -ne 'old zip') { throw 'Published zip with locked installer.' }
     if ([IO.File]::ReadAllText((Join-Path $fixture 'dist\vodka-win64\README.md')) -ne 'old folder') {
         throw 'Did not restore the previous folder with locked installer.'
@@ -159,12 +247,12 @@ try {
     & {
         # Dot-source only the fixture copy, in an isolated scope, to exercise
         # the real environment helper without invoking cargo, pnpm or NSIS.
-        . $packager -TargetDir $target -SkipBuild -SkipInstaller
+        . $packager -TargetDir $target -SkipBuild -SkipInstaller -SkipManifestCheck
         $key = 'VODKA_FIXTURE_' + [guid]::NewGuid().ToString('N')
         try {
             Invoke-Build $fixture @{ $key = '1' } {
                 if ([Environment]::GetEnvironmentVariable($key) -ne '1') { throw 'Variable not set.' }
-                $LASTEXITCODE = 0
+                $global:LASTEXITCODE = 0
             }
             if ($null -ne [Environment]::GetEnvironmentVariable($key)) { throw 'Absent variable became empty.' }
             [Environment]::SetEnvironmentVariable($key, 'prior')
@@ -215,14 +303,14 @@ try {
         @{ LinuxLauncher = $native; LinuxLauncherSha256 = $linuxBuild.LinuxLauncherSha256; BuildId = 'aaaaaaaaaaaa-20260101000001' }
     )) {
         try {
-            & $packager -TargetDir $target -SkipBuild -SkipInstaller -WithLinux @bad
+            & $packager -TargetDir $target -SkipBuild -SkipInstaller -SkipManifestCheck -WithLinux @bad
             throw 'A broken launcher was packaged'
         } catch {
             if ($_.Exception.Message -notmatch 'Pass -LinuxLauncher|Missing Linux Tauri launcher|SHA-256 mismatch|BuildId differs') { throw }
         }
         if ([IO.File]::ReadAllText($linuxArchive) -ne 'old archive') { throw 'Failed build replaced the archive' }
     }
-    & $packager -TargetDir $target -SkipBuild -SkipInstaller -WithLinux @linuxBuild
+    & $packager -TargetDir $target -SkipBuild -SkipInstaller -SkipManifestCheck -WithLinux @linuxBuild
     $sums = @(Get-Content -LiteralPath (Join-Path $fixture 'dist\SHA256SUMS.txt'))
     $expectedSums = @(
         "$((Get-FileHash -LiteralPath $zip).Hash)  vodka-win64.zip"
@@ -258,7 +346,7 @@ try {
     Set-FixtureFile $extra 'user file'
     Assert-PackageFailure 'Move .*nvidia-od.*bbbbbbbbbbbbbbbb'
     Remove-Item -LiteralPath (Join-Path $fixture $extra)
-    & $packager -TargetDir $target -SkipBuild -SkipInstaller
+    & $packager -TargetDir $target -SkipBuild -SkipInstaller -SkipManifestCheck
     if (Test-Path -LiteralPath $linuxArchive) { throw 'Stale Linux package survived.' }
 
     Set-FixtureFile $lock ("[[package]]`n$package" -replace '1\.2\.3', '1.2.4')
@@ -286,7 +374,7 @@ try {
     Set-FixtureFile "target/shader-replace/$shadow.dxil" ('0' * 32)
     Set-FixtureFile "target/$odName" ('2' * 32)
     Set-FixtureShaderPackHash ''
-    & $packager -TargetDir $target -SkipBuild -SkipInstaller -AllowDirty
+    & $packager -TargetDir $target -SkipBuild -SkipInstaller -SkipManifestCheck -AllowDirty
     Write-Host 'Release packaging checks passed.'
 } finally {
     if ((Test-Path -LiteralPath $fixture) -and (Resolve-Path -LiteralPath $fixture).ProviderPath -eq $fixture -and

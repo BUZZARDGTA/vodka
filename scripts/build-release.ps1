@@ -11,9 +11,15 @@ disagree between the launcher manifests and CHANGELOG.md.
 .PARAMETER TargetDir
 Cargo output directory. Defaults to CARGO_TARGET_DIR, then the checkout's target directory.
 The launcher is built into <TargetDir>\launcher.
+.PARAMETER PgoProfdata
+Merged LLVM profile for vodka.exe only. Use a profile compatible with the runtime toolchain.
+.PARAMETER Toolchain
+Optional rustup toolchain for vodka.exe only (for example, stable).
 .PARAMETER SkipBuild
 Packages existing builds. Both must carry a build ID of the current commit, from the same run
 of this script.
+.PARAMETER SkipManifestCheck
+For packaging tests with dummy executables only. Requires -SkipBuild.
 .PARAMETER SkipInstaller
 Builds only portable packages and removes any previous installer from dist.
 .PARAMETER WithLinux
@@ -30,6 +36,8 @@ With -SkipBuild the staged Windows executables provide the identity.
 Packages a checkout with uncommitted changes, including untracked files (test builds only).
 .EXAMPLE
 .\scripts\build-release.ps1 -TargetDir F:\DevCaches\vodka-fat
+.EXAMPLE
+.\scripts\build-release.ps1 -Toolchain stable -PgoProfdata path\to\merged.profdata
 #>
 [CmdletBinding()]
 param(
@@ -41,6 +49,9 @@ param(
     [string]$LinuxLauncherSha256,
     [string]$BuildId,
     [switch]$AllowDirty,
+    [string]$PgoProfdata,
+    [string]$Toolchain,
+    [switch]$SkipManifestCheck,
     [switch]$Help
 )
 
@@ -48,6 +59,19 @@ $ErrorActionPreference = 'Stop'
 if ($Help) {
     Get-Help $PSCommandPath -Detailed
     return
+}
+if ($SkipManifestCheck -and -not $SkipBuild) {
+    throw '-SkipManifestCheck requires -SkipBuild and is only for packaging tests.'
+}
+if ($PSBoundParameters.ContainsKey('Toolchain') -and $Toolchain -cnotmatch '\A[A-Za-z0-9._-]+\z') {
+    throw 'Invalid -Toolchain. Use only letters, digits, dots, underscores and hyphens.'
+}
+if ($PSBoundParameters.ContainsKey('PgoProfdata')) {
+    $profilePath = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($PgoProfdata)
+    if (-not [IO.File]::Exists($profilePath)) {
+        throw "Missing -PgoProfdata file '$PgoProfdata'."
+    }
+    $PgoProfdata = $profilePath.Replace('\', '/')
 }
 
 # PowerShell 7 binds a $null argument to an empty string, so SetEnvironmentVariable
@@ -141,9 +165,11 @@ function Invoke-Build([string]$Dir, [hashtable]$Env, [scriptblock]$Command) {
             $previous[$name] = [Environment]::GetEnvironmentVariable($name, 'Process')
             Set-ProcessEnvironmentVariable $name $Env[$name]
         }
-        # Windows PowerShell turns redirected cargo and pnpm progress on
-        # stderr into error records. Judge the native command by its exit code.
+        # Windows PowerShell sets $? to false on redirected stderr, even
+        # for successful runs. Clear the previous native exit code so a
+        # command that fails to launch cannot inherit success.
         $ErrorActionPreference = 'Continue'
+        $global:LASTEXITCODE = $null
         & $Command
         if ($LASTEXITCODE -ne 0) { throw "Build step in '$Dir' failed with exit code $LASTEXITCODE." }
     } finally {
@@ -248,41 +274,47 @@ if ($SkipBuild) {
     & $dxc -help | Out-Null
     if ($LASTEXITCODE -ne 0) { throw "DXC failed to start at '$dxc'." }
 
-    # pnpm builds the launcher's web UI: check for it (or corepack's) before the long fat-LTO
-    # build rather than failing after it (#128).
-    $pnpm = @(if (Get-Command pnpm -ErrorAction SilentlyContinue) {
-        'pnpm'
-    } elseif (Get-Command corepack -ErrorAction SilentlyContinue) {
-        'corepack', 'pnpm'
-    } else {
-        throw "pnpm not found on PATH, and corepack is unavailable. Install pnpm or run 'corepack enable' before building a release."
-    })
-    $pnpmArgs = @($pnpm | Select-Object -Skip 1)
-    # (judged by the exit code alone, as Invoke-Build does: corepack's pnpm writes a download
-    # notice to stderr on first use)
-    $preference = $ErrorActionPreference
-    $ErrorActionPreference = 'Continue'
-    try {
-        & $pnpm[0] @pnpmArgs --version | Out-Null
-    } finally {
-        $ErrorActionPreference = $preference
+    # Probe from the same folder and with the same non-interactive environment
+    # as install/build. A pnpm shim on PATH can itself be backed by Corepack.
+    $uiEnv = @{ COREPACK_ENABLE_AUTO_PIN = '0'; COREPACK_ENABLE_DOWNLOAD_PROMPT = '0'; CI = 'true' }
+    $pnpm = $null
+    foreach ($name in 'pnpm', 'corepack') {
+        $runner = Get-Command $name -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+        if (-not $runner) { continue }
+        $pnpmArgs = @(if ($name -eq 'corepack') { 'pnpm' })
+        try {
+            Invoke-Build $launcherDir $uiEnv { & $runner.Source @pnpmArgs --version } | Out-Null
+            $pnpm = $runner.Source
+            break
+        } catch {
+            Write-Verbose "Failed to probe pnpm via '$($runner.Source)': $_"
+        }
     }
-    if ($LASTEXITCODE -ne 0) { throw "pnpm failed to start ('$($pnpm -join ' ') --version')." }
+    if (-not $pnpm) { throw 'Cannot run pnpm non-interactively. Install pnpm or enable Corepack.' }
 
     # Fail on dependency or UI errors before spending minutes linking the runtime.
-    Invoke-Build $launcherDir @{ COREPACK_ENABLE_AUTO_PIN = '0' } { & $pnpm[0] @pnpmArgs install --frozen-lockfile }
-    Invoke-Build $launcherDir @{ COREPACK_ENABLE_AUTO_PIN = '0' } { & $pnpm[0] @pnpmArgs run build }
+    Invoke-Build $launcherDir $uiEnv { & $pnpm @pnpmArgs install --frozen-lockfile }
+    Invoke-Build $launcherDir $uiEnv { & $pnpm @pnpmArgs run build }
 
     # vodka.exe: fat LTO and one codegen unit, as the published builds are.
-    Invoke-Build $repo @{
+    $selector = @(if ($Toolchain) { "+$Toolchain" })
+    $flags = @('-C', 'target-cpu=x86-64-v3')
+    if ($PgoProfdata) { $flags += @('-C', "profile-use=$PgoProfdata") }
+    $runtimeEnv = @{
         DXC = $dxc
-        RUSTFLAGS = '-C target-cpu=x86-64-v3'
+        RUSTFLAGS = $flags -join ' '
         CARGO_ENCODED_RUSTFLAGS = $null
         CARGO_TARGET_DIR = $TargetDir
         CARGO_PROFILE_RELEASE_LTO = 'fat'
         CARGO_PROFILE_RELEASE_CODEGEN_UNITS = '1'
         VODKA_BUILD_ID = $buildId
-    } { cargo build --release --locked -p larp --target $targetTriple }
+    }
+    # Cargo splits RUSTFLAGS on whitespace, even inside quotes.
+    if ($PgoProfdata -match '\s') {
+        $runtimeEnv.RUSTFLAGS = $null
+        $runtimeEnv.CARGO_ENCODED_RUSTFLAGS = $flags -join [char]31
+    }
+    Invoke-Build $repo $runtimeEnv { cargo @selector build --release --locked -p larp --target $targetTriple }
 
     # Embed the web UI built above.
     Invoke-Build (Join-Path $launcherDir 'src-tauri') @{
@@ -294,6 +326,19 @@ if ($SkipBuild) {
 }
 
 Assert-BuildId 'vodka.exe' ([IO.File]::ReadAllBytes($exe)) $buildId
+if (-not $SkipManifestCheck) {
+    $cleanEnv = @{}
+    foreach ($variable in Get-ChildItem Env: | Where-Object Name -Like 'LARP_*') {
+        $cleanEnv[$variable.Name] = $null
+    }
+    Invoke-Build $repo $cleanEnv {
+        $PSNativeCommandUseErrorActionPreference = $false
+        & $exe shader-key
+        if ($LASTEXITCODE -ne 0) {
+            throw "vodka.exe shader-key failed (exit $LASTEXITCODE). The embedded translation manifest is stale or invalid. Regenerate it with shader-manifest and rebuild vodka.exe before packaging."
+        }
+    }
+}
 Assert-BuildId 'vodka-launcher.exe' ([IO.File]::ReadAllBytes($launcherExe)) $buildId
 
 # build.rs writes shader output below the checkout, independent of CARGO_TARGET_DIR.
