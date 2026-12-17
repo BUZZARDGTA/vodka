@@ -595,6 +595,7 @@ enum Pressure {
     Calm = 0,
     Active = 1,
     Critical = 2,
+    BoostOnly = 3,
 }
 
 fn can_shed(logical: usize, physical: usize, background: usize) -> bool {
@@ -639,9 +640,18 @@ fn stream() -> Arc<StreamPressure> {
 // shedding + worker capping retaining ~400 MB extra RT/Bind VRAM and costing
 // 3-4% city FPS, while default off delivers +7.15% fast-drive FPS and -41%
 // severe hitches from the rest of the #1896 fixes.
-fn stream_enabled() -> bool {
+fn legacy_stream_shed() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
     *ENABLED.get_or_init(|| opt_in_flag(std::env::var("LARP_THIN_STREAM_YIELD").ok().as_deref()))
+}
+
+fn streaming_boost_cap() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| default_on_flag(std::env::var("LARP_THIN_BOOST_CAP_STREAMING").ok().as_deref()))
+}
+
+fn stream_enabled() -> bool {
+    legacy_stream_shed() || streaming_boost_cap()
 }
 
 fn stream_ms(at: std::time::Instant) -> u64 {
@@ -659,8 +669,8 @@ impl StreamPressure {
 
     // Re-evaluate on reads as well as writes: a staging stall ages even when
     // no worker is running, and an empty queue has no later event to clear it.
-    fn sample(&self, now: u64, enabled: bool, shed: bool) -> Pressure {
-        if !enabled || !shed {
+    fn sample(&self, now: u64, legacy: bool, cap: bool) -> Pressure {
+        if !legacy && !cap {
             return Pressure::Calm;
         }
         let mut old = self.state.load(Acquire);
@@ -674,7 +684,16 @@ impl StreamPressure {
             let active = waiting >= 4 || age >= 12 || detiles >= 8;
             let quiet = waiting < 2 && age < 8 && detiles < 4;
             let deadline = old >> 2;
-            let (level, until) = if critical {
+            let (level, until) = if !legacy {
+                // Never enter Active/Critical on the priority-only path.
+                if age >= 15 || waiting >= 8 || detiles >= 12 {
+                    (Pressure::BoostOnly, 0)
+                } else if old != 0 && (deadline == 0 || now < deadline) {
+                    (Pressure::BoostOnly, if deadline == 0 { now + 50 } else { deadline })
+                } else {
+                    (Pressure::Calm, 0)
+                }
+            } else if critical {
                 (Pressure::Critical, 0)
             } else if old & 3 == 2 && (age >= 15 || waiting >= 4 || detiles >= 4) {
                 (Pressure::Critical, 0)
@@ -708,11 +727,12 @@ impl StreamPressure {
         if self.state.load(Acquire) == 0 && self.reads.load(Acquire) == 0 && self.detiles.load(Acquire) < 8 {
             return Pressure::Calm;
         }
-        // Gate all three consumers together: admission, chunk yields and
-        // boost limits. Check the placement hint even if it arrived late.
         let (physical, background) = TOPOLOGY.get().copied().unwrap_or_default();
-        let shed = can_shed(frame_threads(), physical, background);
-        self.sample(stream_ms(std::time::Instant::now()), stream_enabled(), shed)
+        let logical = frame_threads();
+        if !can_shed(logical, physical, background) {
+            return Pressure::Calm;
+        }
+        self.sample(stream_ms(std::time::Instant::now()), legacy_stream_shed(), logical <= 12 && streaming_boost_cap())
     }
 }
 
@@ -723,15 +743,15 @@ fn stream_pressure() -> Pressure {
 
 /// Called with the DirectStorage scheduler locked. Never acquire READY or
 /// initialize the device here. Keep the timestamp so queue age keeps advancing.
-/// Returns the same feature switch for the reader's urgent boost.
+/// Publication is shared, but the return value still controls only the
+/// legacy reader boost. DirectStorage owns its independent priority policy.
 pub fn update_dstorage_pressure(waiting: usize, oldest: Option<std::time::Instant>, urgent: bool) -> bool {
-    let enabled = stream_enabled();
-    if enabled {
+    if stream_enabled() {
         let bus = stream();
         bus.publish(waiting, oldest.map_or(0, stream_ms), urgent);
         bus.pressure();
     }
-    enabled
+    legacy_stream_shed()
 }
 
 /// A zero-sized queue entry marker. Dequeue and queue destruction both
@@ -744,7 +764,7 @@ pub(crate) struct DetileQueued {
 impl DetileQueued {
     pub(crate) fn new() -> Self {
         let bus = stream();
-        if stream_enabled() && matches!(bus.detiles.fetch_add(1, AcqRel), 0 | 3 | 7 | 23) {
+        if stream_enabled() && matches!(bus.detiles.fetch_add(1, AcqRel), 0 | 3 | 7 | 11 | 23) {
             bus.pressure();
         }
         Self {
@@ -760,7 +780,7 @@ impl Drop for DetileQueued {
         let bus = &self.bus;
         #[cfg(not(test))]
         let bus = stream();
-        if stream_enabled() && matches!(bus.detiles.fetch_sub(1, AcqRel), 1 | 4 | 8 | 24) {
+        if stream_enabled() && matches!(bus.detiles.fetch_sub(1, AcqRel), 1 | 4 | 8 | 12 | 24) {
             bus.pressure();
         }
     }
@@ -1128,6 +1148,17 @@ impl Drop for OwnerGuard<'_> {
 
 static BOOSTED_WORKERS: AtomicUsize = AtomicUsize::new(0);
 static ACTIVE_WORKERS: AtomicUsize = AtomicUsize::new(0);
+// A failed spawn (or an exiting worker) must not prevent Submit from
+// draining the queue, even if no translators could be started.
+static LIVE_WORKERS: AtomicUsize = AtomicUsize::new(0);
+
+struct WorkerLifetime;
+
+impl Drop for WorkerLifetime {
+    fn drop(&mut self) {
+        LIVE_WORKERS.fetch_sub(1, Release);
+    }
+}
 
 fn claim_excess(count: &AtomicUsize, limit: usize) -> bool {
     count.fetch_update(AcqRel, Acquire, |n| (n > limit).then(|| n - 1)).is_ok()
@@ -1164,12 +1195,15 @@ impl Drop for ActiveWorker {
 }
 
 fn background_limit(n: usize, pressure: Pressure) -> usize {
-    if pressure == Pressure::Calm { n } else { (n / 2).clamp(1, 3) }
+    if matches!(pressure, Pressure::Active | Pressure::Critical) { (n / 2).clamp(1, 3) } else { n }
 }
 
 fn boost_cap(logical: usize, n: usize, pressure: Pressure) -> usize {
-    if pressure == Pressure::Calm { n } else {
-        (logical / 2).saturating_sub(1).clamp(1, n)
+    match pressure {
+        Pressure::Calm => n,
+        // Small pools and explicit one-worker overrides still need one donor.
+        Pressure::BoostOnly => (logical / 2).saturating_sub(2).max(2).min(n.saturating_sub(1).max(1)),
+        Pressure::Active | Pressure::Critical => (logical / 2).saturating_sub(1).clamp(1, n),
     }
 }
 
@@ -1250,6 +1284,9 @@ pub(crate) struct Recording {
     inner: Mutex<Inner>,
     /// Translated to its end.
     done: AtomicBool,
+    /// A translated memory wait already guarantees a queue cut. The
+    /// submitter may use this bit, never the still-open back itself.
+    cut: AtomicBool,
     /// Set before submission closes this recording. A reset gets a fresh one.
     required: AtomicBool,
     /// Number of threads currently waiting on [`Self::moved`]; avoids calling
@@ -1363,6 +1400,7 @@ impl Recording {
                 ..Inner::default()
             }),
             done: AtomicBool::new(false),
+            cut: AtomicBool::new(false),
             required: AtomicBool::new(false),
             waiters: std::sync::atomic::AtomicU32::new(0),
             back_ptr: std::sync::atomic::AtomicUsize::new(0),
@@ -1390,6 +1428,17 @@ impl Recording {
 
     fn done(&self) -> bool {
         self.done.load(Acquire)
+    }
+
+    fn publish_cut(&self) {
+        // Pair with the check under inner just before parking.
+        let inner = held(&self.inner);
+        self.cut.store(true, Release);
+        let wake = self.waiters.load(Acquire) != 0;
+        drop(inner);
+        if wake {
+            self.moved.notify_all();
+        }
     }
 
     /// No chunk escaped the front. A null back is omitted by submitted().
@@ -1649,7 +1698,7 @@ impl Recording {
             }
             // (A global table is read under [`reading`], at each draw.)
             let start = tracing.then(trace::Start::now);
-            let (calls, closed) = translate(back, &chunk, &self.abandoned);
+            let (calls, closed) = translate(back, &chunk, self);
             if let Some(start) = start {
                 timing = Some(start.finish(calls, closed, worker));
             }
@@ -1765,7 +1814,10 @@ fn start() {
     let fast_cores = fast_cores_enabled();
     let by_size = largest_first();
     for i in 0..n {
+        LIVE_WORKERS.fetch_add(1, AcqRel);
+        let lifetime = WorkerLifetime;
         let worker = move || {
+            let _lifetime = lifetime;
             TRANSLATOR.set(true);
             let slot = i.min(MOST_THREADS - 1);
             SHARD.set(slot);
@@ -1903,12 +1955,23 @@ fn largest_first() -> bool {
     })
 }
 
+fn steal_smallest() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| default_on_flag(std::env::var("LARP_THIN_STEAL_SMALLEST").ok().as_deref()))
+}
+
+fn prefix_flush() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| default_on_flag(std::env::var("LARP_THIN_PREFIX_FLUSH").ok().as_deref()))
+}
+
 // Adapted from Tequila v0.2.0. Only reorder translation work, never the
 // submission slots. Cache each key once as workers advance during the sort.
 fn promote_pending(
     pending: &mut [Arc<Recording>],
     queue: &Mutex<ReadyQueue>,
     by_size: bool,
+    workers_first: bool,
 ) -> (Option<Arc<Recording>>, usize) {
     if pending.len() > 1 && (by_size || pending.iter().any(|r| r.kind != 0)) {
         pending.sort_by_cached_key(|r| std::cmp::Reverse(work_key(r, by_size)));
@@ -1933,7 +1996,7 @@ fn promote_pending(
             }
         }
         let mut ordered = slots.iter_mut().filter_map(Option::take);
-        let first = ordered.next();
+        let first = if workers_first { None } else { ordered.next() };
         let mut remaining = 0;
         for rec in ordered.rev() {
             ready.queue.push_front(rec);
@@ -1955,13 +2018,101 @@ fn promote_pending(
         }
     }
     let mut ordered = promoted.into_iter();
-    let first = ordered.next();
+    let first = if workers_first { None } else { ordered.next() };
     let remaining = ordered.len();
     for r in ordered.rev() {
         ready.queue.push_front(r);
     }
     let wake = remaining.min(ready.idle);
     (first, wake)
+}
+
+// Only remove a live queue entry from this batch. Running jobs can
+// change size during promotion, and copies sort ahead of graphics, so
+// pending.last() alone need not be the smallest available job.
+fn claim_pending(
+    ready: &mut VecDeque<Arc<Recording>>,
+    pending: &[Arc<Recording>],
+    smallest: bool,
+    active: usize,
+    workers: usize,
+) -> Option<Arc<Recording>> {
+    if ready.is_empty() || smallest && active < workers {
+        return None;
+    }
+    // The smallest is usually still queued. Avoid a search of READY
+    // for every larger entry while holding the worker admission lock.
+    if smallest && let Some(lightest) = pending.iter().min_by_key(|r| r.remaining_work())
+        && let Some(pos) = ready.iter().position(|r| Arc::ptr_eq(r, lightest))
+    {
+        return ready.remove(pos);
+    }
+    let mut best = None;
+    for rec in pending {
+        let size = if smallest { rec.remaining_work() } else { 0 };
+        if best.is_some_and(|(_, weight)| size >= weight) {
+            continue;
+        }
+        if let Some(pos) = ready.iter().position(|r| Arc::ptr_eq(r, rec)) {
+            best = Some((pos, size));
+            if size == 0 {
+                break;
+            }
+        }
+    }
+    ready.remove(best?.0)
+}
+
+// Resolve only completed slots, compacting in place. Null direct slots
+// survive as before, while an elided or missing translated back contributes
+// nothing. Never look through a gap, even if later workers have finished.
+#[derive(Default)]
+struct Prefix {
+    next: usize,
+    written: usize,
+}
+
+impl Prefix {
+    fn advance(
+        &mut self,
+        slots: &[Option<Arc<Recording>>],
+        out: &mut [This],
+        check_cut: bool,
+    ) -> bool {
+        while self.next < slots.len() {
+            let list = match &slots[self.next] {
+                None => out[self.next],
+                Some(rec) => {
+                    if !rec.done() {
+                        return check_cut && rec.cut.load(Acquire);
+                    }
+                    let back = rec.back();
+                    if back.is_null() {
+                        self.next += 1;
+                        continue;
+                    }
+                    back
+                }
+            };
+            if check_cut && super::cut_list(list) {
+                return true;
+            }
+            out[self.written] = list;
+            self.written += 1;
+            self.next += 1;
+        }
+        false
+    }
+}
+
+impl crate::queue::ThinBatch<'_> {
+    pub(crate) fn prefix_enabled() -> bool {
+        prefix_flush()
+    }
+
+    pub(crate) fn translate(&mut self, lists: &[This]) -> Vec<This> {
+        submitted_prefix(lists, Some(|ready: &[This]| self.send_prefix(ready)))
+    }
 }
 
 /// The lists of ours for the title lists of a submission, in order, each
@@ -1973,6 +2124,12 @@ fn promote_pending(
 /// largest-first to the front of [`READY`], wakes idle workers, and lets the
 /// submitting thread steal & translate queued work before waiting on in-flight lists.
 pub(crate) fn submitted(lists: &[This]) -> Vec<This> {
+    submitted_prefix(lists, None::<fn(&[This])>)
+}
+
+fn submitted_prefix(lists: &[This], mut send: Option<impl FnOnce(&[This])>) -> Vec<This> {
+    let mut prefix = Prefix::default();
+    let mut send_us = 0;
     let thin_t0 = std::time::Instant::now();
     let threshold = trace_us();
     let prioritize = early_priority();
@@ -2040,13 +2197,11 @@ pub(crate) fn submitted(lists: &[This]) -> Vec<This> {
                 inline_lists += 1;
             }
         };
-        // Claim the first (largest) queued recording and leave the rest at the
-        // front of `READY` for workers, waking any idle workers immediately.
-        let (first, wake) = promote_pending(&mut pending, &READY, by_size);
+        // Wake the pool with the entire promoted batch before considering
+        // an inline claim. Rollback retains the original eager first claim.
+        let smallest = steal_smallest();
+        let (mut first, wake) = promote_pending(&mut pending, &READY, by_size, smallest);
         wake_workers(wake);
-        if let Some(rec) = first {
-            run_inline(rec);
-        }
         // Drain all remaining incomplete recordings: prefer stealing any
         // queued item in this batch over sleeping on an in-flight item.
         let mut check_ready = true;
@@ -2055,37 +2210,49 @@ pub(crate) fn submitted(lists: &[This]) -> Vec<This> {
             if pending.is_empty() {
                 break;
             }
+            // Only the immediate group before a real memory wait is
+            // independent of the untranslated suffix. An arbitrary gap
+            // could hide a setup sync, a readback or a preparation hazard.
+            if send.is_some() && prefix.advance(&slots, &mut out, true) {
+                let flush = send.take().unwrap();
+                if prefix.written != 0 {
+                    let start = std::time::Instant::now();
+                    flush(&out[..prefix.written]);
+                    send_us = start.elapsed().as_micros() as u64;
+                }
+            }
+            if let Some(rec) = first.take() {
+                run_inline(rec);
+                continue;
+            }
             if check_ready {
                 let claimed = {
                     let mut ready = held(&READY);
-                    let mut found = None;
-                    for rec in &pending {
-                        if let Some(pos) = ready.queue.iter().position(|r| Arc::ptr_eq(r, rec)) {
-                            found = ready.queue.remove(pos);
-                            break;
-                        }
-                    }
-                    found
+                    // Retry after a completion if workers are still waking.
+                    // With no queued work, only a timed-out wait needs a rescan.
+                    check_ready = smallest && !ready.queue.is_empty();
+                    claim_pending(
+                        &mut ready.queue, &pending, smallest,
+                        ACTIVE_WORKERS.load(Acquire), LIVE_WORKERS.load(Acquire),
+                    )
                 };
                 if let Some(rec) = claimed {
+                    check_ready = true;
                     run_inline(rec);
                     continue;
                 }
-                // All remaining recordings are closed and actively running on
-                // workers (none can be re-queued while `required` or with
-                // `SUBMITTING == 0`); skip re-locking `READY` unless a wait times out.
-                check_ready = false;
             }
             if demand_boost {
                 for rec in &pending {
                     boost_owner(rec, false);
                 }
             }
-            // All remaining recordings are actively running on `larp-list-*`
-            // threads; wait on the first (largest) one.
-            let target = &pending[0];
+            // While a prefix can still be sent, donate to the first gap
+            // in guest order. Promotion order is only for scheduling.
+            let gap = send.as_ref().and_then(|_| slots.get(prefix.next)).and_then(Option::as_ref);
+            let target = gap.unwrap_or(&pending[0]);
             let inner = held(&target.inner);
-            if !target.done() {
+            if !target.done() && !(gap.is_some() && target.cut.load(Acquire)) {
                 let start = (threshold != 0).then(std::time::Instant::now);
                 let notified = target.wait_for_change(inner, true, std::time::Duration::from_millis(5));
                 if !notified {
@@ -2104,25 +2271,9 @@ pub(crate) fn submitted(lists: &[This]) -> Vec<This> {
     } else {
         None
     };
-    // Resolve placeholders in submission order in the original output buffer.
-    // Only a missing translated list removes a slot, so written never passes i.
-    let mut written = 0;
-    for (i, slot) in slots.into_iter().enumerate() {
-        let list = match slot {
-            None => out[i],
-            Some(recording) => {
-                let back = recording.back();
-                if back.is_null() {
-                    continue;
-                }
-                back
-            }
-        };
-        out[written] = list;
-        written += 1;
-    }
-    out.truncate(written);
-    let total_us = thin_t0.elapsed().as_micros() as u64;
+    prefix.advance(&slots, &mut out, false);
+    out.truncate(prefix.written);
+    let total_us = (thin_t0.elapsed().as_micros() as u64).saturating_sub(send_us);
     crate::host::note_hitch_us(crate::host::HITCH_THIN_WAIT, total_us);
     if threshold != 0 && total_us >= threshold {
         tracing::info!(
@@ -2835,7 +2986,8 @@ fn at_slice<T>(w: &[u64], from: usize, count: usize) -> &[T] {
 /// Makes the calls of a stream on `list`: how many, and whether the last
 /// one closed it. A recording let go of passes its calls over (all but
 /// its reset and close, and the upload blocks it took).
-fn translate(list: This, stream: &[u64], abandoned: &AtomicBool) -> (u64, bool) {
+fn translate(list: This, stream: &[u64], recording: &Recording) -> (u64, bool) {
+    let abandoned = &recording.abandoned;
     let (mut calls, mut closed) = (0u64, false);
     let mut counts = ChunkCounts::default();
     let mut skip = abandoned.load(Acquire);
@@ -3117,6 +3269,12 @@ fn translate(list: This, stream: &[u64], abandoned: &AtomicBool) -> (u64, bool) 
             }
             _ => {
                 let _ = run_plain(op, list, w);
+                if (op == Plain::WAIT_VALUE as u64 || op == Plain::WAIT_VALUE64 as u64)
+                    && prefix_flush() && !recording.cut.load(Relaxed) && super::waits_in(back_mut())
+                {
+                    // A failed host allocation may have left no actual wait.
+                    recording.publish_cut();
+                }
             }
         }
     }
@@ -3280,6 +3438,76 @@ mod scheduler_tests {
     }
 
     #[test]
+    fn prefix_waits_for_the_first_gap_and_finishes_the_tail_once() {
+        let backs: Vec<_> = (0..4).map(|_| super::upload_tests::closed_list()).collect();
+        let ptr = |i: usize| (&raw const *backs[i]).cast::<crate::object::Object>();
+        let records: Vec<_> = (0..5).map(|_| job(false)).collect();
+        let fronts: Vec<_> = records.iter().map(|rec| {
+            let mut list = super::upload_tests::closed_list();
+            list.object = Object::new(&THIN_FUNCTIONS);
+            list.thin.get_mut().unwrap().recording = Some(rec.clone());
+            list
+        }).collect();
+        let front = |i: usize| (&raw const *fronts[i]).cast::<crate::object::Object>();
+        // No back for slot 0 (elided) or 4 (missing). Slot 3 finishes
+        // before 1, while 2 publishes a cut but must not be inspected.
+        records[0].mark_empty_done();
+        records[1].back_ptr.store(ptr(1) as usize, Release);
+        records[2].back_ptr.store(ptr(2) as usize, Release);
+        records[3].back_ptr.store(ptr(3) as usize, Release);
+        let lists = [front(0), ptr(0), front(1), front(2), front(3), front(4), std::ptr::null()];
+        let (sent, sent_rx) = std::sync::mpsc::channel();
+        let mut executed = Vec::new();
+        let all = std::thread::scope(|scope| {
+            let jobs = &records;
+            let worker = scope.spawn(move || {
+                jobs[3].mark_empty_done();
+                jobs[2].publish_cut();
+                jobs[1].mark_empty_done();
+                let flushed = sent_rx.recv_timeout(std::time::Duration::from_secs(3));
+                jobs[4].mark_empty_done();
+                jobs[2].mark_empty_done();
+                flushed.unwrap();
+            });
+            let all = submitted_prefix(&lists, Some(|prefix: &[This]| {
+                assert_eq!(prefix, [ptr(0), ptr(1)]);
+                assert!(!records[2].done());
+                executed.extend_from_slice(prefix);
+                sent.send(()).unwrap();
+            }));
+            worker.join().unwrap();
+            all
+        });
+        assert_eq!(executed.len(), 2);
+        executed.extend_from_slice(&all[executed.len()..]);
+        assert_eq!(executed, [ptr(0), ptr(1), ptr(2), ptr(3), std::ptr::null()]);
+        assert_eq!(all, executed);
+    }
+
+    #[test]
+    fn prefix_never_crosses_an_unknown_dependency_or_a_missing_back() {
+        let list = super::upload_tests::closed_list();
+        let ptr: This = (&raw const *list).cast();
+        let missing = job(false);
+        let gap = job(false);
+        let later = job(false);
+        later.publish_cut();
+        later.mark_empty_done();
+        let slots = [None, Some(missing.clone()), Some(gap.clone()), Some(later), None];
+        let mut out = [ptr, std::ptr::null(), std::ptr::null(), std::ptr::null(), ptr];
+        let mut cursor = Prefix::default();
+        assert!(!cursor.advance(&slots, &mut out, true));
+        assert_eq!((cursor.next, cursor.written), (1, 1));
+        missing.mark_empty_done();
+        assert!(!cursor.advance(&slots, &mut out, true));
+        assert_eq!((cursor.next, cursor.written), (2, 1));
+        gap.back_ptr.store(ptr as usize, Release);
+        gap.mark_empty_done();
+        assert!(!cursor.advance(&slots, &mut out, true));
+        assert_eq!(&out[..cursor.written], &[ptr, ptr, ptr]);
+    }
+
+    #[test]
     fn frame_pool_sizing_honours_physical_cores_and_overrides() {
         for (logical, physical, expected) in [(6, 6, 2), (8, 4, 2), (8, 8, 3), (12, 6, 6),
             (16, 8, 8), (24, 12, 8)]
@@ -3297,7 +3525,7 @@ mod scheduler_tests {
     fn pressure_ages_without_new_reads_and_steps_down_only_after_quiet_intervals() {
         use Pressure::*;
         let bus = StreamPressure::default();
-        let sample = |now| bus.sample(now, true, true);
+        let sample = |now| bus.sample(now, true, false);
         assert_eq!(sample(0), Calm);
         bus.publish(1, 10, false);
         assert_eq!(sample(21), Calm);
@@ -3319,7 +3547,7 @@ mod scheduler_tests {
         assert_eq!(sample(711), Calm);
         assert_eq!(sample(712), Active);
         assert_eq!(sample(715), Critical);
-        assert_eq!(bus.sample(716, false, true), Calm);
+        assert_eq!(bus.sample(716, false, false), Calm);
     }
 
     #[test]
@@ -3327,20 +3555,75 @@ mod scheduler_tests {
         use Pressure::*;
         let bus = StreamPressure::default();
         bus.publish(4, 0, false);
-        assert_eq!(bus.sample(0, true, true), Active);
+        assert_eq!(bus.sample(0, true, false), Active);
         bus.detiles.store(3, Release);
         for now in 1..=151 {
             bus.publish(1, now, true);
-            assert_eq!(bus.sample(now, true, true), if now < 151 { Active } else { Calm });
+            assert_eq!(bus.sample(now, true, false), if now < 151 { Active } else { Calm });
         }
         bus.publish(16, 0, true);
         bus.detiles.store(24, Release);
-        assert_eq!(bus.sample(200, false, true), Calm);
+        assert_eq!(bus.sample(200, false, false), Calm);
         assert_eq!(bus.state.load(Acquire), 0);
     }
 
     #[test]
-    fn read_publication_and_urgent_reader_boost_share_the_stream_switch() {
+    fn runtime_rollbacks_default_on_and_honor_the_process_environment() {
+        for (key, actual) in [
+            ("LARP_THIN_BOOST_CAP_STREAMING", streaming_boost_cap()),
+            ("LARP_THIN_STEAL_SMALLEST", steal_smallest()),
+            ("LARP_THIN_PREFIX_FLUSH", prefix_flush()),
+        ] {
+            let value = std::env::var(key).ok();
+            assert_eq!(actual, default_on_flag(value.as_deref()), "{key}");
+            assert!(default_on_flag(None));
+            assert!(!default_on_flag(Some("0")));
+        }
+    }
+
+    #[test]
+    fn streaming_cap_reserves_a_donor_without_shedding_or_parking() {
+        use Pressure::*;
+        for (waiting, age, detiles) in [(1, 15, 0), (8, 0, 0), (0, 0, 12), (16, 40, 24)] {
+            let bus = StreamPressure::default();
+            bus.publish(waiting, 0, true);
+            bus.detiles.store(detiles, Release);
+            assert_eq!(bus.sample(age, false, false), Calm);
+            let level = bus.sample(age, false, true);
+            assert_eq!(level, BoostOnly);
+            assert!(!translate_inline(true, false, || level));
+            assert_eq!(background_limit(6, level), 6);
+            assert_eq!(boost_cap(12, 6, level), 4);
+            assert_eq!(boost_cap(6, 2, level), 1);
+            assert_eq!(boost_cap(12, 1, level), 1);
+            let count = AtomicUsize::new(0);
+            for _ in 0..3 {
+                assert!(reserve_boost(&count, 3, || true));
+            }
+            assert!(!reserve_boost(&count, 3, || unreachable!()));
+            assert!(reserve_boost(&count, 4, || true));
+            assert!(!reserve_boost(&count, 4, || unreachable!()));
+            bus.publish(0, 0, false);
+            bus.detiles.store(0, Release);
+            assert_eq!(bus.sample(50, false, true), BoostOnly);
+            assert_eq!(bus.sample(99, false, true), BoostOnly);
+            assert_eq!(bus.sample(100, false, true), Calm);
+        }
+        let bus = StreamPressure::default();
+        bus.publish(7, 0, true);
+        bus.detiles.store(11, Release);
+        assert_eq!(bus.sample(14, false, true), Calm);
+        for cap in [false, true] {
+            let legacy = bus.sample(40, true, cap);
+            assert_eq!(legacy, Critical);
+            assert!(translate_inline(true, false, || legacy));
+            assert_eq!(background_limit(6, legacy), 3);
+            assert_eq!(boost_cap(12, 6, legacy), 5);
+        }
+    }
+
+    #[test]
+    fn read_publication_does_not_opt_in_the_legacy_reader_boost() {
         for asked in [None, Some(""), Some("0"), Some("off"), Some("false"), Some("no")] {
             assert!(!opt_in_flag(asked));
         }
@@ -3350,8 +3633,8 @@ mod scheduler_tests {
         let enabled = opt_in_flag(std::env::var("LARP_THIN_STREAM_YIELD").ok().as_deref());
         assert_eq!(update_dstorage_pressure(16, Some(std::time::Instant::now()), true), enabled);
         let bus = stream();
-        assert_eq!(bus.reads.load(Acquire) != 0, enabled);
-        if !enabled {
+        assert_eq!(bus.reads.load(Acquire) != 0, stream_enabled());
+        if !stream_enabled() {
             assert_eq!(stream_pressure(), Pressure::Calm);
         }
         update_dstorage_pressure(0, None, false);
@@ -3378,16 +3661,16 @@ mod scheduler_tests {
             let active = if shed { Active } else { Calm };
             let severe = if shed { Critical } else { Calm };
             bus.publish(4, 1, false);
-            assert_eq!(bus.sample(1, true, shed), active);
+            assert_eq!(bus.sample(1, shed, false), active);
             bus.publish(16, 1, false);
-            assert_eq!(bus.sample(1, true, shed), severe);
+            assert_eq!(bus.sample(1, shed, false), severe);
             let bus = StreamPressure::default();
             bus.detiles.store(8, Release);
-            assert_eq!(bus.sample(1, true, shed), active);
+            assert_eq!(bus.sample(1, shed, false), active);
             bus.detiles.store(24, Release);
-            assert_eq!(bus.sample(2, true, shed), severe);
+            assert_eq!(bus.sample(2, shed, false), severe);
             bus.publish(0, 0, false);
-            assert_eq!(bus.sample(500, true, shed), severe);
+            assert_eq!(bus.sample(500, shed, false), severe);
             assert!(!translate_inline(true, true, || unreachable!()));
             assert_eq!(translate_inline(true, false, || severe), shed);
             assert!(!translate_inline(true, false, || Calm));
@@ -3485,7 +3768,7 @@ mod scheduler_tests {
                 assert!(Arc::ptr_eq(&take_required(&mut queue, by_size).unwrap(), r));
             }
             let queue = Mutex::new(ReadyQueue { queue: VecDeque::from(pending.clone()), idle: 3 });
-            let (first, wake) = promote_pending(&mut pending, &queue, by_size);
+            let (first, wake) = promote_pending(&mut pending, &queue, by_size, false);
             assert!(Arc::ptr_eq(&first.unwrap(), &compute));
             assert_eq!(wake, 3);
             for (got, want) in pending.iter().zip(expected) {
@@ -3521,6 +3804,60 @@ mod scheduler_tests {
     }
 
     #[test]
+    fn workers_get_first_pick_and_submit_takes_the_smallest_fifo_tie() {
+        for n in [3, 20] {
+            let jobs: Vec<_> = (0..n).map(|i| {
+                let r = job(true);
+                r.handed_words.store(if i < 2 { 1 } else { i as u64 * 100 }, Release);
+                r
+            }).collect();
+            let mut pending = jobs.clone();
+            pending.push(jobs[0].clone());
+            let other = job(false);
+            let queue = Mutex::new(ReadyQueue { queue: jobs.iter().rev().cloned().collect(), idle: n });
+            held(&queue).queue.push_front(other.clone());
+            let (first, wake) = promote_pending(&mut pending, &queue, true, true);
+            assert!(first.is_none());
+            assert_eq!(wake, n);
+            let ready = &mut held(&queue).queue;
+            assert!(claim_pending(ready, &pending, true, 5, 6).is_none());
+            assert!(Arc::ptr_eq(&take_ready(ready, true, true).unwrap(), jobs.last().unwrap()));
+            for expected in &jobs[..2] {
+                assert!(Arc::ptr_eq(&claim_pending(ready, &pending, true, 6, 6).unwrap(), expected));
+            }
+            // Even if every spawn failed, the submitter makes progress.
+            while claim_pending(ready, &pending, true, 0, 0).is_some() {}
+            assert_eq!(ready.len(), 1);
+            assert!(Arc::ptr_eq(&ready[0], &other));
+        }
+    }
+
+    #[test]
+    fn simultaneous_worker_and_smallest_steals_have_one_owner_each() {
+        let jobs: Vec<_> = (1..=64).map(|words| {
+            let r = job(true);
+            r.handed_words.store(words, Release);
+            r
+        }).collect();
+        let ready = Mutex::new(VecDeque::from(jobs.clone()));
+        let start = std::sync::Barrier::new(2);
+        let claims = std::thread::scope(|scope| {
+            let worker = scope.spawn(|| {
+                start.wait();
+                std::iter::from_fn(|| take_required(&mut held(&ready), true)).collect::<Vec<_>>()
+            });
+            start.wait();
+            let mut claims: Vec<_> = std::iter::from_fn(|| {
+                claim_pending(&mut held(&ready), &jobs, true, 1, 1)
+            }).collect();
+            claims.extend(worker.join().unwrap());
+            claims
+        });
+        assert_eq!(claims.len(), jobs.len());
+        assert!(jobs.iter().all(|r| claims.iter().filter(|c| Arc::ptr_eq(c, r)).count() == 1));
+    }
+
+    #[test]
     fn promotion_orders_only_pending_work_and_claims_each_recording_once() {
         let [small, big, tie, running, other] = std::array::from_fn(|_| job(false));
         small.handed.store(10, Release);
@@ -3536,7 +3873,7 @@ mod scheduler_tests {
                 queue: VecDeque::from([other.clone(), tie.clone(), small.clone(), big.clone()]),
                 idle: 4,
             });
-            let (first, wake) = promote_pending(&mut pending, &queue, by_size);
+            let (first, wake) = promote_pending(&mut pending, &queue, by_size, false);
             let first = first.unwrap();
             assert_eq!(wake, 2);
             let expected = if by_size { [&big, &tie, &small] } else { [&small, &big, &tie] };
@@ -3577,7 +3914,7 @@ mod scheduler_tests {
                             hits.push_back(expected.remove(i).unwrap());
                         }
                     }
-                    let (first, wake) = promote_pending(&mut pending, &queue, by_size);
+                    let (first, wake) = promote_pending(&mut pending, &queue, by_size, false);
                     assert_eq!(first.as_ref().map(Arc::as_ptr), hits.pop_front().as_ref().map(Arc::as_ptr));
                     assert_eq!(wake, idle.min(hits.len()));
                     hits.append(&mut expected);
@@ -3596,7 +3933,7 @@ mod scheduler_tests {
             let submit = || {
                 let mut pending = jobs.clone();
                 gate.wait();
-                promote_pending(&mut pending, &queue, true).0.unwrap()
+                promote_pending(&mut pending, &queue, true, false).0.unwrap()
             };
             let a = scope.spawn(submit);
             let b = scope.spawn(submit);
@@ -3625,7 +3962,7 @@ mod scheduler_tests {
             queue: VecDeque::from([tiny_one_chunk.clone(), heavy_one_chunk.clone(), multi_chunk.clone()]),
             idle: 1,
         });
-        let (first, wake) = promote_pending(&mut pending, &queue, true);
+        let (first, wake) = promote_pending(&mut pending, &queue, true, false);
         assert!(Arc::ptr_eq(&first.unwrap(), &multi_chunk));
         // 2 remaining promoted items, but only 1 idle worker -> wake == 1.
         assert_eq!(wake, 1);
@@ -4924,10 +5261,10 @@ mod upload_tests {
 
                     let mut back = closed_list();
                     let back_this: This = (&raw mut *back).cast_const().cast();
-                    let abandoned = std::sync::atomic::AtomicBool::new(false);
+                    let recording = super::Recording::new(0);
 
                     barrier.wait();
-                    let (calls, closed) = super::translate(back_this, &stream, &abandoned);
+                    let (calls, closed) = super::translate(back_this, &stream, &recording);
                     assert_eq!(calls, 6); // RESET + 3 draws + 2 dispatches
                     assert!(!closed);
                 });
@@ -4975,8 +5312,8 @@ mod upload_tests {
             // Translate on a hostless back list (verifies SmallVec decode without panic/OOB).
             let mut back = closed_list();
             let back_this: This = (&raw mut *back).cast_const().cast();
-            let abandoned = std::sync::atomic::AtomicBool::new(false);
-            let (calls, closed) = super::translate(back_this, &stream, &abandoned);
+            let recording = super::Recording::new(0);
+            let (calls, closed) = super::translate(back_this, &stream, &recording);
             assert_eq!(calls, 1);
             assert!(!closed);
         }
