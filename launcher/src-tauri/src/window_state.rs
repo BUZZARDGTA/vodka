@@ -10,7 +10,7 @@ use std::{
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Manager, PhysicalPosition, PhysicalSize, Window, WindowEvent};
 
-use crate::{Config, Launcher, settings, settings_write};
+use crate::{Config, Launcher, config::Theme, settings, settings_write};
 
 const FILE: &str = "launcher-window.json";
 
@@ -237,19 +237,61 @@ fn build_windows_webview<T, E: std::fmt::Display>(
     }
 }
 
+#[cfg(any(windows, test))]
+fn parse_hex_rgb(hex: &str) -> Option<(u8, u8, u8)> {
+    let digits = hex.trim().strip_prefix('#')?;
+    if digits.len() != 6 || !digits.is_ascii() {
+        return None;
+    }
+    let r = u8::from_str_radix(&digits[0..2], 16).ok()?;
+    let g = u8::from_str_radix(&digits[2..4], 16).ok()?;
+    let b = u8::from_str_radix(&digits[4..6], 16).ok()?;
+    Some((r, g, b))
+}
+
+#[cfg(any(windows, test))]
+fn caption_colorref_and_dark(theme: Option<&Theme>) -> (u32, bool) {
+    let preset = theme.map(|t| t.preset.as_str()).unwrap_or("ember");
+    let default_hex = match preset {
+        "obsidian" => "#121212",
+        "paper" => "#fdfdfc",
+        "zinc" => "#1f1f23",
+        _ => "#141210",
+    };
+    let custom_hex = theme.and_then(|t| {
+        t.colors
+            .get("bg-elevated")
+            .or_else(|| t.colors.get("bg"))
+            .map(String::as_str)
+    });
+    let (r, g, b) = custom_hex
+        .and_then(parse_hex_rgb)
+        .or_else(|| parse_hex_rgb(default_hex))
+        .unwrap_or((0x14, 0x12, 0x10));
+    // Win32 COLORREF is 0x00BBGGRR.
+    let colorref = u32::from(r) | (u32::from(g) << 8) | (u32::from(b) << 16);
+    let luminance = 0.2126 * f32::from(r) + 0.7152 * f32::from(g) + 0.0722 * f32::from(b);
+    (colorref, luminance < 140.0)
+}
+
 #[cfg(windows)]
-fn disable_windows_accent_border(window: &Window) {
+fn apply_windows_chrome(window: &Window, theme: Option<&Theme>) {
     use windows::Win32::Foundation::HWND;
     use windows::Win32::Graphics::Dwm::{
-        DWMWA_BORDER_COLOR, DWMWA_COLOR_NONE, DWMWA_USE_IMMERSIVE_DARK_MODE, DwmSetWindowAttribute,
+        DWMWA_BORDER_COLOR, DWMWA_CAPTION_COLOR, DWMWA_COLOR_NONE, DWMWA_USE_IMMERSIVE_DARK_MODE,
+        DwmSetWindowAttribute,
     };
 
     let Ok(hwnd) = window.hwnd() else { return };
     let hwnd = HWND(hwnd.0);
-    // Remove Windows 11's accent-colored 1px DWM outline and keep the native
-    // window shadow dark. Safely ignored on Windows 10.
+    // Remove Windows 11's accent-colored 1px DWM outline on left/right/bottom
+    // (DWMWA_BORDER_COLOR = NONE) and paint the 1-2px non-client top inset that
+    // tao reserves on Windows 11 in the active theme's top background color
+    // (DWMWA_CAPTION_COLOR) so the Windows accent color never appears at the top.
+    // Safely ignored on Windows 10.
     let none: u32 = DWMWA_COLOR_NONE;
-    let dark: u32 = 1;
+    let (caption_color, is_dark) = caption_colorref_and_dark(theme);
+    let dark: u32 = u32::from(is_dark);
     // SAFETY: valid top-level HWND for `window` and matching 4-byte attribute values.
     unsafe {
         let _ = DwmSetWindowAttribute(
@@ -260,11 +302,27 @@ fn disable_windows_accent_border(window: &Window) {
         );
         let _ = DwmSetWindowAttribute(
             hwnd,
+            DWMWA_CAPTION_COLOR,
+            (&raw const caption_color).cast(),
+            size_of::<u32>() as u32,
+        );
+        let _ = DwmSetWindowAttribute(
+            hwnd,
             DWMWA_USE_IMMERSIVE_DARK_MODE,
             (&raw const dark).cast(),
             size_of::<u32>() as u32,
         );
     }
+}
+
+pub fn sync_windows_chrome(app: &AppHandle, theme: &Theme) {
+    #[cfg(windows)]
+    if let Some(webview) = app.get_webview_window("main") {
+        let window = webview.as_ref().window();
+        apply_windows_chrome(&window, Some(theme));
+    }
+    #[cfg(not(windows))]
+    let _ = (app, theme);
 }
 
 pub fn open(app: &AppHandle) -> anyhow::Result<()> {
@@ -282,7 +340,8 @@ pub fn open(app: &AppHandle) -> anyhow::Result<()> {
     let launcher = app.state::<Launcher>().inner().clone();
     let base = &launcher.base;
     let config = &app.config().app.windows[0];
-    let enabled = Config::read_saved(base).is_ok_and(|c| c.is_none_or(|c| c.remember_window_state));
+    let saved_config = Config::read_saved(base).ok().flatten();
+    let enabled = saved_config.as_ref().is_none_or(|c| c.remember_window_state);
     let saved = if enabled { read_saved(base) } else { None };
     let restore = saved.and_then(|p| {
         let monitors = app.available_monitors().ok()?;
@@ -313,7 +372,7 @@ pub fn open(app: &AppHandle) -> anyhow::Result<()> {
     let webview = webview?;
     let window = webview.as_ref().window();
     #[cfg(windows)]
-    disable_windows_accent_border(&window);
+    apply_windows_chrome(&window, saved_config.as_ref().map(|c| &c.theme));
     if let Some(p) = restore {
         // Placement is best effort. Some compositors do not allow positioning.
         let _ = window.set_position(PhysicalPosition::new(p.x, p.y));
@@ -602,5 +661,18 @@ mod tests {
         fs::remove_dir(dir.path().join(FILE)).unwrap();
         flush(&state, &cache);
         assert_eq!(read_saved(dir.path()), Some(NORMAL));
+    }
+
+    #[test]
+    fn windows_caption_color_matches_theme_top_surface_in_bgr_order() {
+        assert_eq!(caption_colorref_and_dark(None), (0x0010_1214, true));
+        let paper = Theme {
+            preset: "paper".into(),
+            colors: Default::default(),
+        };
+        assert_eq!(caption_colorref_and_dark(Some(&paper)), (0x00FC_FDFD, false));
+        let mut custom = Theme::default();
+        custom.colors.insert("bg-elevated".into(), "#112233".into());
+        assert_eq!(caption_colorref_and_dark(Some(&custom)), (0x0033_2211, true));
     }
 }

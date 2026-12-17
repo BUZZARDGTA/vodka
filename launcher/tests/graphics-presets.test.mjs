@@ -222,14 +222,16 @@ test('Graphics shows the active preset, gated Pro and a profile-scoped one-step 
   assert.deepEqual(segmentedTitleControls.frame_generation.map(o => o.value), ['default', '2x', '3x', '4x'])
   assert.deepEqual(segmentedTitleControls.frame_rate.map(o => o.value), ['default', '20', '30', '40', '60', '120'])
   app.hardware.vramBytes = 11.49 * 2 ** 30
+  assert.doesNotMatch(app.renderConsoleProfileControl(), /data-seg-value="ps5-pro"[^>]*disabled/)
+  assert.doesNotMatch(app.renderConsoleProfileControl(), /quick-hint/)
   app.applyConsoleProfile('ps5-pro')
-  assert.equal(app.writes.length, 0)
-  assert.match(app.renderConsoleProfileControl(), /Needs 12 GB VRAM.*disabled/s)
-  assert.match(app.fields(['console']), /Needs 12 GB VRAM.*disabled/s)
-  app.hardware.vramBytes = 11.5 * 2 ** 30
-  app.applyConsoleProfile('ps5-pro')
-  app.hardware.vramBytes = 8 * 2 ** 30
+  assert.equal(app.activeConsoleProfile(), 'ps5-pro')
+  assert.match(app.renderConsoleProfileControl(), /quick-hint reason">Needs 12 GB VRAM/)
+  assert.match(app.fields(['console']), /quick-hint reason">Needs 12 GB VRAM/)
+  app.hardware.vramBytes = 12 * 2 ** 30
   assert.doesNotMatch(app.renderConsoleProfileControl(), /Needs 12 GB VRAM/)
+  app.hardware.vramBytes = 8 * 2 ** 30
+  assert.match(app.renderConsoleProfileControl(), /quick-hint reason">Needs 12 GB VRAM/)
   assert.equal(app.config.activeProfile, 'Mine')
   app.applyGraphicsPreset('performance')
   app.config.launch.resolution = '1280x720'

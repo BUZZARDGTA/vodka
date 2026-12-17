@@ -196,7 +196,6 @@ export function applyWithUndo(edit: GraphicsPreset, label: string, tier?: string
 
 export function applyConsoleProfile(id: string): void {
   if (!['series-s', 'series-x', 'ps5-pro'].includes(id)) return
-  if (needsMoreVram(id) && activeConsoleProfile() !== id) return
   applyWithUndo(consoleProfileEdit(id), t('Console profile'))
 }
 

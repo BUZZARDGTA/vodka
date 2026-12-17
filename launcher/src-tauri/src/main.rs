@@ -350,6 +350,7 @@ fn updater_runtime_install_keeps_operations_exclusive_and_settings_available() {
 
 #[tauri::command]
 fn save_config(
+    app: AppHandle,
     state: State<'_, Launcher>,
     memory: State<'_, window_state::Memory>,
     config: Config,
@@ -357,6 +358,7 @@ fn save_config(
     let _lock = settings_write(&state.settings_io)?;
     reply(platform::ready(&state.base).and_then(|_| config.save(&state.base)))?;
     memory.set_enabled(config.remember_window_state);
+    window_state::sync_windows_chrome(&app, &config.theme);
     Ok(())
 }
 
