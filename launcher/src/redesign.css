@@ -62,30 +62,25 @@
 .brand {
   display: flex;
   align-items: center;
-  gap: 10px;
-  margin-right: 8px;
+  gap: 11px;
+  margin-right: 12px;
 }
 .brand .brand-mark {
   display: block;
-  width: 34px;
-  height: 34px;
+  width: 40px;
+  height: 40px;
   aspect-ratio: 360 / 363;
   flex-shrink: 0;
   pointer-events: none;
   user-select: none;
-  filter: drop-shadow(0 0 12px color-mix(in srgb, #ff7412 28%, transparent));
 }
 .brand b {
   font:
-    italic 900 28px/1 Archivo,
+    italic 900 34px/1 Archivo,
     system-ui;
-  letter-spacing: -0.6px;
+  letter-spacing: -0.7px;
   padding-right: 4px;
-  background: linear-gradient(180deg, var(--fg) 25%, color-mix(in srgb, var(--fg), var(--accent) 15%));
-  -webkit-background-clip: text;
-  background-clip: text;
-  color: transparent;
-  filter: drop-shadow(0 2px 12px color-mix(in srgb, var(--accent) 14%, transparent));
+  color: var(--fg);
 }
 .nav {
   position: relative;
@@ -1182,8 +1177,12 @@
     overflow-x: auto;
     scrollbar-width: none;
   }
+  .brand .brand-mark {
+    width: 32px;
+    height: 32px;
+  }
   .brand b {
-    font-size: 22px;
+    font-size: 25px;
   }
   .tabs kbd {
     display: none;
