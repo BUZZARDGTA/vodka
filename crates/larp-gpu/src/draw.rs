@@ -1221,18 +1221,28 @@ impl TableSnapshot {
         halves: &[u32],
         mut handle: impl FnMut(u32) -> u64,
     ) {
-        use crate::descriptor::{read_records_handles, read_records_table_batch};
+        use crate::descriptor::{read_records_handles, read_records_table_batch, read_records_table_batch_uninit};
         use crate::tablefill::INDEX;
-        self.entries.resize(built.entries.len(), [0; 4]);
+        let len = built.entries.len();
         self.handles.clear();
-        if all {
-            if let Some(table) = full_table {
+        if all && let Some(table) = full_table {
+            if len <= self.entries.len() {
+                self.entries.truncate(len);
                 read_records_table_batch(table, &built.entries, INDEX, &mut self.entries);
             } else {
-                self.handles.extend(built.entries.iter().map(|&e| handle(e & INDEX)));
-                read_records_handles(&self.handles, &mut self.entries);
+                self.entries.clear();
+                self.entries.reserve(len);
+                read_records_table_batch_uninit(table, &built.entries, INDEX, &mut self.entries.spare_capacity_mut()[..len]);
+                // SAFETY: the batch initializes every requested record on normal
+                // return, including nulls and retries. Unwinding leaves length zero.
+                unsafe { self.entries.set_len(len) };
             }
+        } else if all {
+            self.entries.resize(len, [0; 4]);
+            self.handles.extend(built.entries.iter().map(|&e| handle(e & INDEX)));
+            read_records_handles(&self.handles, &mut self.entries);
         } else {
+            self.entries.resize(len, [0; 4]);
             // A standing list only visits named or selected slots. Keep the
             // walk sparse even when one slot of a large table is owed.
             self.indices.clear();
@@ -1278,7 +1288,11 @@ impl TableSnapshot {
                 self.entries[i] = record;
             }
         }
-        self.capture_halves(halves, handle);
+        if halves.is_empty() {
+            self.halves.clear();
+        } else {
+            self.capture_halves(halves, handle);
+        }
     }
 
     fn capture_halves(&mut self, halves: &[u32], mut handle: impl FnMut(u32) -> u64) {
@@ -2952,7 +2966,21 @@ enum Source {
     Own(usize),
 }
 
-const STAGED_MEMO_LEN: usize = 512;
+const STAGED_MEMO_SETS: usize = 256;
+
+// Keep the two 16-byte candidates together. Verify the complete carried
+// payload only on a key hit: placed records can change their carried slot
+// while retaining the same view identity.
+#[derive(Clone, Copy, Default)]
+struct StagedMemoDetail {
+    carried: [[u32; 5]; 2],
+    mru: u8,
+}
+
+struct StagedMemoData {
+    entries: [[StagedMemoEntry; 2]; STAGED_MEMO_SETS],
+    details: [StagedMemoDetail; STAGED_MEMO_SETS],
+}
 
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
@@ -3017,24 +3045,159 @@ fn transient_mode() -> TransientMode {
     })
 }
 
+// Only populated slots need a word. The layout walk starts all other
+// words at title_null and at[] at zero. Preserve bytes in layout order and
+// shifts in slot order, which need not agree. Both slot numbers fit in u8.
 #[derive(Default)]
-struct TransientWay {
-    generation: u32,
-    hash: u64,
-    built: Built,
+struct CompactStanding {
+    part: u64,
+    list: u64,
+    live: u64,
+    heap: usize,
+    counts: Counts,
+    count: u32,
+    layout: u64,
+    revision: (u64, u64),
+    owed: u32,
+    lasts_mask: u8,
+    chunk: usize,
+    offset: u64,
+    len: u8,
+    bytes_len: u8,
+    shifted_len: u8,
+    entries: [u32; TRANSIENT_MAX_ENTRIES],
+    records: [[u64; 4]; TRANSIENT_MAX_ENTRIES],
+    words: [u32; TRANSIENT_MAX_ENTRIES],
+    bytes: [u8; TRANSIENT_MAX_ENTRIES],
+    shifted: [(u8, u8); TRANSIENT_MAX_ENTRIES],
+    owing: [u64; TRANSIENT_MAX_SLOTS as usize / 64],
+}
+
+impl CompactStanding {
+    fn save(&mut self, b: &Built) {
+        (self.part, self.list, self.live, self.heap) = (b.part, b.list, b.live, b.heap);
+        (self.counts, self.count, self.layout, self.revision) = (b.counts, b.count, b.layout, b.revision);
+        (self.owed, self.lasts_mask, self.chunk, self.offset) = (b.owed, b.lasts_mask, b.chunk, b.offset);
+        let len = b.entries.len();
+        self.len = len as u8;
+        self.entries[..len].copy_from_slice(&b.entries);
+        self.records[..len].copy_from_slice(&b.records);
+        self.owing[..b.owing.len()].copy_from_slice(&b.owing);
+        for (word, &e) in self.words.iter_mut().zip(&b.entries) {
+            *word = b.words[(e & crate::tablefill::INDEX) as usize];
+        }
+        self.bytes_len = b.bytes.len() as u8;
+        for (dst, &k) in self.bytes.iter_mut().zip(&b.bytes) {
+            *dst = k as u8;
+        }
+        self.shifted_len = b.shifted.len() as u8;
+        for (dst, &(k, shift)) in self.shifted.iter_mut().zip(&b.shifted) {
+            *dst = (k as u8, shift);
+        }
+    }
+
+    fn restore_into(&self, b: &mut Built, null: u32) {
+        b.made = true;
+        b.prior = false;
+        b.found.clear();
+        (b.part, b.list, b.live, b.heap, b.writes) = (self.part, self.list, self.live, self.heap, 0);
+        (b.counts, b.count, b.layout, b.revision) = (self.counts, self.count, self.layout, self.revision);
+        (b.owed, b.lasts_mask, b.chunk, b.offset) = (self.owed, self.lasts_mask, self.chunk, self.offset);
+        let len = usize::from(self.len);
+        let count = self.count as usize;
+        b.entries.clear();
+        b.entries.extend_from_slice(&self.entries[..len]);
+        b.records.clear();
+        b.records.extend_from_slice(&self.records[..len]);
+        b.owing.clear();
+        b.owing.extend_from_slice(&self.owing[..count.div_ceil(64)]);
+        b.words.clear();
+        b.words.resize(count, null);
+        b.at.clear();
+        b.at.resize(count, 0);
+        for (i, &e) in b.entries.iter().enumerate() {
+            let k = (e & crate::tablefill::INDEX) as usize;
+            b.at[k] = i as u16 + 1;
+            b.words[k] = self.words[i];
+        }
+        b.bytes.clear();
+        b.bytes.extend(self.bytes[..usize::from(self.bytes_len)].iter().map(|&k| u32::from(k)));
+        b.shifted.clear();
+        b.shifted.extend(self.shifted[..usize::from(self.shifted_len)].iter().map(|&(k, s)| (u32::from(k), s)));
+    }
 }
 
 #[derive(Default)]
-struct TransientSet {
-    ways: [TransientWay; 2],
+struct TransientWay<T> {
+    generation: u32,
+    hash: u64,
+    built: T,
+}
+
+#[derive(Default)]
+struct TransientSet<T> {
+    ways: [TransientWay<T>; 2],
     mru: usize,
+}
+
+impl<T> TransientSet<T> {
+    fn find(&mut self, generation: u32, hash: u64, matches: impl Fn(&T) -> bool) -> Option<&T> {
+        for i in [self.mru, self.mru ^ 1] {
+            let way = &self.ways[i];
+            if way.generation == generation && way.hash == hash && matches(&way.built) {
+                self.mru = i;
+                return Some(&way.built);
+            }
+        }
+        None
+    }
+
+    fn replace(&mut self, generation: u32, hash: u64) -> &mut T {
+        self.mru ^= 1;
+        let way = &mut self.ways[self.mru];
+        way.generation = generation;
+        way.hash = hash;
+        &mut way.built
+    }
+}
+
+type CompactTransientTableCache = Vec<TransientSet<CompactStanding>>;
+
+enum TransientStorage {
+    Compact(CompactTransientTableCache),
+    Legacy(Vec<TransientSet<Built>>),
+}
+
+impl Default for TransientStorage {
+    fn default() -> Self {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if *ON.get_or_init(|| opt_flag("LARP_COMPACT_TRANSIENT_CACHE")) {
+            Self::Compact(Vec::new())
+        } else {
+            Self::Legacy(Vec::new())
+        }
+    }
+}
+
+enum TransientHit<'a> {
+    Compact(&'a CompactStanding),
+    Legacy(&'a Built),
+}
+
+impl TransientHit<'_> {
+    fn restore_into(self, dst: &mut Built, null: u32) {
+        match self {
+            Self::Compact(b) => b.restore_into(dst, null),
+            Self::Legacy(b) => dst.copy_standing(b),
+        }
+    }
 }
 
 #[derive(Default)]
 struct TransientTableCache {
     scope: Option<(u64, StagedScope)>,
     generation: u32,
-    sets: Vec<TransientSet>,
+    storage: TransientStorage,
 }
 
 impl TransientTableCache {
@@ -3047,8 +3210,16 @@ impl TransientTableCache {
         if self.scope != Some((part, scope)) {
             self.scope = Some((part, scope));
             self.generation = self.generation.wrapping_add(1);
-            if self.generation == 0 {
-                self.sets.clear();
+            // Allocate one slab at first use. Retain it across list resets.
+            // On wrap, stale ways must be discarded before reusing epoch 1.
+            if self.generation <= 1 {
+                match &mut self.storage {
+                    TransientStorage::Compact(sets) => {
+                        sets.clear();
+                        sets.resize_with(TRANSIENT_SETS, TransientSet::default);
+                    }
+                    TransientStorage::Legacy(sets) => sets.clear(),
+                }
                 self.generation = 1;
             }
         }
@@ -3065,37 +3236,39 @@ impl TransientTableCache {
         h ^ (h >> 32)
     }
 
-    fn lookup(&mut self, hash: u64, layout: u64, count: u32, entries: &[u32], records: &[[u64; 4]]) -> Option<&Built> {
+    fn lookup(&mut self, hash: u64, layout: u64, count: u32, entries: &[u32], records: &[[u64; 4]]) -> Option<TransientHit<'_>> {
         self.scope?;
-        let set = self.sets.get_mut(hash as usize & (TRANSIENT_SETS - 1))?;
-        for i in [set.mru, set.mru ^ 1] {
-            let way = &set.ways[i];
-            let b = &way.built;
-            if way.generation == self.generation && way.hash == hash && b.layout == layout && b.count == count
-                && b.entries.len() == entries.len() && b.records.len() == records.len()
-                && b.entries.iter().zip(entries).all(|(a, b)| (a ^ b) & TABLE_SHAPE == 0)
-                && b.records.iter().zip(records).all(|(a, b)| records_eq_nonzero(a, b))
-            {
-                set.mru = i;
-                return Some(b);
-            }
+        let index = hash as usize & (TRANSIENT_SETS - 1);
+        let matches = |saved: &[u32], words: &[[u64; 4]]| {
+            saved.len() == entries.len() && words.len() == records.len()
+                && saved.iter().zip(entries).all(|(a, b)| (a ^ b) & TABLE_SHAPE == 0)
+                && words.iter().zip(records).all(|(a, b)| records_eq_nonzero(a, b))
+        };
+        match &mut self.storage {
+            TransientStorage::Compact(sets) => sets[index].find(self.generation, hash, |b| {
+                let n = usize::from(b.len);
+                b.layout == layout && b.count == count && matches(&b.entries[..n], &b.records[..n])
+            }).map(TransientHit::Compact),
+            TransientStorage::Legacy(sets) => sets.get_mut(index)?.find(self.generation, hash, |b| {
+                b.layout == layout && b.count == count && matches(&b.entries, &b.records)
+            }).map(TransientHit::Legacy),
         }
-        None
     }
 
     fn remember(&mut self, hash: u64, built: &Built, region: (u32, u32), null: u32, seen: &Seen) {
         if self.scope.is_none() || !built.cacheable_transient(region, null, seen) {
             return;
         }
-        if self.sets.is_empty() {
-            self.sets.resize_with(TRANSIENT_SETS, TransientSet::default);
+        let index = hash as usize & (TRANSIENT_SETS - 1);
+        match &mut self.storage {
+            TransientStorage::Compact(sets) => sets[index].replace(self.generation, hash).save(built),
+            TransientStorage::Legacy(sets) => {
+                if sets.is_empty() {
+                    sets.resize_with(TRANSIENT_SETS, TransientSet::default);
+                }
+                sets[index].replace(self.generation, hash).copy_standing(built);
+            }
         }
-        let set = &mut self.sets[hash as usize & (TRANSIENT_SETS - 1)];
-        set.mru ^= 1;
-        let way = &mut set.ways[set.mru];
-        way.built.copy_standing(built);
-        way.generation = self.generation;
-        way.hash = hash;
     }
 }
 
@@ -3104,6 +3277,9 @@ impl Built {
         self.made && self.layout != 0 && self.count <= TRANSIENT_MAX_SLOTS
             && (1..=TRANSIENT_MAX_ENTRIES).contains(&self.entries.len())
             && self.entries.len() == self.records.len()
+            && self.words.len() == self.count as usize && self.at.len() == self.words.len()
+            && self.owing.len() == self.words.len().div_ceil(64)
+            && self.bytes.len() <= self.entries.len() && self.shifted.len() <= self.entries.len()
             && self.entries.iter().enumerate().all(|(i, &e)| {
                 let k = (e & crate::tablefill::INDEX) as usize;
                 let word = self.words[k];
@@ -3162,7 +3338,7 @@ impl Built {
 /// changes and PUBLISHED covers mip exchanges after removal from the index.
 /// Never retain a Taken pointer or a readability decision here.
 struct StagedMemo {
-    entries: Box<[StagedMemoEntry; STAGED_MEMO_LEN]>,
+    data: Box<StagedMemoData>,
     epoch: u16,
     scope: StagedScope,
     enabled: bool,
@@ -3172,7 +3348,10 @@ impl Default for StagedMemo {
     fn default() -> Self {
         static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         Self {
-            entries: Box::new([StagedMemoEntry::default(); STAGED_MEMO_LEN]),
+            data: Box::new(StagedMemoData {
+                entries: [[StagedMemoEntry::default(); 2]; STAGED_MEMO_SETS],
+                details: [StagedMemoDetail::default(); STAGED_MEMO_SETS],
+            }),
             epoch: 1,
             scope: StagedScope::default(),
             enabled: *ON.get_or_init(|| opt_flag("LARP_STAGED_MEMO")),
@@ -3185,11 +3364,16 @@ impl StagedMemo {
     fn sync(&mut self, scope: StagedScope) {
         if self.scope != scope {
             self.scope = scope;
-            self.epoch = self.epoch.wrapping_add(1);
-            if self.epoch == 0 {
-                self.entries.fill(StagedMemoEntry::default());
-                self.epoch = 1;
-            }
+            self.invalidate();
+        }
+    }
+
+    #[inline]
+    fn invalidate(&mut self) {
+        self.epoch = self.epoch.wrapping_add(1);
+        if self.epoch == 0 {
+            self.data.entries.fill([StagedMemoEntry::default(); 2]);
+            self.epoch = 1;
         }
     }
 
@@ -3210,36 +3394,56 @@ impl StagedMemo {
 
     #[inline]
     fn index(key: u64) -> usize {
-        (key.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> (64 - STAGED_MEMO_LEN.ilog2())) as usize
+        (key.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> (64 - STAGED_MEMO_SETS.ilog2())) as usize
     }
 
     #[inline]
-    fn insert(&mut self, key: u64, slot: u32, texture: bool, shape: u8, shift: u8) {
+    fn insert(&mut self, record: &crate::descriptor::Record, slot: u32, texture: bool, shape: u8, shift: u8) {
+        let key = Self::key(record);
         // SHIFT_STRUCTURE is a marker, never a raw buffer bias.
-        if self.enabled && key != 0 && shift < 16 {
-            self.entries[Self::index(key)] = StagedMemoEntry {
-                key, slot, epoch: self.epoch, shape, flags: (shift << 1) | u8::from(texture),
-            };
+        if !self.enabled || key == 0 || shift >= 16 {
+            return;
         }
+        let index = Self::index(key);
+        let ways = &mut self.data.entries[index];
+        let detail = &mut self.data.details[index];
+        // Replace a changed carry for the same identity, never leave two
+        // answers for it. Otherwise prefer an expired way, then the LRU.
+        let i = if ways[0].key == key && ways[0].epoch == self.epoch {
+            0
+        } else if ways[1].key == key && ways[1].epoch == self.epoch {
+            1
+        } else if ways[0].epoch != self.epoch {
+            0
+        } else if ways[1].epoch != self.epoch {
+            1
+        } else {
+            usize::from(detail.mru ^ 1)
+        };
+        ways[i] = StagedMemoEntry {
+            key, slot, epoch: self.epoch, shape, flags: (shift << 1) | u8::from(texture),
+        };
+        detail.carried[i] = record.carried;
+        detail.mru = i as u8;
     }
 
     #[inline]
     fn read_again(
-        &self,
-        key: u64,
+        &mut self,
+        record: &crate::descriptor::Record,
         region: (u32, u32),
         word: u32,
         seen: &mut Seen,
         ready: impl FnOnce(&mut Seen, usize, bool) -> Option<Lasts>,
     ) -> Option<(bool, Lasts)> {
-        let (entry, lasts) = self.repeat(key, region, seen, true, None, ready)?;
+        let (entry, lasts) = self.repeat(record, region, seen, true, None, ready)?;
         (entry.slot == word).then_some((entry.texture(), lasts?))
     }
 
     #[inline]
     fn repeat(
-        &self,
-        key: u64,
+        &mut self,
+        record: &crate::descriptor::Record,
         (base, slots): (u32, u32),
         seen: &mut Seen,
         read: bool,
@@ -3249,13 +3453,20 @@ impl StagedMemo {
         if !self.enabled {
             return None;
         }
-        let e = self.entries[Self::index(key)];
+        let key = Self::key(record);
+        let index = Self::index(key);
+        let ways = &self.data.entries[index];
+        let detail = &mut self.data.details[index];
+        let i = usize::from(ways[0].key != key || ways[0].epoch != self.epoch);
+        let e = ways[i];
         let result = if key != 0 && e.epoch == self.epoch && e.key == key
+            && detail.carried[i] == record.carried
             && shape.is_none_or(|expected| e.shape == expected)
             && let Some(n) = crate::descriptor::stage::numbered_in(base, slots, e.slot)
             && seen.named.test(n)
         {
             let lasts = ready(seen, n, e.texture());
+            detail.mru = i as u8;
             (lasts.is_some() || !read).then_some((e, lasts))
         } else {
             None
@@ -5246,7 +5457,7 @@ impl State {
             raw_list,
             live,
             seen,
-            staged_memo: _,
+            staged_memo,
             transient_tables,
             root_uav_slots,
             table_slots,
@@ -5350,6 +5561,7 @@ impl State {
         *raw_list = 0;
         live.end();
         seen.clear();
+        staged_memo.invalidate();
         transient_tables.invalidate();
         root_uav_slots.reuse();
         table_slots.iter_mut().flatten().for_each(SlotTable::forget);
@@ -5714,6 +5926,7 @@ impl State {
             at.built.prior |= at.built.made;
             // A ring refill can overwrite a table still bound through any
             // other slot, including the other graphics/compute root set.
+            self.staged_memo.invalidate();
             let cache = &mut self.promoted_stage_cache;
             cache.transient_fill_gen = cache.transient_fill_gen.wrapping_add(1);
             if cache.transient_fill_gen == 0 {
@@ -8970,6 +9183,7 @@ impl State {
     }
 
     fn invalidate_bundle_views(&mut self) {
+        self.staged_memo.invalidate();
         self.held_raw_bufs = HeldRawBufs::default();
         self.fed_table_srv_cache.clear();
         self.bundle_cache.clear();
@@ -9970,10 +10184,9 @@ impl State {
         static ARRAYS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         let adapt = |actual| matches!((base_shape, actual), (7, 2) | (0x47, 0x42))
             && *ARRAYS.get_or_init(|| opt_flag("LARP_ARRAY_VIEWS"));
-        let key = StagedMemo::key(&r);
         if let Some(region) = staged_here
             && let Some((e, _)) = self.staged_memo.repeat(
-                key, region, &mut self.seen, true, Some(base_shape),
+                &r, region, &mut self.seen, true, Some(base_shape),
                 |seen, n, texture| seen.ready(list, n, kind, texture),
             )
         {
@@ -9994,7 +10207,7 @@ impl State {
         {
             let actual = host.slot_shape(q.index);
             let shift = host.slot_shift(q.index);
-            self.staged_memo.insert(key, q.index, q.texture, actual, shift);
+            self.staged_memo.insert(&r, q.index, q.texture, actual, shift);
             if actual == base_shape {
                 let bias = if is_raw_view { u32::from(shift) } else { 0 };
                 inc_promoted_table_srv(if is_raw_srv { 2 } else { 4 });
@@ -10040,7 +10253,7 @@ impl State {
                     let actual = host.slot_shape(index);
                     let shift = host.slot_shift(index);
                     if n.is_some() && why == 0 {
-                        self.staged_memo.insert(key, index, texture, actual, shift);
+                        self.staged_memo.insert(&r, index, texture, actual, shift);
                     }
                     if actual == base_shape {
                         if !view_steady || uav {
@@ -10755,7 +10968,7 @@ impl State {
                 if let Some(saved) = self.transient_tables.lookup(hash, layout, count, &built.entries, &snapshot.entries) {
                     hit = true;
                     if matches!(mode, TransientMode::Reuse) {
-                        built.copy_standing(saved);
+                        saved.restore_into(built, host.title_null());
                         built.check_transient_reads(reads, |word, kind, texture| {
                             crate::descriptor::stage::numbered_in(base, slots, word).is_some_and(|n| {
                                 self.seen.named.test(n) && self.seen.ready(list, n, kind, texture).is_some()
@@ -11126,7 +11339,7 @@ impl State {
         if let Some(DecodedRecord::Staged(r)) = record
             && let Some(region) = staged_here
             && let Some((texture, lasts)) = self.staged_memo.read_again(
-                StagedMemo::key(&r), region, word, &mut self.seen,
+                &r, region, word, &mut self.seen,
                 |seen, n, texture| seen.ready(list, n, kind, texture),
             )
         {
@@ -11371,7 +11584,7 @@ impl State {
         if let Some(region) = staged_here
             && let Some(r) = &record
             && let Some((e, ready)) = self.staged_memo.repeat(
-                StagedMemo::key(r), region, &mut self.seen, read, None,
+                r, region, &mut self.seen, read, None,
                 |seen, n, texture| seen.ready(list, n, kind, texture),
             )
         {
@@ -11395,7 +11608,7 @@ impl State {
                 // an unread quick answer that might still carry such a note.
                 if self.staged_memo.enabled && (!cfg!(feature = "diagnostics") || ready.is_some()) {
                     self.staged_memo.insert(
-                        StagedMemo::key(r), q.index, q.texture, host.slot_shape(q.index), host.slot_shift(q.index),
+                        r, q.index, q.texture, host.slot_shape(q.index), host.slot_shift(q.index),
                     );
                 }
                 #[cfg(feature = "diagnostics")]
@@ -11456,7 +11669,7 @@ impl State {
                     debug_assert_eq!(texture, crate::descriptor::host::is_texture_view(taken.view()));
                     if self.staged_memo.enabled && n.is_some() && why == 0 {
                         self.staged_memo.insert(
-                            StagedMemo::key(&r), index, texture, host.slot_shape(index), host.slot_shift(index),
+                            &r, index, texture, host.slot_shape(index), host.slot_shift(index),
                         );
                     }
                     // (A view whose making noted something is made
@@ -13612,13 +13825,17 @@ mod tests {
         }
     }
 
+    fn memo_record(key: u64) -> crate::descriptor::Record {
+        crate::descriptor::Record { generation: (key >> 32) as u32, i: key as u32, carried: [0; 5] }
+    }
+
     #[test]
     fn read_entry_memo_requires_matching_slot_and_ready() {
         let mut memo = StagedMemo { enabled: true, ..Default::default() };
         let mut seen = Seen::default();
         seen.named.set(2);
-        memo.insert(42, 12, true, 0, 0);
-        let read = |seen: &mut Seen, word| memo.read_again(42, (10, 3), word, seen, |s, n, texture| {
+        memo.insert(&memo_record(42), 12, true, 0, 0);
+        let mut read = |seen: &mut Seen, word| memo.read_again(&memo_record(42), (10, 3), word, seen, |s, n, texture| {
             s.ready_with(n, ResourceType::Srv, texture, |_| {})
         });
         assert_eq!(read(&mut seen, 12), None);
@@ -13647,6 +13864,103 @@ mod tests {
     }
 
     #[test]
+    fn transient_storage_and_memo_follow_runtime_flags() {
+        let state = State::default();
+        assert_eq!(matches!(state.transient_tables.storage, TransientStorage::Compact(_)),
+            opt_flag("LARP_COMPACT_TRANSIENT_CACHE"));
+        assert_eq!(state.staged_memo.enabled, opt_flag("LARP_STAGED_MEMO"));
+    }
+
+    #[test]
+    fn compact_transient_round_trip_matches_legacy_for_sparse_and_dense_layouts() {
+        let (mut b, seen, scope) = transient_fixture();
+        let mut compact = TransientTableCache { storage: TransientStorage::Compact(Vec::new()), ..Default::default() };
+        let mut legacy = TransientTableCache { storage: TransientStorage::Legacy(Vec::new()), ..Default::default() };
+        let mut dst = Built::default();
+        let mut expected = Built::default();
+        b.part = 8;
+        b.revision = (5, 6);
+        b.offset = u64::MAX - 1023;
+        b.counts.buffers = 8;
+        b.counts.objects = 9;
+        b.counts.textures = 10;
+        for (count, len) in [(256, 32), (32, 32), (65, 3), (1, 1), (64, 1), (255, 31)] {
+            b.count = count;
+            b.words = vec![99; count as usize];
+            b.at = vec![0; count as usize];
+            b.entries.clear();
+            b.records.clear();
+            b.bytes.clear();
+            b.shifted.clear();
+            for i in 0..len {
+                let k = count - 1 - i * (count / len);
+                let mut e = k | if i % 2 == 0 { OWED } else { 0 };
+                b.at[k as usize] = i as u16 + 1;
+                b.words[k as usize] = if i % 3 == 0 {
+                    e |= (Own::Place as u32) << OWN_SHIFT;
+                    b.bytes.push(k);
+                    larp_shader::emit::CONSTANTS_IN_HEAP | k
+                } else {
+                    b.shifted.push((k, (i % 3) as u8));
+                    10 + i % 2
+                };
+                b.entries.push(e);
+                b.records.push([u64::from(k) + 1; 4]);
+            }
+            b.shifted.reverse();
+            b.owe();
+            for (cache, out) in [(&mut compact, &mut dst), (&mut legacy, &mut expected)] {
+                cache.sync(b.part, scope);
+                cache.remember(3, &b, (10, 2), 99, &seen);
+                out.prior = true;
+                out.found.push(1);
+                out.writes = 123;
+                cache.lookup(3, b.layout, count, &b.entries, &b.records).unwrap().restore_into(out, 99);
+                assert!(out.made && !out.prior && out.found.is_empty() && out.writes == 0);
+                assert_eq!((out.part, out.list, out.live, out.heap), (b.part, b.list, b.live, b.heap));
+                assert_eq!((out.count, out.layout, out.revision), (count, b.layout, b.revision));
+                assert_eq!((out.chunk, out.offset, out.owed, out.lasts_mask), (b.chunk, b.offset, b.owed, b.lasts_mask));
+                assert!(out.counts == b.counts);
+            }
+            assert_eq!(dst.entries, expected.entries);
+            assert_eq!(dst.records, expected.records);
+            assert_eq!(dst.words, expected.words);
+            assert_eq!(dst.at, expected.at);
+            assert_eq!(dst.owing, expected.owing);
+            assert_eq!(dst.bytes, expected.bytes);
+            assert_eq!(dst.shifted, expected.shifted);
+        }
+    }
+
+    #[test]
+    fn compact_transient_slab_survives_eviction_clear_and_wrap() {
+        assert!(!std::mem::needs_drop::<TransientSet<CompactStanding>>());
+        let (b, seen, scope) = transient_fixture();
+        let mut state = State::default();
+        state.transient_tables.storage = TransientStorage::Compact(Vec::new());
+        let slab = |state: &State| {
+            let TransientStorage::Compact(sets) = &state.transient_tables.storage else { unreachable!() };
+            assert_eq!(sets.len(), TRANSIENT_SETS);
+            (sets.as_ptr(), sets.capacity())
+        };
+        state.transient_tables.sync(0, scope);
+        let initial = slab(&state);
+        for hash in 0..(TRANSIENT_SETS * 4) as u64 {
+            state.transient_tables.remember(hash, &b, (10, 2), 99, &seen);
+        }
+        let h = (TRANSIENT_SETS * 4 - 1) as u64;
+        let hit = |cache: &mut TransientTableCache| cache.lookup(h, b.layout, b.count, &b.entries, &b.records).is_some();
+        assert!(hit(&mut state.transient_tables));
+        state.clear();
+        assert_eq!(slab(&state), initial);
+        assert!(!hit(&mut state.transient_tables));
+        state.transient_tables.generation = u32::MAX;
+        state.transient_tables.sync(0, scope);
+        assert_eq!(slab(&state), initial);
+        assert!(!hit(&mut state.transient_tables));
+    }
+
+    #[test]
     fn transient_alternating_collision_chain_requires_exact_records_and_shape() {
         let (a, seen, scope) = transient_fixture();
         let mut cache = TransientTableCache::default();
@@ -13657,7 +13971,11 @@ mod tests {
         b.offset = 256;
         b.records[1][3] ^= 1;
         let find = |cache: &mut TransientTableCache, built: &Built| {
-            cache.lookup(h, built.layout, built.count, &built.entries, &built.records).map(|b| b.offset)
+            cache.lookup(h, built.layout, built.count, &built.entries, &built.records).map(|hit| {
+                let mut dst = Built::default();
+                hit.restore_into(&mut dst, 99);
+                dst.offset
+            })
         };
         cache.remember(h, &a, (10, 2), 99, &seen);
         assert_eq!(find(&mut cache, &b), None);
@@ -13718,7 +14036,7 @@ mod tests {
         prime(&mut state.transient_tables);
         state.transient_tables.generation = u32::MAX;
         state.transient_tables.sync(1, scope);
-        assert!(state.transient_tables.sets.is_empty());
+        assert!(!hits(&mut state.transient_tables));
     }
 
     #[test]
@@ -13788,8 +14106,8 @@ mod tests {
         seen.named.set(2);
         let key = StagedMemo::key(&crate::descriptor::Record { generation: 3, i: 11, carried: [0; 5] });
         assert_eq!(key, (3 << 32) | 11);
-        let mut hit = |memo: &StagedMemo, key, region| {
-            memo.repeat(key, region, &mut seen, true, Some(11), |_, n, texture| {
+        let mut hit = |memo: &mut StagedMemo, key, region| {
+            memo.repeat(&memo_record(key), region, &mut seen, true, Some(11), |_, n, texture| {
                 assert_eq!(n, 2);
                 assert!(!texture);
                 Some(Lasts::Buffers)
@@ -13804,28 +14122,91 @@ mod tests {
             StagedScope { published: 7, ..scope },
         ] {
             memo.sync(scope);
-            memo.insert(key, 12, false, 11, 12);
+            memo.insert(&memo_record(key), 12, false, 11, 12);
             memo.sync(scope);
-            assert_eq!(hit(&memo, key, (10, 3)), Some((12, 11, 12)));
-            assert_eq!(hit(&memo, key, (10, 2)), None);
-            assert_eq!(hit(&memo, key, (13, 3)), None);
+            assert_eq!(hit(&mut memo, key, (10, 3)), Some((12, 11, 12)));
+            assert_eq!(hit(&mut memo, key, (10, 2)), None);
+            assert_eq!(hit(&mut memo, key, (13, 3)), None);
             memo.sync(changed);
-            assert_eq!(hit(&memo, key, (10, 3)), None);
-            assert_eq!(memo.entries[StagedMemo::index(key)].key, key);
+            assert_eq!(hit(&mut memo, key, (10, 3)), None);
+            assert_eq!(memo.data.entries[StagedMemo::index(key)][0].key, key);
         }
-        memo.insert(key, 12, false, 10, 0);
-        assert_eq!(hit(&memo, key, (10, 3)), None); // typed view needs reinterpretation
+        memo.insert(&memo_record(key), 12, false, 10, 0);
+        assert_eq!(hit(&mut memo, key, (10, 3)), None); // typed view needs reinterpretation
         memo.epoch = 1;
-        memo.insert(key, 12, false, 11, 12);
+        memo.insert(&memo_record(key), 12, false, 11, 12);
         memo.epoch = u16::MAX;
         memo.observe_move(99);
         assert_eq!(memo.epoch, 1);
-        assert_eq!(hit(&memo, key, (10, 3)), None);
-        memo.insert(0, 12, false, 11, 0);
-        assert_eq!(hit(&memo, 0, (10, 3)), None);
+        assert_eq!(hit(&mut memo, key, (10, 3)), None);
+        memo.insert(&memo_record(0), 12, false, 11, 0);
+        assert_eq!(hit(&mut memo, 0, (10, 3)), None);
         let collision = (1..).find(|&k| StagedMemo::index(k) == StagedMemo::index(key)).unwrap();
-        memo.insert(collision, 12, false, 11, 0);
-        assert_eq!(hit(&memo, key, (10, 3)), None);
+        memo.insert(&memo_record(collision), 12, false, 11, 0);
+        assert_eq!(hit(&mut memo, key, (10, 3)), None);
+    }
+
+    #[test]
+    fn staged_memo_two_ways_evict_lru_and_reject_mutated_carries() {
+        let mut memo = StagedMemo { enabled: true, ..Default::default() };
+        let mut seen = Seen::default();
+        seen.named.set(0);
+        seen.named.set(1);
+        let mut keys = (1..).filter(|&key| StagedMemo::index(key) == 0).map(memo_record);
+        let (a, b, c) = (keys.next().unwrap(), keys.next().unwrap(), keys.next().unwrap());
+        let mut hit = |memo: &mut StagedMemo, r: &crate::descriptor::Record| {
+            memo.repeat(r, (10, 2), &mut seen, true, None, |_, _, _| Some(Lasts::List)).map(|(e, _)| e.slot)
+        };
+        memo.insert(&a, 10, false, 1, 0);
+        memo.insert(&b, 11, true, 2, 4);
+        assert_eq!(hit(&mut memo, &b), Some(11));
+        assert_eq!(hit(&mut memo, &a), Some(10));
+        memo.insert(&c, 11, false, 1, 0);
+        assert_eq!(hit(&mut memo, &b), None);
+        assert_eq!(hit(&mut memo, &a), Some(10));
+        for word in 0..5 {
+            let mut changed = a;
+            changed.carried[word] = 1;
+            assert_eq!(hit(&mut memo, &changed), None);
+            memo.insert(&changed, 11, false, 1, 0);
+            assert_eq!(hit(&mut memo, &a), None);
+            assert_eq!(hit(&mut memo, &changed), Some(11));
+            memo.insert(&a, 10, false, 1, 0);
+        }
+        assert_eq!(hit(&mut memo, &c), Some(11));
+        memo.observe_move(1);
+        assert_eq!(hit(&mut memo, &a), None);
+        assert_eq!(hit(&mut memo, &c), None);
+        memo.insert(&c, 10, false, 1, 0);
+        memo.enabled = false;
+        assert_eq!(hit(&mut memo, &c), None);
+        memo.insert(&a, 10, false, 1, 0);
+        memo.enabled = true;
+        assert_eq!(hit(&mut memo, &a), None);
+    }
+
+    #[test]
+    fn staged_memo_resets_on_fill_rollback_and_list_release() {
+        let mut state = State::default();
+        state.staged_memo.enabled = true;
+        let mut seen = Seen::default();
+        seen.named.set(0);
+        let r = memo_record(5);
+        let mut hit = |s: &mut State| {
+            s.staged_memo.repeat(&r, (10, 1), &mut seen, false, None, |_, _, _| None).is_some()
+        };
+        let resets: [fn(&mut State); 4] = [
+            State::tables_done,
+            State::clear,
+            |s| s.set_table_noted(false, 0, 0x1000, Some(1)),
+            |s| { assert!(s.try_table_slots(|_| None).is_none()); },
+        ];
+        for reset in resets {
+            state.staged_memo.insert(&r, 10, false, 0, 0);
+            assert!(hit(&mut state));
+            reset(&mut state);
+            assert!(!hit(&mut state));
+        }
     }
 
     #[test]
@@ -13833,8 +14214,8 @@ mod tests {
         let mut memo = StagedMemo { enabled: true, ..Default::default() };
         let mut seen = Seen::default();
         let mut readable_calls = 0;
-        let mut bind = |memo: &StagedMemo, seen: &mut Seen, kind, read, invalidate| {
-            let result = memo.repeat(42, (10, 4), seen, read, None, |seen, n, texture| {
+        let mut bind = |memo: &mut StagedMemo, seen: &mut Seen, kind, read, invalidate| {
+            let result = memo.repeat(&memo_record(42), (10, 4), seen, read, None, |seen, n, texture| {
                 seen.ready_with(n, kind, texture, |seen| {
                     if invalidate {
                         seen.empty_list_bits();
@@ -13846,22 +14227,22 @@ mod tests {
             }
             result.map(|(_, lasts)| lasts)
         };
-        memo.insert(42, 12, true, 2, 0);
+        memo.insert(&memo_record(42), 12, true, 2, 0);
         seen.texture.set(2);
-        assert_eq!(bind(&memo, &mut seen, ResourceType::Srv, true, false), None); // unnamed
+        assert_eq!(bind(&mut memo, &mut seen, ResourceType::Srv, true, false), None); // unnamed
         seen.named.set(2);
-        assert_eq!(bind(&memo, &mut seen, ResourceType::Srv, true, false), Some(Some(Lasts::Textures)));
-        assert_eq!(bind(&memo, &mut seen, ResourceType::Uav, true, false), None);
-        assert_eq!(bind(&memo, &mut seen, ResourceType::Srv, true, true), None);
-        assert_eq!(bind(&memo, &mut seen, ResourceType::Srv, false, false), Some(None)); // owed
-        memo.insert(42, 12, false, 11, 4);
+        assert_eq!(bind(&mut memo, &mut seen, ResourceType::Srv, true, false), Some(Some(Lasts::Textures)));
+        assert_eq!(bind(&mut memo, &mut seen, ResourceType::Uav, true, false), None);
+        assert_eq!(bind(&mut memo, &mut seen, ResourceType::Srv, true, true), None);
+        assert_eq!(bind(&mut memo, &mut seen, ResourceType::Srv, false, false), Some(None)); // owed
+        memo.insert(&memo_record(42), 12, false, 11, 4);
         seen.read.set(2);
-        assert_eq!(bind(&memo, &mut seen, ResourceType::Srv, true, false), Some(Some(Lasts::Buffers)));
-        assert_eq!(bind(&memo, &mut seen, ResourceType::Srv, true, true), None);
+        assert_eq!(bind(&mut memo, &mut seen, ResourceType::Srv, true, false), Some(Some(Lasts::Buffers)));
+        assert_eq!(bind(&mut memo, &mut seen, ResourceType::Srv, true, true), None);
         seen.object_read.set(2);
-        assert_eq!(bind(&memo, &mut seen, ResourceType::Srv, true, false), Some(Some(Lasts::Opening)));
+        assert_eq!(bind(&mut memo, &mut seen, ResourceType::Srv, true, false), Some(Some(Lasts::Opening)));
         seen.object_read.clear();
-        assert_eq!(bind(&memo, &mut seen, ResourceType::Srv, true, false), None);
+        assert_eq!(bind(&mut memo, &mut seen, ResourceType::Srv, true, false), None);
         assert_eq!(readable_calls, 5);
     }
 
@@ -14318,6 +14699,29 @@ mod tests {
         assert!(same_target_views(complete.len(), &surviving, &complete, resolve));
         assert!(!same_target_views(complete.len(), &surviving, &[1, 2, 0, 4, 5, 6], resolve));
         assert!(!same_target_views(complete.len(), &surviving, &[1, 2, 4, 3, 5, 6], resolve));
+    }
+
+    #[test]
+    fn table_snapshot_growth_shrink_and_chunk_edges_publish_only_complete_records() {
+        let table: Vec<_> = (1..=257u64).map(|n| [n, !n, n + 1, n << 32]).collect();
+        let address = table.as_ptr() as u64;
+        let reads = Reads { named: &[], bits: &[], picks: &[], slot_bits: None };
+        let mut snapshot = TableSnapshot::default();
+        for len in [0, 1, 31, 32, 33, 65, 64, 63, 257, 0, 256, 256, 1] {
+            let class = crate::tablefill::SRV << crate::tablefill::CLASS_SHIFT;
+            let b = Built { entries: (0..len).rev().map(|k| k | class).collect(), ..Default::default() };
+            snapshot.halves.push([42; 4]);
+            snapshot.capture(&b, Some(address), true, 0, reads, &[], |_| panic!("unexpected handle"));
+            assert!(snapshot.halves.is_empty());
+            assert_eq!(snapshot.entries.len(), len as usize);
+            assert!(snapshot.entries.iter().eq(table[..len as usize].iter().rev()));
+        }
+        let b = Built { entries: vec![0, 1, 2], ..Default::default() };
+        snapshot.capture(&b, Some(0), true, 0, reads, &[], |_| 0);
+        assert_eq!(snapshot.entries, [[0; 4]; 3]);
+        snapshot.capture(&b, None, true, 0, reads, &[0], |k| table_handle(address, 2, k));
+        assert_eq!(snapshot.entries, [table[0], table[1], [0; 4]]);
+        assert_eq!(snapshot.halves, [table[0]]);
     }
 
     #[test]
