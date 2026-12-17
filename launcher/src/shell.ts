@@ -75,6 +75,7 @@ const pages: Record<Tab, { label: string; icon: string; page: Page }> = {
 }
 
 const app = document.querySelector<HTMLDivElement>('#app')!
+let brandAnimated = false
 
 function getPageTitleHtml(): string {
   return esc(state.tab === 'Play' ? playHeading()[0] : t(state.tab))
@@ -813,6 +814,8 @@ function mountShell(): void {
   state.tab = normalizeTab(state.tab)
   window.addEventListener('resize', positionMarks)
   void document.fonts.ready.then(positionMarks)
+  const brandLogo = brandAnimated ? './brand/H5-static.svg' : './brand/H5.svg'
+  brandAnimated = true
   app.innerHTML = `
     <div class="app-frame" id="app-frame">
       <div class="titlebar" data-tauri-drag-region>
@@ -824,7 +827,7 @@ function mountShell(): void {
       </div>
 
       <header class="top" data-tauri-drag-region>
-        <div class="brand" data-tauri-drag-region><span class="mk"><i></i><i></i></span><b data-tauri-drag-region>VODKA</b></div>
+        <div class="brand" data-tauri-drag-region><img class="brand-mark" src="${brandLogo}" width="34" height="34" alt="" aria-hidden="true" draggable="false" data-tauri-drag-region><b data-tauri-drag-region>VODKA</b></div>
         <nav class="nav" role="tablist" aria-label="${tx('Primary views')}">
           <span class="slab"></span>
           ${primary.map(id => `<button class="nv" id="tab-${id}" role="tab" data-tab="${id}" aria-controls="pane"

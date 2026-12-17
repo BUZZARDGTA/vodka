@@ -65,22 +65,15 @@
   gap: 10px;
   margin-right: 8px;
 }
-.brand .mk {
-  display: flex;
-  gap: 3px;
-  transform: skewX(var(--sk));
-}
-.brand .mk i {
+.brand .brand-mark {
   display: block;
-  width: 6px;
-  height: 22px;
-  border-radius: 1.5px;
-  background: linear-gradient(180deg, var(--ac2), var(--ac));
-  box-shadow: 0 0 14px color-mix(in srgb, var(--accent) 32%, transparent);
-}
-.brand .mk i + i {
-  width: 3px;
-  opacity: 0.5;
+  width: 34px;
+  height: 34px;
+  aspect-ratio: 360 / 363;
+  flex-shrink: 0;
+  pointer-events: none;
+  user-select: none;
+  filter: drop-shadow(0 0 12px color-mix(in srgb, #ff7412 28%, transparent));
 }
 .brand b {
   font:
