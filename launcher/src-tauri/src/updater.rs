@@ -283,7 +283,18 @@ fn mirror_attachment(url: &Url) -> Option<(&str, &str)> {
         .strip_prefix("https://lucia.st/git/skuza/vodka/")?;
     let (tag, rest) = path.split_once('/')?;
     let (id, name) = rest.split_once('/')?;
-    history::stable(tag)?;
+    if let Some((base, pre)) = tag.split_once('-') {
+        history::stable(base)?;
+        let (channel, number) = pre.split_once('.')?;
+        if !matches!(channel, "beta" | "rc")
+            || number.is_empty()
+            || !number.bytes().all(|b| b.is_ascii_digit())
+        {
+            return None;
+        }
+    } else {
+        history::stable(tag)?;
+    }
     (!id.is_empty()
         && id.bytes().all(|b| b.is_ascii_digit())
         && matches!(name, CHECKSUMS_NAME | ASSET_NAME))
@@ -1629,6 +1640,22 @@ mod tests {
             assert!(!allowed_update_url(attachment.as_str()));
             assert!(allowed_redirect(&[original], &attachment));
             assert!(allowed_response_url(&attachment));
+        }
+    }
+
+    #[test]
+    fn mirror_prerelease_redirects_require_exact_packager_tags() {
+        for tag in ["v1.2.3-beta.2", "v1.2.3-rc.10"] {
+            let original = url(&format!("{}/download/{tag}/{ASSET_NAME}", Source::Mirror.page()));
+            let next = url(&format!("https://lucia.st/git/skuza/vodka/{tag}/1/{ASSET_NAME}"));
+            assert!(allowed_redirect(&[original], &next));
+        }
+        for tag in [
+            "1.2.3-beta.1", "v1.2.3-alpha.1", "v1.2.3-beta", "v1.2.3-rc.",
+            "v1.2.3-rc.1.2", "v1.2.3-beta.1+meta", "v1.2.3-rc.-1",
+        ] {
+            let next = url(&format!("https://lucia.st/git/skuza/vodka/{tag}/1/{ASSET_NAME}"));
+            assert!(!allowed_response_url(&next), "{tag}");
         }
     }
 

@@ -166,7 +166,7 @@ fn warm_bucket(id: AdapterIdentity, console: &str, wave32: bool, stub_ps: &[u8])
 
 const WARM_PREFIX: &str = "warmed-pipelines-v1-";
 const SAMPLE_SIZE: usize = 8;
-const COLD_MEDIAN: Duration = Duration::from_millis(50);
+const COLD_MEDIAN: Duration = Duration::from_millis(15);
 
 fn driver_cache_warm(mut times: [Duration; SAMPLE_SIZE]) -> bool {
     times.sort_unstable();
@@ -286,6 +286,8 @@ impl WarmedPipelines {
         let Some(dir) = self.path.parent() else { return };
         let Some(current) = self.path.file_name().and_then(|n| n.to_str()) else { return };
         let Ok(entries) = std::fs::read_dir(dir) else { return };
+        // Keep the newest other bucket for machines that switch GPUs.
+        let mut previous = Vec::new();
         for entry in entries.flatten() {
             let name = entry.file_name();
             let Some(name) = name.to_str() else { continue };
@@ -294,8 +296,17 @@ impl WarmedPipelines {
                 && !current.eq_ignore_ascii_case(name)
                 && entry.file_type().is_ok_and(|kind| kind.is_file())
             {
-                let _ = std::fs::remove_file(entry.path());
+                if name.ends_with(".tmp") {
+                    let _ = std::fs::remove_file(entry.path());
+                } else if let Ok(modified) = entry.metadata().and_then(|m| m.modified()) {
+                    previous.push((modified, entry.path()));
+                }
             }
+        }
+        previous.sort_unstable();
+        previous.pop();
+        for (_, path) in previous {
+            let _ = std::fs::remove_file(path);
         }
     }
 }
@@ -1019,7 +1030,8 @@ mod tests {
     #[test]
     fn slow_median_or_failed_canary_disables_all_remaining_skips() {
         use PipelineCheck::Attempted;
-        assert!(driver_cache_warm([COLD_MEDIAN; SAMPLE_SIZE]));
+        assert!(driver_cache_warm([Duration::from_millis(15); SAMPLE_SIZE]));
+        assert!(!driver_cache_warm([Duration::from_millis(16); SAMPLE_SIZE]));
         let mut outliers = [Duration::from_millis(1); SAMPLE_SIZE];
         outliers[0] = Duration::from_secs(1);
         assert!(driver_cache_warm(outliers));
@@ -1110,12 +1122,15 @@ mod tests {
         let (dir, bucket) = warm_fixture();
         let cache = seeded(&dir, bucket);
         let old = dir.join(format!("{WARM_PREFIX}{}.bin", blake3::hash(b"old").to_hex()));
+        let other = seeded(&dir, blake3::hash(b"other GPU")).path;
         let tmp = old.with_extension("123-456.tmp");
         let unrelated = dir.join("other.tmp");
         let newer = dir.join("warmed-pipelines-v2-other.bin");
         for file in [&old, &tmp, &unrelated, &newer] {
             std::fs::write(file, b"old").unwrap();
         }
+        std::fs::File::options().write(true).open(&old).unwrap()
+            .set_modified(std::time::UNIX_EPOCH).unwrap();
         for id in 0..8 {
             assert_eq!(attempt(&cache, id, true, 1), Attempted(true));
         }
@@ -1124,7 +1139,7 @@ mod tests {
         assert_eq!(attempt(&cache, 13, true, 1), Attempted(true));
         cache.save();
         assert!(!old.exists() && !tmp.exists());
-        assert!(unrelated.exists() && newer.exists());
+        assert!(other.exists() && unrelated.exists() && newer.exists());
         let next = WarmedPipelines::open(&dir, bucket, None, false);
         assert_eq!(next.prior.len(), 10);
         for id in 0..8 {

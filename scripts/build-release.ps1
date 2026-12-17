@@ -63,10 +63,14 @@ if ($Help) {
 if ($SkipManifestCheck -and -not $SkipBuild) {
     throw '-SkipManifestCheck requires -SkipBuild and is only for packaging tests.'
 }
+if ($SkipBuild -and ($PSBoundParameters.ContainsKey('Toolchain') -or $PSBoundParameters.ContainsKey('PgoProfdata'))) {
+    throw '-Toolchain and -PgoProfdata cannot be used with -SkipBuild.'
+}
 if ($PSBoundParameters.ContainsKey('Toolchain') -and $Toolchain -cnotmatch '\A[A-Za-z0-9._-]+\z') {
     throw 'Invalid -Toolchain. Use only letters, digits, dots, underscores and hyphens.'
 }
 if ($PSBoundParameters.ContainsKey('PgoProfdata')) {
+    $profileArgument = $PgoProfdata
     $profilePath = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($PgoProfdata)
     if (-not [IO.File]::Exists($profilePath)) {
         throw "Missing -PgoProfdata file '$PgoProfdata'."
@@ -314,7 +318,20 @@ if ($SkipBuild) {
         $runtimeEnv.RUSTFLAGS = $null
         $runtimeEnv.CARGO_ENCODED_RUSTFLAGS = $flags -join [char]31
     }
+    # Bind the optional runtime inputs to this build in the checked build log.
+    $inputs = [ordered]@{ buildId = $buildId }
+    if ($Toolchain) { $inputs.toolchain = $Toolchain }
+    if ($PgoProfdata) {
+        $inputs.pgoProfdata = $profileArgument
+        $inputs.pgoProfdataSha256 = (Get-FileHash -LiteralPath $profilePath -Algorithm SHA256).Hash.ToLowerInvariant()
+    }
     Invoke-Build $repo $runtimeEnv { cargo @selector build --release --locked -p larp --target $targetTriple }
+    if ($PgoProfdata -and (Get-FileHash -LiteralPath $profilePath -Algorithm SHA256).Hash -ne $inputs.pgoProfdataSha256) {
+        throw 'PGO profile changed during the runtime build.'
+    }
+    if ($Toolchain -or $PgoProfdata) {
+        Write-Host "Runtime build inputs: $($inputs | ConvertTo-Json -Compress)"
+    }
 
     # Embed the web UI built above.
     Invoke-Build (Join-Path $launcherDir 'src-tauri') @{
@@ -517,6 +534,12 @@ try {
     foreach ($name in $copies.Keys) {
         Copy-Item -LiteralPath (Join-Path $repo $copies[$name]) -Destination (Join-Path $payload $name)
     }
+    # Updaters through v0.7.7 only install known notice filenames. Preserve the
+    # original notices and append the same MIT terms as the standalone NIS file.
+    $notices = Join-Path $payload 'licenses/D3D12MA-NOTICES.txt'
+    $nis = [IO.File]::ReadAllText((Join-Path $payload 'licenses/NIS-LICENSE.txt'))
+    $nis = $nis -replace '(?m)^// ?', ''
+    [IO.File]::AppendAllText($notices, "`r`n`r`nNVIDIA Image Scaling (NIS)`r`n`r`n$nis")
     if ($shaderFiles.Contains("nvidia-od/$shadowName")) {
         New-Item -ItemType Directory -Path (Join-Path $payload 'shader-replace\nvidia-od') | Out-Null
     }

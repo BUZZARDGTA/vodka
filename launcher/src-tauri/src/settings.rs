@@ -313,7 +313,9 @@ fn read_backup(data_dir: &Path) -> Result<Option<Backup>> {
     if !regular_file(&file)? {
         return Ok(None);
     }
-    let backup: Backup = serde_json::from_slice(&read_limited(&file, BACKUP_MOST)?)
+    let bytes = read_limited(&file, BACKUP_MOST)?;
+    let json = std::str::from_utf8(&bytes).with_context(|| format!("{} is damaged", file.display()))?;
+    let backup: Backup = serde_json::from_str(json.trim_start_matches('\u{feff}'))
         .with_context(|| format!("{} is damaged", file.display()))?;
     ensure!(
         backup.version == BACKUP_VERSION
@@ -492,9 +494,8 @@ fn rewrite(text: &str, changes: &Values) -> Result<String> {
         );
     }
 
-    let (bom, source) = text
-        .strip_prefix('\u{feff}')
-        .map_or(("", text), |source| ("\u{feff}", source));
+    let source = text.trim_start_matches('\u{feff}');
+    let bom = &text[..text.len() - source.len()];
     let newline = if source.contains("\r\n") || source.is_empty() {
         "\r\n"
     } else {
@@ -670,6 +671,21 @@ mod tests {
 
     fn backup_of(dir: &Path) -> Backup {
         serde_json::from_slice(&fs::read(backup_path(dir)).unwrap()).unwrap()
+    }
+
+    #[test]
+    fn reads_bom_prefixed_backup_and_first_ini_key() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path();
+        let original = "\u{feff}\u{feff}frame_rate = 30\n";
+        atomic_write(&path(dir), original.as_bytes()).unwrap();
+        assert_eq!(load(dir).unwrap()["frame_rate"], "30");
+        apply_ps5_pro_preset(dir, "Mine", true).unwrap();
+        let file = backup_path(dir);
+        let json = fs::read_to_string(&file).unwrap();
+        fs::write(file, format!("\u{feff}{json}")).unwrap();
+        restore_settings_backup(dir, "Mine").unwrap();
+        assert_eq!(fs::read_to_string(path(dir)).unwrap(), original);
     }
 
     #[test]

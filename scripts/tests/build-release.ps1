@@ -32,9 +32,9 @@ function Assert-MirrorFailure([string]$Pattern) {
     throw "Expected mirror asset validation to fail with '$Pattern'."
 }
 
-function Assert-PackageFailure([string]$Pattern, [hashtable]$Options = @{ SkipManifestCheck = $true }) {
+function Assert-PackageFailure([string]$Pattern, [hashtable]$Options = @{ SkipManifestCheck = $true }, [switch]$Fresh) {
     try {
-        & $packager -TargetDir $target -SkipBuild -SkipInstaller @Options
+        & $packager -TargetDir $target -SkipBuild:(-not $Fresh) -SkipInstaller @Options
     } catch {
         if ($_.Exception.Message -notmatch $Pattern) { throw }
         return
@@ -44,12 +44,15 @@ function Assert-PackageFailure([string]$Pattern, [hashtable]$Options = @{ SkipMa
 
 try {
     [void][IO.Directory]::CreateDirectory((Split-Path -Parent $packager))
-    Copy-Item -LiteralPath (Join-Path $PSScriptRoot '..\build-release.ps1') -Destination $packager
+    # Keep the native probe distinct from the game in process listings.
+    $source = [IO.File]::ReadAllText((Join-Path $PSScriptRoot '..\build-release.ps1'))
+    [IO.File]::WriteAllText($packager, $source.Replace('\release\vodka.exe', '\release\ManifestFixture.exe'))
     foreach ($file in @('LICENSE', 'README.md', 'scripts/get-runtimes.ps1', 'crates/larp-ultrawide/CREDITS.txt',
-        'crates/larp-gpu/d3d12ma/LICENSE.txt', 'crates/larp-gpu/d3d12ma/NOTICES.txt',
-        'crates/larp-gpu/src/nis/LICENSE.txt')) {
+        'crates/larp-gpu/d3d12ma/LICENSE.txt', 'crates/larp-gpu/d3d12ma/NOTICES.txt')) {
         Set-FixtureFile $file 'fixture'
     }
+    $nisLicense = [IO.File]::ReadAllText((Join-Path $PSScriptRoot '../../crates/larp-gpu/src/nis/LICENSE.txt'))
+    Set-FixtureFile 'crates/larp-gpu/src/nis/LICENSE.txt' $nisLicense
     $package = 'name = "larp-launcher"' + "`n" + 'version = "1.2.3"'
     $lock = 'launcher/src-tauri/Cargo.lock'
     Set-FixtureFile 'launcher/src-tauri/Cargo.toml' "[package]`n$package"
@@ -110,7 +113,7 @@ try {
     }
     Set-FixtureShaderPackHash ''
     $id = 'VODKA-BUILD-ID:aaaaaaaaaaaa-20260101000000;'
-    $runtime = 'target/x86_64-pc-windows-msvc/release/vodka.exe'
+    $runtime = 'target/x86_64-pc-windows-msvc/release/ManifestFixture.exe'
     Set-FixtureFile $runtime $id
     Set-FixtureFile 'target/launcher/release/larp-launcher.exe' $id
     $native = Join-Path $target 'linux launcher'
@@ -154,8 +157,12 @@ try {
         else { $env:MAKENSIS = $oldNsis }
     }
 
-    Assert-PackageFailure 'Missing -PgoProfdata' @{ PgoProfdata = (Join-Path $fixture 'missing.profdata') }
-    Assert-PackageFailure 'Invalid -Toolchain' @{ Toolchain = 'stable --config bad' }
+    Assert-PackageFailure 'Missing -PgoProfdata' @{ PgoProfdata = (Join-Path $fixture 'missing.profdata') } -Fresh
+    Assert-PackageFailure 'Invalid -Toolchain' @{ Toolchain = 'stable --config bad' } -Fresh
+    Set-FixtureFile 'dist/valid.profdata' 'profile'
+    Assert-PackageFailure 'cannot be used with -SkipBuild' @{ PgoProfdata = (Join-Path $fixture 'dist/valid.profdata') }
+    Assert-PackageFailure 'cannot be used with -SkipBuild' @{ Toolchain = 'stable' }
+    Remove-Item -LiteralPath (Join-Path $fixture 'dist/valid.profdata')
 
     # Exercise an actual native exit code, not a failure to launch a text file.
     $runtimePath = Join-Path $fixture $runtime
@@ -165,7 +172,7 @@ try {
         [IO.File]::Delete($runtimePath)
         Push-Location -LiteralPath (Split-Path -Parent $runtimePath)
         try {
-            Add-Type -OutputAssembly 'vodka.exe' -OutputType ConsoleApplication -TypeDefinition @'
+            Add-Type -OutputAssembly 'ManifestFixture.exe' -OutputType ConsoleApplication -TypeDefinition @'
 public class ManifestFixture {
     public static int Main(string[] args) {
         if (args.Length != 1 || args[0] != "shader-key") return 21;
@@ -186,14 +193,11 @@ public class ManifestFixture {
         & {
             $bin = Join-Path $fixture 'dist\tools'
             Set-FixtureFile 'dist/tools/dxc.cmd' '@exit /b 0'
-            Set-FixtureFile 'dist/tools/pnpm.cmd' @'
-@> "%~dp0ui.log" echo %* %CI% %COREPACK_ENABLE_DOWNLOAD_PROMPT%
-@exit /b 1
-'@
-            Set-FixtureFile 'dist/tools/corepack.cmd' @'
-@>> "%~dp0ui.log" echo %* %CI% %COREPACK_ENABLE_DOWNLOAD_PROMPT%
-@exit /b 0
-'@
+            function Set-Runner([string]$Name, [int]$ExitCode) {
+                $probe = '@>> "%~dp0ui.log" echo %* %CI% %COREPACK_ENABLE_DOWNLOAD_PROMPT%'
+                Set-FixtureFile "dist/tools/$Name.cmd" "$probe`r`n@exit /b $ExitCode"
+            }
+            $uiLog = Join-Path $bin 'ui.log'
             $calls = [Collections.Generic.List[string]]::new()
             function cargo {
                 $calls.Add("$args|$env:RUSTFLAGS|$env:CARGO_ENCODED_RUSTFLAGS")
@@ -205,12 +209,25 @@ public class ManifestFixture {
             try {
                 $env:PATH = $bin
                 $env:DXC = 'dxc.cmd'
+                Set-Runner pnpm 1
+                Set-Runner corepack 1
+                Assert-PackageFailure 'Cannot run pnpm non-interactively' @{ AllowDirty = $true } -Fresh
+                if ($calls.Count -or ((Get-Content -LiteralPath $uiLog) -join ',') -cne '--version true 0,pnpm --version true 0') {
+                    throw 'Failed probes did not stop before install and Cargo.'
+                }
+                Set-Runner corepack 0
                 foreach ($profileName in 'merged.profdata', 'merged data.profdata') {
+                    Remove-Item -LiteralPath $uiLog
+                    $direct = $profileName -eq 'merged data.profdata'
+                    if ($direct) { Set-Runner pnpm 0 }
                     Set-FixtureFile "dist/tools/$profileName" 'profile'
                     $calls.Clear()
+                    $record = [Collections.Generic.List[string]]::new()
                     try {
                         & $packager -TargetDir $target -SkipInstaller -AllowDirty -BuildId 'aaaaaaaaaaaa-20260101000000' `
-                            -Toolchain stable -PgoProfdata $profileName 2>&1 | Out-Null
+                            -Toolchain stable -PgoProfdata $profileName 6>&1 2>&1 |
+                            Where-Object { "$_" -clike 'Runtime build inputs: *' } |
+                            ForEach-Object { $record.Add("$_") }
                         throw 'Fresh build skipped the manifest check.'
                     } catch {
                         if ($_.Exception.Message -notmatch 'shader-key failed \(exit 23\)') { throw }
@@ -220,8 +237,19 @@ public class ManifestFixture {
                     $expected = if ($path -match '\s') { '|' + ($flags -join [char]31) } else { ($flags -join ' ') + '|' }
                     if ($calls.Count -ne 2 -or $calls[0] -cne "+stable build --release --locked -p larp --target x86_64-pc-windows-msvc|$expected" -or
                         $calls[1] -cne 'build --release --locked||') { throw "Unexpected Cargo calls: $calls" }
-                    $ui = Get-Content -LiteralPath (Join-Path $bin 'ui.log')
-                    if (($ui -join ',') -cne '--version true 0,pnpm --version true 0,pnpm install --frozen-lockfile true 0,pnpm run build true 0') {
+                    if ($record.Count -ne 1) { throw 'Missing runtime input record.' }
+                    $inputs = $record[0].Substring('Runtime build inputs: '.Length) | ConvertFrom-Json
+                    if ($inputs.buildId -cne 'aaaaaaaaaaaa-20260101000000' -or $inputs.toolchain -cne 'stable' -or
+                        $inputs.pgoProfdata -cne $profileName -or $inputs.pgoProfdataSha256 -ne (Get-FileHash -LiteralPath $path).Hash) {
+                        throw 'Runtime inputs disagree with build.'
+                    }
+                    $ui = Get-Content -LiteralPath $uiLog
+                    $expectedUi = if ($direct) {
+                        '--version true 0,install --frozen-lockfile true 0,run build true 0'
+                    } else {
+                        '--version true 0,pnpm --version true 0,pnpm install --frozen-lockfile true 0,pnpm run build true 0'
+                    }
+                    if (($ui -join ',') -cne $expectedUi) {
                         throw "Unexpected UI calls: $ui"
                     }
                 }
@@ -238,6 +266,11 @@ public class ManifestFixture {
     } finally {
         Remove-Item -LiteralPath "Env:$sentinel" -ErrorAction SilentlyContinue
         Set-FixtureFile $runtime $id
+        [IO.File]::Delete((Join-Path $fixture 'dist/valid-key'))
+        $tools = Join-Path $fixture 'dist\tools'
+        if ((Test-Path -LiteralPath $tools) -and (Resolve-Path -LiteralPath $tools).ProviderPath -eq $tools) {
+            Remove-Item -LiteralPath $tools -Recurse -Force
+        }
     }
 
     if ([IO.File]::ReadAllText($zip) -ne 'old zip') { throw 'Published zip with locked installer.' }
@@ -275,7 +308,16 @@ public class ManifestFixture {
     if ($sums -ne "$((Get-FileHash -LiteralPath $zip).Hash)  vodka-win64.zip") { throw 'Incorrect sums.' }
     $archive = [IO.Compression.ZipFile]::OpenRead($zip)
     try {
-        if (!$archive.GetEntry('licenses/NIS-LICENSE.txt')) { throw 'Missing NIS license.' }
+        $reader = [IO.StreamReader]::new($archive.GetEntry('licenses/NIS-LICENSE.txt').Open())
+        try {
+            if ($reader.ReadToEnd() -cne $nisLicense) { throw 'Changed standalone NIS license.' }
+        } finally { $reader.Dispose() }
+        $reader = [IO.StreamReader]::new($archive.GetEntry('licenses/D3D12MA-NOTICES.txt').Open())
+        try {
+            $notices = $reader.ReadToEnd()
+            if (!$notices.StartsWith('fixture') -or !$notices.Contains('NVIDIA Image Scaling (NIS)') -or
+                !$notices.EndsWith(($nisLicense -replace '(?m)^// ?', ''))) { throw 'Missing legacy updater notices.' }
+        } finally { $reader.Dispose() }
         $scripts = @($archive.Entries.FullName -like 'linux/*')
         if (Compare-Object $linux $scripts) { throw "Unexpected Linux files: $scripts" }
         $shaders = @($archive.Entries.FullName -like 'shader-replace/*')
@@ -321,6 +363,7 @@ public class ManifestFixture {
     if (Compare-Object @('vodka-win64.zip', $linuxName, 'SHA256SUMS.txt') $assets) { throw "Unexpected combined assets: $assets" }
     $entries = @(python -B -c "import sys, tarfile; print(*tarfile.open(sys.argv[1]).getnames(), sep='\n')" $linuxArchive)
     if ($LASTEXITCODE -or 'vodka/vodka-launcher' -notin $entries -or
+        'vodka/licenses/NIS-LICENSE.txt' -notin $entries -or
         @($entries -like '*launcher*').Count -ne 1 -or @($entries -like '*.py').Count -ne 0 -or
         (Compare-Object @($expected | ForEach-Object { "vodka/$_" }) @($entries -like 'vodka/shader-replace/*.*'))) {
         throw "Incorrect Linux archive: $entries"
