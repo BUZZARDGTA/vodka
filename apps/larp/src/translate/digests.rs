@@ -46,8 +46,10 @@ impl Form {
             Self::QuadLean => "quad-lean",
         }
     }
-    fn for_stage(stage: Option<HwStage>) -> &'static [Self] {
+    fn for_stage(stage: Option<HwStage>, promoted_only: bool) -> &'static [Self] {
         match stage {
+            Some(HwStage::Ps) if promoted_only => &[Self::Base, Self::Quad],
+            Some(_) if promoted_only => &[Self::Base],
             Some(HwStage::Ps) => &[Self::Base, Self::Quad, Self::BaseLean, Self::QuadLean],
             Some(_) => &[Self::Base, Self::BaseLean],
             None => &[Self::Base],
@@ -155,11 +157,12 @@ fn validate_copy(dxil: &[u8], validate: impl FnOnce(&mut [u8]) -> Result<(), Str
 fn observe(
     c: &[u8],
     full: [u8; 32],
+    promoted_only: bool,
     validator: &mut Option<Validator>,
     details: &mut BTreeMap<String, String>,
 ) -> Vec<Observation> {
     let stage = emit::translation_stage(c).ok();
-    Form::for_stage(stage)
+    Form::for_stage(stage, promoted_only)
         .iter()
         .map(|&form| {
             let _ = emit::live_quads_fell_back();
@@ -189,6 +192,9 @@ fn observe(
                     row.abi = Some(larp_gpu::shader_cache::abi_digest(&shader));
                     row.body = Some(larp_gpu::shader_cache::body_digest(&shader));
                     row.validation = match validator {
+                        // The manifest child reports no validation result. Keep the
+                        // ordinary unvalidated inventory's "off" marker unchanged.
+                        None if promoted_only => Validation::Na,
                         None => Validation::Off,
                         Some(v) => match validate_copy(&shader.dxil, |bytes| v.validate(bytes)) {
                             Ok(()) => Validation::Pass,
@@ -215,7 +221,20 @@ fn file_hash(path: &Path) -> Result<String> {
     Ok(h.finalize().to_hex().to_string())
 }
 
+#[derive(Clone, Copy)]
+pub(crate) struct CollectOptions {
+    pub validate: bool,
+    pub jobs: usize,
+    pub promoted_only: bool,
+    pub reverse: bool,
+}
+
 pub(crate) fn collect(paths: &[PathBuf], validate: bool, jobs: usize) -> Result<Inventory> {
+    collect_with(paths, CollectOptions { validate, jobs, promoted_only: false, reverse: false })
+}
+
+pub(crate) fn collect_with(paths: &[PathBuf], options: CollectOptions) -> Result<Inventory> {
+    let CollectOptions { validate, jobs, promoted_only, reverse } = options;
     ensure!(jobs > 0, "jobs must be positive");
     let (profile, vendor, device, wine) = FIXTURE.get().context("missing profile")?;
     let dll = validate
@@ -267,7 +286,12 @@ pub(crate) fn collect(paths: &[PathBuf], validate: bool, jobs: usize) -> Result<
                     .map_err(anyhow::Error::msg)?;
                 let mut batch = Vec::new();
                 let mut details = BTreeMap::new();
-                while let Some(input) = inputs.get(next.fetch_add(1, Ordering::Relaxed)) {
+                loop {
+                    let idx = next.fetch_add(1, Ordering::Relaxed);
+                    if idx >= inputs.len() {
+                        break;
+                    }
+                    let input = &inputs[if reverse { inputs.len() - 1 - idx } else { idx }];
                     let c = input
                         .bytes()
                         .with_context(|| format!("corrupt record {}{}", path.display(), input.label()))?;
@@ -281,7 +305,7 @@ pub(crate) fn collect(paths: &[PathBuf], validate: bool, jobs: usize) -> Result<
                         }
                     }
                     let observed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                        observe(&c, full, &mut validator, &mut details)
+                        observe(&c, full, promoted_only, &mut validator, &mut details)
                     }))
                     .map_err(|_| anyhow::anyhow!("translator panic for {}", hex(full)))?;
                     batch.extend(observed);
@@ -354,12 +378,15 @@ pub(crate) fn collect(paths: &[PathBuf], validate: bool, jobs: usize) -> Result<
     Ok(Inventory { rows, meta })
 }
 
-pub(crate) fn run(paths: Vec<PathBuf>, out: &Path, profile: &str, validate: bool, jobs: Option<usize>) -> Result<()> {
-    let jobs = jobs.unwrap_or_else(|| std::thread::available_parallelism().map_or(4, usize::from));
-    ensure!(jobs > 0, "jobs must be positive");
+pub(crate) fn run(paths: Vec<PathBuf>, out: &Path, profile: &str, options: CollectOptions) -> Result<()> {
+    ensure!(options.jobs > 0, "jobs must be positive");
     let paths = crate::default_paths(paths)?;
     publish(profile)?;
-    let inventory = collect(&paths, validate, jobs)?;
+    let inventory = if options.promoted_only || options.reverse {
+        collect_with(&paths, options)?
+    } else {
+        collect(&paths, options.validate, options.jobs)?
+    };
     inventory.write(out)?;
     ensure!(
         !inventory.rows.iter().any(|r| r.validation == Validation::Fail),
@@ -374,20 +401,28 @@ mod tests {
     #[test]
     fn pixel_has_four_forms() {
         assert_eq!(
-            Form::for_stage(Some(HwStage::Ps)),
+            Form::for_stage(Some(HwStage::Ps), false),
             [Form::Base, Form::Quad, Form::BaseLean, Form::QuadLean]
         );
     }
     #[test]
     fn nonpixel_has_two_forms() {
         for stage in [HwStage::Vs, HwStage::Cs, HwStage::Ms] {
-            assert_eq!(Form::for_stage(Some(stage)), [Form::Base, Form::BaseLean])
+            assert_eq!(Form::for_stage(Some(stage), false), [Form::Base, Form::BaseLean])
         }
+    }
+    #[test]
+    fn promoted_forms_match_manifest_coverage() {
+        assert_eq!(Form::for_stage(Some(HwStage::Ps), true), [Form::Base, Form::Quad]);
+        for stage in [HwStage::Vs, HwStage::Cs, HwStage::Ms] {
+            assert_eq!(Form::for_stage(Some(stage), true), [Form::Base]);
+        }
+        assert_eq!(Form::for_stage(None, true), [Form::Base]);
     }
     #[test]
     fn replacement_failure_cannot_be_hidden() {
         let mut details = BTreeMap::new();
-        let rows = observe(b"invalid", [1; 32], &mut None, &mut details);
+        let rows = observe(b"invalid", [1; 32], false, &mut None, &mut details);
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].status, Status::NotDxbc);
         assert!(rows[0].body.is_none() && rows[0].abi.is_none() && rows[0].dxil.is_none());
@@ -417,7 +452,8 @@ mod tests {
     }
     #[test]
     fn invalid_arguments_precede_publication() {
-        assert!(run(vec![], Path::new("unused"), "amd", false, Some(0)).is_err());
+        let options = CollectOptions { validate: false, jobs: 0, promoted_only: false, reverse: false };
+        assert!(run(vec![], Path::new("unused"), "amd", options).is_err());
         assert!(publish("unknown").is_err());
         assert!(FIXTURE.get().is_none());
     }

@@ -82,7 +82,7 @@ static BUILD_ID: &str = concat!("VODKA-BUILD-ID:", env!("VODKA_BUILD_ID"), ";");
 #[command(
     name = "vodka",
     version,
-    about = "VODKA — Run an Xbox Series title natively on Windows"
+    about = "VODKA - Run an Xbox Series title natively on Windows"
 )]
 struct Cli {
     #[command(subcommand)]
@@ -170,6 +170,10 @@ enum Command {
         digests: Option<PathBuf>,
         #[arg(long, requires = "digests", conflicts_with_all = ["pipelines", "list"])]
         profile: Option<String>,
+        #[arg(long, hide = true, requires = "digests")]
+        promoted_only: bool,
+        #[arg(long, hide = true, requires = "digests")]
+        reverse: bool,
         /// Check emitted DXIL with dxil.dll's validator (`LARP_DXIL`,
         /// else the newest Windows SDK's).
         #[arg(long)]
@@ -346,13 +350,23 @@ fn main() -> Result<()> {
             paths,
             digests,
             profile,
+            promoted_only,
+            reverse,
             validate,
             pipelines,
             list,
             jobs,
         } => {
             if let (Some(out), Some(profile)) = (digests, profile) {
-                return translate::digests::run(paths, &out, &profile, validate, jobs);
+                let options = translate::digests::CollectOptions {
+                    validate,
+                    jobs: jobs.unwrap_or_else(|| {
+                        std::thread::available_parallelism().map_or(4, usize::from)
+                    }),
+                    promoted_only,
+                    reverse,
+                };
+                return translate::digests::run(paths, &out, &profile, options);
             }
             // `LARP_VIEW_LIMIT=<null slot>`: translate as on a host whose view heap is capped
             // there, with the end of the title's slots that follows from it.
@@ -451,6 +465,8 @@ mod tests {
     fn digest_flags_are_paired() {
         for args in [
             vec!["vodka", "translate", "--profile", "amd"],
+            vec!["vodka", "translate", "--promoted-only"],
+            vec!["vodka", "translate", "--reverse"],
             vec!["vodka", "translate", "--digests", "out"],
             vec!["vodka", "translate", "--digests", "out", "--profile", "amd", "--list"],
             vec!["vodka", "translate", "--digests", "out", "--profile", "amd", "--pipelines"],
@@ -458,7 +474,14 @@ mod tests {
         ] {
             assert!(Cli::try_parse_from(args).is_err());
         }
-        assert!(Cli::try_parse_from(["vodka", "translate", "--digests", "out", "--profile", "amd"]).is_ok());
+        let args = ["vodka", "translate", "--digests", "out", "--profile", "amd"];
+        assert!(matches!(Cli::try_parse_from(args).unwrap().command, Command::Translate {
+            promoted_only: false, reverse: false, ..
+        }));
+        let child = Cli::try_parse_from(args.into_iter().chain(["--promoted-only", "--reverse"])).unwrap();
+        assert!(matches!(child.command, Command::Translate {
+            promoted_only: true, reverse: true, validate: false, ..
+        }));
     }
 
     #[test]
