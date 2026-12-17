@@ -1,5 +1,29 @@
 # Changelog
 
+## 0.7.8 - Distant night lamps, HDR bloom fix, NIS sharpening, 120 FPS and VRAM/CPU gains
+
+**Upgrade from v0.7.7.** Keep your existing cache. Thanks to the verified 5-profile translation table (`25,904` programs), 99.95% of v0.7.7 shader outputs and driver PSO blobs stay warm on disk: only 12 shaders on NVIDIA (9 on AMD) update.
+
+### Lighting, sharpening and visual fixes
+- Fix distant night streetlamps lighting nothing past 60-80 m by translating cube-array light profiles as `TextureCubeArray` with matching host SRV views (PandaChanMan#1221, 6 shaders, `LARP_CUBE_ARRAYS=0` rollback).
+- Fix HDR RCAS/CAS sharpening crushing bright sun discs and bloom by replacing the inverse-Reinhard radiance cap with a gamma-2 log2 roundtrip covering full FP16 highlights.
+- Add selectable MIT-licensed **NVIDIA Image Scaling (NIS)** sharpening in linear HDR alongside RCAS/CAS, including Radeon FSR integration without double sharpening (`LARP_SHARPENER=nis`, 13 locales).
+- Enable `SUN_TILE_PACK` by default to fix 16x16 sunlight black squares (nerofrizzy/Whiskey, `LARP_SUN_TILE_PACK=0`), fix underwater froxel column partitioning (`926c46bab3b86bd6`, larp-more-better #90 via recompdev/tequila), and add the non-POT sun shadow atlas point-sample nudge (`52a86f2c41d1882b`, `LARP_ROUNDED_POINT_SAMPLES=0`).
+- Fix Format 26 (`R11G11B10_FLOAT`) alias-pool headroom accounting (blue/cyan artifacts on 8 GB+ GPUs), tighten exact-page tiled aliasing with whole-member overlap guards, and add WAR/RAW Enhanced Barriers for format-aliased textures (recompdev/tequila).
+
+### Launcher, presets and controls
+- Add a **120 FPS** cap (`20/30/40/60/120`) across engine settings, frame pacer, VRAM advisor and launcher.
+- Add a vendor-aware **PS5 Pro** preset (NVIDIA DLSS/RR/Reflex vs AMD FSR) with transactional profile-bound one-click Restore across all 13 locales.
+- Add Windows PC Setup **DXR** (one-click NVAPI fix with Undo) and **Pagefile** checks.
+- Fix the false-positive "Shader replacements: Fix needed" warning in PC Setup ([#3733](https://github.com/skuza-oss/vodka/issues/3733)) with a permanent release-build checksum guard, and allow verified GTAHub mirror attachment redirects to `lucia.st` ([#2490](https://github.com/skuza-oss/vodka/issues/2490)).
+- Center DualSense sticks cleanly at `128`, add the F9 overlay `FG (est.)` row, and make Reflex effective-Off stop sleeping and sending markers cleanly.
+
+### GPU memory, stability and CPU performance
+- Unconditionally evict unmapped `PLACED_TEXTURES` entries on pager unmap (`LARP_PLACED_UNMAP_EVICT=0`) to fix multi-GB long-drive texture VRAM leaks and stale-texture flashes, plus two-phase 4-frame `slotfree` / 3-frame `texevents` retirement and direct compute `Dispatch` 65,535 clamping (recompdev/tequila).
+- Speed up hair shadow masks on NVIDIA Wave32 with `LOCAL_WAVE_BODY` (motixo [#1850](https://github.com/skuza-oss/vodka/pull/1850), 3 shaders, no-op on AMD Wave64).
+- Reduce CPU frame preparation time (`-12.7%` median `prep_ms`) via worker-side parallel command-list `Close()`, grouped `HostListRecord` recording, lock-free descriptor stage `quick_meta`, zero-alloc compact transient descriptor cache, `buffer_seq` memo isolation, and hot pipeline-flag caching.
+- Add opt-in `VODKA_EVIDENCE` release telemetry hooks and speed up checked 5-profile `shader-manifest` generation.
+
 ## 0.7.7 - Shareable profiles, Photo Mode PNGs and GPU-specific shader caching
 
 **Upgrade from v0.7.6.** Keep the cache and allow one shader translation pass, pipeline preparation and a startup manifest refresh. VSH5 translations use new keys. Compatible driver PSO blobs remain reusable. With matching verified GPU profiles, future releases can keep unchanged shader outputs warm. Water replacements, pixel discard cleanup and Radeon translation changes can require new pipelines.
