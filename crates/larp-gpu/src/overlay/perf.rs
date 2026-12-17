@@ -720,15 +720,79 @@ mod sampler {
         }
     }
 
+    /// Frame generation as the panel sees it, from the counters the layer
+    /// already keeps (no SDK call): DLSS or FSR's frames generated to each
+    /// of the title's, XeSS's pictures shown for each, and the generator.
+    #[derive(Clone, Copy, Default)]
+    struct FrameGen {
+        each: u32,
+        xess: Option<u32>,
+        running: Option<crate::dlssfg::Generator>,
+    }
+
+    impl FrameGen {
+        fn now() -> Self {
+            Self {
+                each: crate::dlssfg::generated_each(),
+                xess: crate::xefg::status().map(|(_, shown_each)| shown_each),
+                running: crate::dlssfg::running(),
+            }
+        }
+
+        fn on(self) -> bool {
+            self.each > 0 || self.xess.is_some()
+        }
+
+        /// What presents the frames: XeSS's proxy swap chain, else the
+        /// generator that runs (a stopped one may still own frames in
+        /// flight: then only "FG").
+        fn backend(self) -> &'static str {
+            if self.xess.is_some() {
+                "XeSS"
+            } else {
+                self.running.map_or("FG", crate::dlssfg::Generator::name)
+            }
+        }
+    }
+
+    /// The estimated ratio under which frame generation counts as paused:
+    /// DLSS-G can stand aside frame by frame (no inputs, no camera, a plain
+    /// frame, no Reflex frame) while its count and generator stay set, and
+    /// then the swap chain shows only the title's own frames. Real ratios
+    /// are 2 or more; a window paused for part of the time still shows its
+    /// share.
+    const FG_PAUSED_BELOW: f64 = 1.1;
+
+    /// The full panel's frame generation row: what presents, the ratio of
+    /// the presented rate to the title's (clamped to 9.9, real ones are 2
+    /// to 4) and the presented rate. An estimate over two sampled windows:
+    /// for XeSS the presented rate is the title's presents times the
+    /// pictures XeSS says it shows for each, not a measured scan-out. None
+    /// without both rates, or while generation is paused
+    /// ([`FG_PAUSED_BELOW`]).
+    fn frame_gen_row(backend: &str, presented: f64, title: f64) -> Option<Row> {
+        if !(title.is_finite() && presented.is_finite() && title > 0.0 && presented > 0.0) {
+            return None;
+        }
+        let ratio = presented / title;
+        (ratio >= FG_PAUSED_BELOW).then(|| {
+            let value = format!("{backend} {:.1}x  {:.0} fps", ratio.min(9.9), presented.min(9999.0));
+            line("FG (est.)", value, Tone::Rgb(super::super::ok_rgb()))
+        })
+    }
+
     impl Sampler {
         fn panel(&self) -> Panel {
+            self.panel_with(FrameGen::now())
+        }
+
+        fn panel_with(&self, fg: FrameGen) -> Panel {
             // The title's frames: the last second's rate, large, and its
             // frame time; after the rate, in brackets, what the swap chain
             // was given while frame generation runs.
-            let each = crate::dlssfg::generated_each();
-            let xess = crate::xefg::status().map(|(_, shown_each)| shown_each);
+            let xess = fg.xess;
             let shown = match (self.presents.front(), self.presents.back()) {
-                (Some(&(t0, c0)), Some(&(t1, c1))) if (each > 0 || xess.is_some()) && t1 > t0 => {
+                (Some(&(t0, c0)), Some(&(t1, c1))) if fg.on() && t1 > t0 => {
                     let rate = (c1 - c0) as f64 / t1.duration_since(t0).as_secs_f64();
                     Some(match xess {
                         Some(shown_each) => rate * f64::from(shown_each),
@@ -746,6 +810,7 @@ mod sampler {
                 (n, sum) = (n + 1, sum + ms);
             }
             let longest = self.times.iter().copied().fold(0.0f32, f32::max);
+            let title_rate = if n > 0 { f64::from(n) * 1000.0 / f64::from(sum) } else { 0.0 };
             let mut head = Vec::new();
             if n > 0 {
                 let rate = format!("{:.0}", n as f32 * 1000.0 / sum);
@@ -810,6 +875,12 @@ mod sampler {
                 for label in ["1% low", "0.1% low", "longest"] {
                     rows.push(line(label, "-", Tone::Dim));
                 }
+            }
+            // Frame generation, in the full panel only: what presents it,
+            // the estimated ratio and the presented rate. Adapted from
+            // recompdev/tequila v0.3.0 (49973e7, GPL-3.0).
+            if let Some(row) = shown.and_then(|shown| frame_gen_row(fg.backend(), shown, title_rate)) {
+                rows.push(row);
             }
             if let Some(d) = limiter {
                 limiter_rows(&mut rows, &d);
@@ -963,6 +1034,118 @@ mod sampler {
             s.times.clone_from(&s.minute);
             let panel = s.panel();
             assert_eq!(panel.rows[0].spans[0].text, "40");
+        }
+
+        #[test]
+        fn frame_gen_row_shows_the_estimated_ratio_and_fits() {
+            let value = |backend, presented, title| {
+                frame_gen_row(backend, presented, title).map(|row| {
+                    assert_eq!(row.spans[0].text, "FG (est.)");
+                    row.spans[1].text.clone()
+                })
+            };
+            assert_eq!(value("DLSS", 240.0, 60.0).as_deref(), Some("DLSS 4.0x  240 fps"));
+            assert_eq!(value("FSR", 120.0, 60.0).as_deref(), Some("FSR 2.0x  120 fps"));
+            assert_eq!(value("XeSS", 119.0, 60.0).as_deref(), Some("XeSS 2.0x  119 fps"));
+            assert_eq!(value("FG", 90.0, 60.0).as_deref(), Some("FG 1.5x  90 fps"));
+            // Paused frame by frame (DLSS-G stood aside, its count still
+            // set): the swap chain shows the title's frames alone, so no row
+            // rather than "1.0x". Partly paused, the measured share shows.
+            assert_eq!(value("DLSS", 60.0, 60.0), None);
+            assert_eq!(value("DLSS", 62.0, 60.0), None);
+            assert_eq!(value("DLSS", 30.0, 60.0), None);
+            assert_eq!(value("DLSS", 72.0, 60.0).as_deref(), Some("DLSS 1.2x  72 fps"));
+            // No window on either side, or a broken one: no row.
+            for (presented, title) in [(120.0, 0.0), (0.0, 60.0), (f64::NAN, 60.0), (120.0, f64::INFINITY), (-1.0, 60.0)] {
+                assert_eq!(value("DLSS", presented, title), None, "{presented} {title}");
+            }
+            // An odd window is clamped, and the widest value still fits.
+            assert_eq!(value("DLSS", 600.0, 1.0).as_deref(), Some("DLSS 9.9x  600 fps"));
+            for backend in ["DLSS", "XeSS", "FSR", "FG"] {
+                let row = frame_gen_row(backend, 1e9, 1e-3).unwrap();
+                let [label, value] = row.spans.as_slice() else { panic!("expected label and value") };
+                assert_eq!(value.text, format!("{backend} 9.9x  9999 fps"));
+                assert!(label.text.len() < usize::from(value.column), "{backend}");
+                assert_eq!(usize::from(value.column) + value.text.len(), usize::from(COLUMNS));
+            }
+        }
+
+        #[test]
+        fn frame_gen_backend_comes_from_the_existing_detection() {
+            use crate::dlssfg::Generator;
+            let off = FrameGen::default();
+            assert!(!off.on());
+            let dlss = FrameGen { each: 1, running: Some(Generator::Dlss), ..off };
+            assert!(dlss.on());
+            assert_eq!(dlss.backend(), "DLSS");
+            assert_eq!(FrameGen { each: 1, running: Some(Generator::Fsr), ..off }.backend(), "FSR");
+            // XeSS presents on its own proxy swap chain: it names the row.
+            let xess = FrameGen { xess: Some(2), ..off };
+            assert!(xess.on());
+            assert_eq!(xess.backend(), "XeSS");
+            // A stopped generator with frames in flight.
+            assert_eq!(FrameGen { each: 3, ..off }.backend(), "FG");
+            // Running but nothing generated now: off.
+            assert!(!FrameGen { running: Some(Generator::Dlss), ..off }.on());
+        }
+
+        /// A full panel's rows by label, with the title at 100 fps and
+        /// `presented` swap chain presents over the last second.
+        fn fg_panel(size: Size, fg: FrameGen, presented: Option<u64>) -> Vec<(String, String)> {
+            let at = Instant::now();
+            let mut s = Sampler::new(size as u32, at);
+            s.minute.extend([10.0; 100]);
+            s.times.extend([10.0; GRAPH]);
+            s.presents.push_back((at, 1000));
+            if let Some(presented) = presented {
+                s.presents.push_back((at + Duration::from_secs(1), 1000 + presented));
+            }
+            s.panel_with(fg)
+                .rows
+                .iter()
+                .filter_map(|row| match row.spans.as_slice() {
+                    [label, value] if row.band == Band::Plain => Some((label.text.clone(), value.text.clone())),
+                    _ => None,
+                })
+                .collect()
+        }
+
+        fn fg_row(rows: &[(String, String)]) -> Option<&str> {
+            rows.iter().find(|(label, _)| label == "FG (est.)").map(|(_, value)| value.as_str())
+        }
+
+        #[test]
+        fn the_full_panel_alone_shows_frame_generation_and_keeps_the_lows() {
+            use crate::dlssfg::Generator;
+            let dlss = FrameGen { each: 1, running: Some(Generator::Dlss), ..FrameGen::default() };
+            let fsr = FrameGen { each: 1, running: Some(Generator::Fsr), ..FrameGen::default() };
+            let xess = FrameGen { xess: Some(2), ..FrameGen::default() };
+            let full = fg_panel(Size::Full, dlss, Some(200));
+            assert_eq!(fg_row(&full), Some("DLSS 2.0x  200 fps"));
+            assert_eq!(fg_row(&fg_panel(Size::Full, fsr, Some(200))), Some("FSR 2.0x  200 fps"));
+            // XeSS: the title's presents times the pictures it shows each.
+            assert_eq!(fg_row(&fg_panel(Size::Full, xess, Some(100))), Some("XeSS 2.0x  200 fps"));
+            // Off, a window just reset (one sample) or of no length: no row.
+            assert_eq!(fg_row(&fg_panel(Size::Full, FrameGen::default(), Some(200))), None);
+            assert_eq!(fg_row(&fg_panel(Size::Full, dlss, None)), None);
+            assert_eq!(fg_row(&fg_panel(Size::Full, dlss, Some(0))), None);
+            // Generator and count still set, but paused: the swap chain had
+            // the title's 100 presents alone.
+            assert_eq!(fg_row(&fg_panel(Size::Full, dlss, Some(100))), None);
+            let paused = fg_panel(Size::Full, dlss, Some(100));
+            // The simple panel never shows it.
+            assert_eq!(fg_row(&fg_panel(Size::Simple, dlss, Some(200))), None);
+            // The unfiltered lows are the same with frame generation on or off.
+            let lows = |rows: &[(String, String)]| -> Vec<(String, String)> {
+                rows.iter().filter(|(label, _)| matches!(label.as_str(), "1% low" | "0.1% low" | "longest")).cloned().collect()
+            };
+            let off = fg_panel(Size::Full, FrameGen::default(), Some(200));
+            assert_eq!(lows(&full).len(), 3);
+            assert_eq!(lows(&full), lows(&off));
+            assert_eq!(lows(&paused), lows(&off));
+            // It sits right after the lows.
+            let at = full.iter().position(|(label, _)| label == "FG (est.)").unwrap();
+            assert_eq!(full[at - 1].0, "longest");
         }
 
         #[test]
