@@ -13,7 +13,7 @@ export function renderConsoleProfileControl(): string {
   const options = consoleField.choices!.map(([value, label]) =>
     lowVram && value === 'ps5-pro' ? { value, label, title: 'Needs 12 GB VRAM' } : { value, label })
   const control = renderSegmentedHtml('option', 'console', current, options, state.hardwarePending || !state.settingsLoaded)
-  const undo = state.tab === 'Settings' && presetHistory()?.undo?.launch.console
+  const undo = state.tab === 'Settings' && current === 'ps5-pro' && presetHistory()?.undo?.launch.console
   return `<div>${control}
     ${lowVram && current === 'ps5-pro' ? `<div class="quick-hint reason">${tx('Needs 12 GB VRAM')}</div>` : ''}
     ${undo ? `<button type="button" class="link-btn" data-action="undo-preset">${tx('Undo')}</button>` : ''}
@@ -76,7 +76,7 @@ export function renderPresetRow(): string {
   return `<div class="setting-row" data-row-key="preset">
     <div class="setting-info"><span class="setting-label">${tx('Quality preset')}</span></div>
     <div class="setting-control-cell">
-      ${history?.undo ? `<button type="button" class="link-btn" data-action="undo-preset">${tx('Undo')}</button>` : ''}
+      ${history?.undo && !history.undo.launch.console ? `<button type="button" class="link-btn" data-action="undo-preset">${tx('Undo')}</button>` : ''}
       <button class="revert-btn" data-action="graphics-preset" data-profile="balanced"${pending ? ' disabled' : ''}>${tx('Default')}</button>
       <div class="segmented" role="radiogroup" aria-label="${tx('Quality preset')}">${buttons}</div>
     </div></div>`

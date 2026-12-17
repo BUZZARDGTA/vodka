@@ -69,6 +69,7 @@ import {
   getTopbarSubtitle,
   launchProcess,
   mountShell,
+  playBrandIntro,
   renderPane,
   runAction,
   selectTab, navigate, selectSub,
@@ -102,6 +103,7 @@ import './theme.css'
 import './style.css'
 import './shell.css'
 import './redesign.css'
+import './brand-dawn.css'
 import { showRow, stepRow } from './pages/settings/selector'
 
 function wireEvents(): void {
@@ -577,7 +579,8 @@ async function main(): Promise<void> {
   wireEvents()
   renderPane()
   void syncWindowMaxState()
-  void applyUiScale()
+  await applyUiScale()
+  playBrandIntro()
   window.addEventListener('resize', () => {
     void syncWindowMaxState()
     void applyUiScale()

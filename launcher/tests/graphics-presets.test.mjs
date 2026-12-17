@@ -278,8 +278,12 @@ test('console switch and Undo leave Quality, independent frame generation, and t
   app.applyConsoleProfile('series-s')
   assert.equal(app.settingValue('reflex'), 'boost')
   app.applyConsoleProfile('ps5-pro')
+  assert.match(app.fields(['console']), /undo-preset/)
   app.applyConsoleProfile('series-s')
   assert.equal(app.settingValue('reflex'), 'default')
+  assert.doesNotMatch(app.fields(['console']), /undo-preset/)
+  app.applyConsoleProfile('series-x')
+  assert.doesNotMatch(app.fields(['console']), /undo-preset/)
 })
 
 test('INT8 install is offered once when DLSS uses it for both upscaling and frame generation', () => {
