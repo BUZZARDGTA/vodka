@@ -3032,6 +3032,304 @@ impl<R, S> CardBudget<R, S> {
 
 static BUDGET_FALLBACKS: AtomicU64 = AtomicU64::new(0);
 
+struct RecordFlags {
+    dred: bool,
+    twin_versioning: bool,
+}
+
+impl RecordFlags {
+    fn load() -> Self {
+        Self { dred: dred_on(), twin_versioning: twin_versioning() }
+    }
+}
+
+// Keep the original per-field locks for rollback. A session groups related
+// mutations under one guard on the fast path. Never carry one across a
+// callback into the list, a pool allocation, Close or a submission handoff.
+macro_rules! recording_fields {
+    ($($(#[$doc:meta])* $field:ident: $ty:ty,)*) => {
+        #[derive(Default)]
+        pub(crate) struct HostListRecord {
+            $($(#[$doc])* $field: $ty,)*
+            pipelines: PipelineIds,
+        }
+
+        #[derive(Default)]
+        struct SplitRecord {
+            $($field: Mutex<$ty>,)*
+            pipelines: Mutex<Vec<std::sync::Arc<str>>>,
+        }
+
+        impl HostListSession<'_> {
+            $(
+                #[inline(always)]
+                fn $field<R>(&mut self, use_field: impl FnOnce(&mut $ty) -> R) -> R {
+                    match self {
+                        Self::Single(record) => use_field(&mut record.$field),
+                        Self::Split(record) => use_field(&mut record.$field.lock().unwrap_or_else(|e| e.into_inner())),
+                    }
+                }
+            )*
+        }
+    };
+}
+
+recording_fields! {
+    /// Work for submission time, in recorded order.
+    deferred: Deferred,
+    /// Upload memory for data the list's draws make (expanded vertices),
+    /// reused after a reset.
+    scratch: Scratch,
+    /// The title textures the list names, by host copy: by a use of a
+    /// command of the title's ([`HostList::uses`]) or by a barrier of the
+    /// title's ([`HostList::stated`]). The list moves none of them itself
+    /// (`crate::barriers`): what it reads and writes is for the order
+    /// between the host queues ([`Touch`]). Holding the copies keeps every
+    /// texture the list names alive until it is reset, even if the title
+    /// releases the resource first.
+    named: FastMap<usize, Named>,
+    /// The layouts the list's title barriers leave their textures in, in
+    /// recorded order: host copy, subresource range, host layout. Applied
+    /// to the textures when the list is submitted
+    /// ([`HostList::layouts_submitted`]).
+    entries: Vec<(std::sync::Arc<crate::resource::HostTexture>, [u32; 6], u32)>,
+    /// The textures of the layer's own that the list has out of their
+    /// resting state now, each with the state it is in
+    /// ([`HostList::own_use`]): back there before the list closes.
+    away: Vec<(std::sync::Arc<crate::resource::HostTexture>, u32)>,
+    /// The twins of depth textures the list's commands name
+    /// ([`HostList::holds_twin`]), by twin.
+    twins: FastMap<usize, std::sync::Arc<crate::resource::Twin>>,
+    /// Device-local slab(s) for card-side constant/padded SRV copies (`HostList::card_constants`),
+    /// taken from the global [`CARD_CONST_SPARE`] pool on first use and returned on
+    /// `HostList::reset()` / `Drop` so idle command lists pin zero `Pool::Bind` VRAM.
+    card_constants: CardConstants,
+    /// What those copies read: the host copy (its pointer) and the title
+    /// addresses (from, to), for the order between the host queues
+    /// ([`Touch`]).
+    card_reads: Vec<(usize, usize, usize)>,
+}
+
+enum Recording {
+    Single(Mutex<HostListRecord>),
+    Split(SplitRecord),
+}
+
+enum HostListSession<'a> {
+    Single(std::sync::MutexGuard<'a, HostListRecord>),
+    Split(&'a SplitRecord),
+}
+
+// Submission and the refresh batch also borrow Deferred directly.
+enum DeferredGuard<'a> {
+    Single(std::sync::MutexGuard<'a, HostListRecord>),
+    Split(std::sync::MutexGuard<'a, Deferred>),
+}
+
+impl std::ops::Deref for DeferredGuard<'_> {
+    type Target = Deferred;
+    fn deref(&self) -> &Deferred {
+        match self {
+            Self::Single(record) => &record.deferred,
+            Self::Split(deferred) => deferred,
+        }
+    }
+}
+
+impl std::ops::DerefMut for DeferredGuard<'_> {
+    fn deref_mut(&mut self) -> &mut Deferred {
+        match self {
+            Self::Single(record) => &mut record.deferred,
+            Self::Split(deferred) => deferred,
+        }
+    }
+}
+
+/// Static layer markers are not registered PSOs. Keep their positions
+/// separately so each dynamic binding costs exactly one u64.
+#[derive(Default)]
+struct PipelineIds {
+    ids: Vec<u64>,
+    labels: Vec<(usize, &'static str)>,
+}
+
+impl PipelineIds {
+    fn resolve(&self, mut lookup: impl FnMut(u64) -> Option<std::sync::Arc<str>>) -> Vec<std::sync::Arc<str>> {
+        let mut names = Vec::with_capacity(self.ids.len() + self.labels.len());
+        for &id in &self.ids {
+            names.push(lookup(id).unwrap_or_else(|| "unavailable".into()));
+        }
+        for &(at, label) in &self.labels {
+            names.insert(at, label.into());
+        }
+        names
+    }
+}
+
+impl Recording {
+    fn new(cached: bool) -> Self {
+        if cached { Self::Single(Mutex::default()) } else { Self::Split(SplitRecord::default()) }
+    }
+
+    #[inline(always)]
+    fn session(&self) -> HostListSession<'_> {
+        match self {
+            Self::Single(record) => HostListSession::Single(record.lock().unwrap_or_else(|e| e.into_inner())),
+            Self::Split(record) => HostListSession::Split(record),
+        }
+    }
+
+    #[inline(always)]
+    fn deferred(&self) -> DeferredGuard<'_> {
+        match self {
+            Self::Single(record) => DeferredGuard::Single(record.lock().unwrap_or_else(|e| e.into_inner())),
+            Self::Split(record) => DeferredGuard::Split(record.deferred.lock().unwrap_or_else(|e| e.into_inner())),
+        }
+    }
+
+    fn try_pipelines(&self) -> Option<Vec<std::sync::Arc<str>>> {
+        match self {
+            Self::Single(record) => try_snapshot(record, |r| r.pipelines.resolve(crate::pipeline::pipeline_name)),
+            Self::Split(record) => try_snapshot(&record.pipelines, Clone::clone),
+        }
+    }
+}
+
+impl HostListSession<'_> {
+    #[inline]
+    fn used_pipeline(&mut self, name: &std::sync::Arc<str>) {
+        match self {
+            Self::Single(r) => r.pipelines.ids.push(crate::pipeline::pipeline_id(name)),
+            Self::Split(r) => r.pipelines.lock().unwrap_or_else(|e| e.into_inner()).push(name.clone()),
+        }
+    }
+
+    fn used_pipeline_static(&mut self, name: &'static str) {
+        match self {
+            Self::Single(r) => {
+                let p = &mut r.pipelines;
+                if !p.labels.iter().any(|&(_, s)| s == name) {
+                    p.labels.push((p.ids.len() + p.labels.len(), name));
+                }
+            }
+            Self::Split(r) => {
+                let mut names = r.pipelines.lock().unwrap_or_else(|e| e.into_inner());
+                if !names.iter().any(|s| s.as_ref() == name) {
+                    names.push(name.into());
+                }
+            }
+        }
+    }
+
+    fn pipelines(&self) -> Vec<std::sync::Arc<str>> {
+        match self {
+            Self::Single(r) => r.pipelines.resolve(crate::pipeline::pipeline_name),
+            Self::Split(r) => r.pipelines.lock().unwrap_or_else(|e| e.into_inner()).clone(),
+        }
+    }
+
+    fn clear_pipelines(&mut self) {
+        match self {
+            Self::Single(r) => {
+                r.pipelines.ids.clear();
+                r.pipelines.labels.clear();
+            }
+            Self::Split(r) => r.pipelines.lock().unwrap_or_else(|e| e.into_inner()).clear(),
+        }
+    }
+}
+
+#[cfg(test)]
+mod recording_tests {
+    use super::*;
+    use std::sync::Arc;
+
+    #[test]
+    fn pipeline_ids_resolve_only_for_reports_and_keep_static_label_positions() {
+        let record = Recording::new(true);
+        let a: Arc<str> = "[vertex abc]".into();
+        let b: Arc<str> = "[compute def]".into();
+        {
+            let mut session = record.session();
+            session.used_pipeline(&a);
+            session.used_pipeline_static("[layer: first]");
+            session.used_pipeline_static("[layer: second]");
+            session.used_pipeline(&b);
+            session.used_pipeline_static("[layer: first]");
+            assert_eq!((Arc::strong_count(&a), Arc::strong_count(&b)), (1, 1));
+            assert!(record.try_pipelines().is_none());
+            let HostListSession::Single(r) = session else { panic!() };
+            let ids = [crate::pipeline::pipeline_id(&a), crate::pipeline::pipeline_id(&b)];
+            assert_eq!(r.pipelines.ids, ids);
+            let resolved = r.pipelines.resolve(|id| (id == ids[0]).then(|| a.clone()));
+            assert!(Arc::ptr_eq(&resolved[0], &a));
+            assert_eq!(resolved.iter().map(AsRef::as_ref).collect::<Vec<&str>>(),
+                ["[vertex abc]", "[layer: first]", "[layer: second]", "unavailable"]);
+        }
+        // These synthetic names never entered the retained PSO index.
+        let report = record.try_pipelines().unwrap();
+        assert_eq!(&*report[0], "unavailable");
+        assert_eq!(&*report[3], "unavailable");
+        record.session().clear_pipelines();
+        assert!(record.try_pipelines().unwrap().is_empty());
+        assert_eq!(&*report[1], "[layer: first]");
+        assert_eq!(Arc::strong_count(&a), 1);
+    }
+
+    #[test]
+    fn rollback_keeps_original_names_and_independent_locks_until_clear() {
+        let cached = std::env::var_os("LARP_HOT_FLAGS_CACHE").as_deref() != Some(std::ffi::OsStr::new("0"));
+        assert_eq!(matches!(Recording::new(crate::pipeline::hot_flags_cache()), Recording::Single(_)), cached);
+        let record = Recording::new(false);
+        let name: Arc<str> = "[vertex abc]".into();
+        record.session().used_pipeline(&name);
+        record.session().used_pipeline_static("[layer: first]");
+        record.session().used_pipeline_static("[layer: first]");
+        assert_eq!(Arc::strong_count(&name), 2);
+        {
+            let _deferred = record.deferred();
+            let report = record.try_pipelines().unwrap();
+            assert_eq!(report.len(), 2);
+            assert!(Arc::ptr_eq(&report[0], &name));
+            assert_eq!(report, record.session().pipelines());
+        }
+        record.session().clear_pipelines();
+        assert_eq!(Arc::strong_count(&name), 1);
+        assert!(record.try_pipelines().unwrap().is_empty());
+    }
+
+    #[test]
+    fn worker_close_releases_record_before_handoff_and_retains_it_to_retirement() {
+        for cached in [true, false] {
+            let record = Recording::new(cached);
+            let mut state = closing::State::<()>::recorded(
+                || {
+                    let mut session = record.session();
+                    session.used_pipeline_static("[layer: worker]");
+                    session.deferred(|d| d.ends_at_write = true);
+                    session.card_reads(|r| r.push((7, 10, 20)));
+                },
+                || false,
+                || assert!(record.try_pipelines().is_some()),
+            );
+            assert!(matches!(state, closing::State::Closed));
+            state.finish(|| panic!(), |_| panic!(), || panic!());
+            let mut session = record.session();
+            let copies = session.card_reads(|r| !r.is_empty());
+            assert!(single_card_list(true, copies, true));
+            assert!(!single_card_list(true, copies, false));
+            assert!(!can_append_prelude(true, session.deferred(|d| d.ends_at_write), false));
+            assert_eq!(&*session.pipelines()[0], "[layer: worker]");
+            session.deferred(Deferred::clear);
+            session.card_reads(Vec::clear);
+            session.clear_pipelines();
+            drop(session);
+            assert!(!record.deferred().ends_at_write);
+            assert!(record.try_pipelines().unwrap().is_empty());
+        }
+    }
+}
+
 /// A host command list, recorded from allocators of the threads that open
 /// it (`crate::allocators`).
 pub(crate) struct HostList {
@@ -3042,8 +3340,8 @@ pub(crate) struct HostList {
     /// True when this host list is backed by a `D3D12_COMMAND_LIST_TYPE_COMPUTE`
     /// allocator (`LARP_ASYNC_COMPUTE=1`).
     pub(crate) compute: bool,
-    /// Work for submission time, in recorded order.
-    deferred: Mutex<Deferred>,
+    record: Recording,
+    flags: Option<RecordFlags>,
     /// Copies the list holds (`Deferred::copies_held`), each at the place
     /// its address falls on, 0 for none: [`HostList::hold_copy`] of one of
     /// them returns with no lock. Written with `deferred` locked, and
@@ -3051,29 +3349,6 @@ pub(crate) struct HostList {
     held_lately: HeldLately,
     /// Repeated reads of the same texture and state skip named.
     used_lately: [UsedSet; USED_LATELY_SETS],
-    /// Upload memory for data the list's draws make (expanded vertices),
-    /// reused after a reset.
-    scratch: Mutex<Scratch>,
-    /// The title textures the list names, by host copy: by a use of a
-    /// command of the title's ([`HostList::uses`]) or by a barrier of the
-    /// title's ([`HostList::stated`]). The list moves none of them itself
-    /// (`crate::barriers`): what it reads and writes is for the order
-    /// between the host queues ([`Touch`]). Holding the copies keeps every
-    /// texture the list names alive until it is reset, even if the title
-    /// releases the resource first.
-    named: Mutex<FastMap<usize, Named>>,
-    /// The layouts the list's title barriers leave their textures in, in
-    /// recorded order: host copy, subresource range, host layout. Applied
-    /// to the textures when the list is submitted
-    /// ([`HostList::layouts_submitted`]).
-    entries: Mutex<Vec<(std::sync::Arc<crate::resource::HostTexture>, [u32; 6], u32)>>,
-    /// The textures of the layer's own that the list has out of their
-    /// resting state now, each with the state it is in
-    /// ([`HostList::own_use`]): back there before the list closes.
-    away: Mutex<Vec<(std::sync::Arc<crate::resource::HostTexture>, u32)>>,
-    /// The twins of depth textures the list's commands name
-    /// ([`HostList::holds_twin`]), by twin.
-    twins: Mutex<FastMap<usize, std::sync::Arc<crate::resource::Twin>>>,
     /// The pass that draws a depth plane's twin into the plane was
     /// recorded and left the list with its own heap, graphics root
     /// signature, pipeline, target, viewport, scissor and topology
@@ -3093,10 +3368,6 @@ pub(crate) struct HostList {
     /// is opened again, given back ([`HostList::release`]) or dropped. The
     /// list's is `None` once given back: it holds nothing to run then.
     leases: Mutex<[Option<crate::allocators::Lease>; 2]>,
-    /// The pipelines the list binds, for reports of slow submissions.
-    /// Stored as `Vec<Arc<str>>` (deduplicated lazily on slow/crash logs) to
-    /// avoid `BTreeSet<String>` balancing and heap allocation on pipeline switches.
-    pipelines: Mutex<Vec<std::sync::Arc<str>>>,
     /// The work its indirect executions may still do (`indirect`): a
     /// shader-writable word, zeroed when the list is submitted, and after
     /// it what the clamp notes about mesh records. In memory the CPU maps.
@@ -3108,14 +3379,6 @@ pub(crate) struct HostList {
     /// Device-local scratch buffer for clamped indirect arguments (`indirect`),
     /// grown to the largest indirect execution recorded on the list.
     indirect_args: Mutex<Option<(ID3D12Resource, u64)>>,
-    /// Device-local slab(s) for card-side constant/padded SRV copies (`HostList::card_constants`),
-    /// taken from the global [`CARD_CONST_SPARE`] pool on first use and returned on
-    /// `HostList::reset()` / `Drop` so idle command lists pin zero `Pool::Bind` VRAM.
-    card_constants: Mutex<CardConstants>,
-    /// What those copies read: the host copy (its pointer) and the title
-    /// addresses (from, to), for the order between the host queues
-    /// ([`Touch`]).
-    card_reads: Mutex<Vec<(usize, usize, usize)>>,
     /// Whether this list recorded ray-tracing traversal reads (`rt::structure`
     /// or `rt::heap_structures`) or acceleration-structure/positions writes
     /// (`rt::record_jobs` or `rt::copied`), for cross-queue ordering in [`Touch`]
@@ -4452,13 +4715,12 @@ fn take_card_const_slab(host: &Host, size: u64) -> Option<ID3D12Resource> {
 
 /// Detach active slabs before taking the global pool lock or releasing COM
 /// references. This is also used by lists dropped without a final reset.
-fn return_card_constants(constants: &Mutex<CardConstants>) {
-    let mut slabs = {
-        let mut active = constants.lock().unwrap_or_else(|e| e.into_inner());
+fn return_card_constants(record: &Recording) {
+    let mut slabs = record.session().card_constants(|active| {
         active.used = 0;
         active.readable = false;
         std::mem::take(&mut active.slabs)
-    };
+    });
     if !slabs.is_empty() {
         let mut pool = CARD_CONST_SPARE.lock().unwrap_or_else(|e| e.into_inner());
         pool.give(&mut slabs);
@@ -4476,28 +4738,48 @@ struct CardConstants {
     readable: bool,
 }
 
-impl CardConstants {
-    fn alloc(&mut self, host: &Host, room: u64) -> Option<(&ID3D12Resource, u64, bool)> {
-        if let Some((_, cap)) = self.slabs.last()
-            && self.used + room <= *cap
-        {
-            let at = self.used;
-            self.used += room;
-            let was_readable = self.readable;
-            return Some((&self.slabs.last()?.0, at, was_readable));
-        }
-        let size = if self.slabs.is_empty() && room <= CARD_CONST_FIRST {
-            CARD_CONST_FIRST
-        } else if room <= CARD_CONST_FULL {
-            CARD_CONST_FULL
-        } else {
+impl Recording {
+    /// Only the recorder can advance this cursor. Reserve the read and
+    /// destination together after validation. The following command always
+    /// ends with the slab readable. Never enter the pool with a list guard.
+    fn card_slot(
+        &self, host: &Host, room: u64, shadow: &crate::shadow::Shadow, address: u64, len: u64,
+    ) -> Option<(ID3D12Resource, u64, bool)> {
+        if room > CARD_CONST_FULL {
             return None;
+        }
+        let mut session = self.session();
+        let slot = session.card_constants(|c| {
+            let (buffer, cap) = c.slabs.last()?;
+            if c.used + room > *cap {
+                return None;
+            }
+            let at = c.used;
+            c.used += room;
+            Some((buffer.clone(), at, std::mem::replace(&mut c.readable, true)))
+        });
+        let slot = match slot {
+            Some(slot) => slot,
+            None => {
+                let first = session.card_constants(|c| c.slabs.is_empty());
+                let size = if first && room <= CARD_CONST_FIRST { CARD_CONST_FIRST } else { CARD_CONST_FULL };
+                drop(session);
+                let buffer = take_card_const_slab(host, size)?;
+                session = self.session();
+                session.card_constants(|c| {
+                    c.slabs.push((buffer.clone(), size));
+                    c.used = room;
+                    c.readable = true;
+                });
+                (buffer, 0, false)
+            }
         };
-        let slab = take_card_const_slab(host, size)?;
-        self.slabs.push((slab, size));
-        self.used = room;
-        self.readable = false;
-        Some((&self.slabs.last()?.0, 0, false))
+        if len != 0 {
+            session.card_reads(|reads| {
+                reads.push((std::ptr::from_ref(shadow) as usize, address as usize, (address + len) as usize));
+            });
+        }
+        Some(slot)
     }
 }
 
@@ -7087,26 +7369,37 @@ impl Touch {
         for list in runs {
             t.rt_read |= list.rt_read.load(Ordering::Relaxed);
             t.rt_write |= list.rt_write.load(Ordering::Relaxed);
-            if list.has_dirty(DIRTY_NAMED) {
-                for (&key, n) in list.named.lock().unwrap_or_else(|e| e.into_inner()).iter() {
-                    t.textures.entry(key).or_insert(TexUse { write: false, bracket: false }).write |= n.write;
-                }
-            }
             {
-                let deferred = list.deferred();
-                for step in &deferred.copies {
-                    match step {
-                        Step::Refresh(shadow, address, len, _) | Step::Exact(shadow, address, len, _) => {
-                            add(&mut t.reads, Arc::as_ptr(shadow) as usize, *address, *address + *len)
+                let mut session = list.record.session();
+                if list.has_dirty(DIRTY_NAMED) {
+                    session.named(|named| {
+                        for (&key, n) in named.iter() {
+                            t.textures.entry(key).or_insert(TexUse { write: false, bracket: false }).write |= n.write;
                         }
-                        Step::GpuWrite(shadow, address, len) => {
-                            add(&mut t.writes, Arc::as_ptr(shadow) as usize, *address, *address + *len)
-                        }
-                        _ => {}
-                    }
+                    });
                 }
-                for &key in deferred.copies_held.keys() {
-                    t.held.insert(key);
+                session.deferred(|deferred| {
+                    for step in &deferred.copies {
+                        match step {
+                            Step::Refresh(shadow, address, len, _) | Step::Exact(shadow, address, len, _) => {
+                                add(&mut t.reads, Arc::as_ptr(shadow) as usize, *address, *address + *len)
+                            }
+                            Step::GpuWrite(shadow, address, len) => {
+                                add(&mut t.writes, Arc::as_ptr(shadow) as usize, *address, *address + *len)
+                            }
+                            _ => {}
+                        }
+                    }
+                    for &key in deferred.copies_held.keys() {
+                        t.held.insert(key);
+                    }
+                });
+                if list.has_dirty(DIRTY_CARD_READS) {
+                    session.card_reads(|reads| {
+                        for &(shadow, from, end) in reads.iter() {
+                            add(&mut t.steps, shadow, from, end);
+                        }
+                    });
                 }
             }
             if list.has_dirty(DIRTY_CARD_DECLARED) {
@@ -7118,11 +7411,6 @@ impl Touch {
                 for (shadow, address, len, from) in list.card_closed.lock().unwrap_or_else(|e| e.into_inner()).iter() {
                     add(&mut t.writes, Arc::as_ptr(shadow) as usize, *address, *address + *len);
                     add(&mut t.steps, Arc::as_ptr(from) as usize, *address, *address + *len);
-                }
-            }
-            if list.has_dirty(DIRTY_CARD_READS) {
-                for &(shadow, from, end) in list.card_reads.lock().unwrap_or_else(|e| e.into_inner()).iter() {
-                    add(&mut t.steps, shadow, from, end);
                 }
             }
         }
@@ -8313,10 +8601,7 @@ fn say_blocked_copy(list: &HostList, dst: usize, src: usize, len: usize, by_copy
         .filter(|&&(_, a, b)| a < src + len && src < b || a < dst + len && dst < b)
         .map(|&(o, a, b)| format!("{a:#x}..{b:#x} by {o:#x}"))
         .collect();
-    let pipelines: Vec<String> = list
-        .pipelines
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
+    let pipelines: Vec<String> = list.record.session().pipelines()
         .iter()
         .take(4)
         .map(|s| s.to_string())
@@ -9745,29 +10030,23 @@ impl Host {
             #[cfg(feature = "diagnostics")]
             crate::passes::watch(&list);
             let list7 = list.cast::<ID3D12GraphicsCommandList7>()?;
+            let cached = crate::pipeline::hot_flags_cache();
             Ok(HostList {
                 list,
                 list7,
                 compute: is_compute,
-                deferred: Mutex::default(),
+                record: Recording::new(cached),
+                flags: cached.then(RecordFlags::load),
                 held_lately: std::array::from_fn(|_| HeldSet::default()),
                 used_lately: std::array::from_fn(|_| UsedSet::default()),
-                scratch: Mutex::default(),
-                named: Mutex::default(),
-                entries: Mutex::default(),
-                away: Mutex::default(),
-                twins: Mutex::default(),
                 pass_state: std::sync::atomic::AtomicBool::new(false),
                 uses_changed: std::sync::atomic::AtomicU64::new(0),
                 texture_writes: std::sync::atomic::AtomicU64::new(0),
                 behind: OnceLock::new(),
                 leases: Mutex::new([lease, None]),
-                pipelines: Mutex::default(),
                 budget: OnceLock::new(),
                 card_budget: OnceLock::new(),
                 indirect_args: Mutex::default(),
-                card_constants: Mutex::default(),
-                card_reads: Mutex::default(),
                 rt_read: std::sync::atomic::AtomicBool::new(false),
                 rt_write: std::sync::atomic::AtomicBool::new(false),
                 rt_write_epoch: AtomicU64::new(0),
@@ -13725,7 +14004,7 @@ impl Host {
                                 let held = if timing() { &runs[i..=i] } else { &runs[..] };
                                 tracing::warn!(lists = held.len(), submission = this_submission, "host submission: not finished after 5 s; its lists follow");
                                 for (n, run) in held.iter().enumerate() {
-                                    let pipelines = run.pipelines.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                                    let pipelines = run.record.session().pipelines();
                                     let notes = run.notes.lock().unwrap_or_else(|e| e.into_inner());
                                     tracing::warn!("  unfinished list {n}: {} commands, pipelines {pipelines:?}", notes.len());
                                     // (all of them: the one the card stopped in may be the
@@ -13806,7 +14085,7 @@ impl Host {
         crate::copystat::card_waited(gpu.as_micros() as u64, || {
             let pipelines: std::collections::BTreeSet<String> = runs
                 .iter()
-                .flat_map(|l| l.pipelines.lock().unwrap_or_else(|e| e.into_inner()).iter().map(|s| s.to_string()).collect::<Vec<_>>())
+                .flat_map(|l| l.record.session().pipelines().into_iter().map(|s| s.to_string()))
                 .collect();
             let text = format!("{} lists, pipelines {pipelines:?}", runs.len());
             text.chars().take(1200).collect()
@@ -13815,7 +14094,7 @@ impl Host {
         if gpu > std::time::Duration::from_millis(250) {
             let pipelines: std::collections::BTreeSet<String> = runs
                 .iter()
-                .flat_map(|l| l.pipelines.lock().unwrap_or_else(|e| e.into_inner()).iter().map(|s| s.to_string()).collect::<Vec<_>>())
+                .flat_map(|l| l.record.session().pipelines().into_iter().map(|s| s.to_string()))
                 .collect();
             tracing::warn!(ms = gpu.as_millis(), lists = runs.len(), ?pipelines, "host submission: slow, over 250 ms");
         }
@@ -13824,7 +14103,7 @@ impl Host {
             // Flights sent ahead were settled before this submission was
             // sent: the card stood in one of these lists.
             for (n, run) in runs.iter().enumerate() {
-                let pipelines = describe_pipelines(try_snapshot(&run.pipelines, Clone::clone).as_deref());
+                let pipelines = describe_pipelines(run.record.try_pipelines().as_deref());
                 tracing::error!("the submission at the removal, list {n} of {}: pipelines {pipelines}", runs.len());
             }
             fail(format_args!(
@@ -14141,7 +14420,7 @@ impl Host {
 impl Drop for HostList {
     fn drop(&mut self) {
         self.finish_pending_close();
-        return_card_constants(&self.card_constants);
+        return_card_constants(&self.record);
     }
 }
 
@@ -14466,45 +14745,50 @@ impl HostList {
         crate::texlevels::reset(std::ptr::from_ref(self) as usize);
         crate::query::reset(self);
         self.zones.reset();
-        if dirty & DIRTY_NAMED != 0 {
-            self.named.lock().unwrap_or_else(|e| e.into_inner()).clear();
-            for set in &self.used_lately {
-                set.clear();
+        if dirty & (DIRTY_NAMED | DIRTY_ENTRIES | DIRTY_AWAY | DIRTY_TWINS | DIRTY_PIPELINES | DIRTY_CARD_READS) != 0 {
+            let mut session = self.record.session();
+            if dirty & DIRTY_NAMED != 0 {
+                session.named(|v| v.clear());
+                for set in &self.used_lately {
+                    set.clear();
+                }
+            }
+            if dirty & DIRTY_ENTRIES != 0 {
+                session.entries(|v| v.clear());
+            }
+            if dirty & DIRTY_AWAY != 0 {
+                session.away(|v| v.clear());
+            }
+            if dirty & DIRTY_TWINS != 0 {
+                session.twins(|v| v.clear());
+            }
+            if dirty & DIRTY_PIPELINES != 0 {
+                session.clear_pipelines();
+            }
+            if dirty & DIRTY_CARD_READS != 0 {
+                session.card_reads(|v| v.clear());
             }
         }
-        if dirty & DIRTY_ENTRIES != 0 {
-            self.entries.lock().unwrap_or_else(|e| e.into_inner()).clear();
-        }
-        if dirty & DIRTY_AWAY != 0 {
-            self.away.lock().unwrap_or_else(|e| e.into_inner()).clear();
-        }
-        if dirty & DIRTY_TWINS != 0 {
-            self.twins.lock().unwrap_or_else(|e| e.into_inner()).clear();
-        }
         self.pass_state.store(false, Ordering::Relaxed);
-        if dirty & DIRTY_PIPELINES != 0 {
-            self.pipelines.lock().unwrap_or_else(|e| e.into_inner()).clear();
-        }
-        if dirty & DIRTY_CARD_READS != 0 {
-            self.card_reads.lock().unwrap_or_else(|e| e.into_inner()).clear();
-        }
         self.rt_read.store(false, Ordering::Relaxed);
         self.rt_write.store(false, Ordering::Relaxed);
         self.repeat.store(0, Ordering::Relaxed);
         if dirty & DIRTY_CARD_CONSTANTS != 0 {
             // Every submission of the list has run: return slabs to the global
             // spare pool so idle command lists pin zero `Pool::Bind` VRAM.
-            return_card_constants(&self.card_constants);
+            return_card_constants(&self.record);
         }
         if dirty & DIRTY_NOTES != 0 {
             self.notes.lock().unwrap_or_else(|e| e.into_inner()).clear();
         }
         if dirty & DIRTY_SCRATCH != 0 {
-            let mut scratch = self.scratch.lock().unwrap_or_else(|e| e.into_inner());
-            (scratch.current, scratch.used) = (0, 0);
-            // Every submission of the list has run: nothing reads its
-            // scratch memory any more, and the next list to ask takes it.
-            give_chunks(&mut scratch.chunks);
+            let mut chunks = self.record.session().scratch(|scratch| {
+                (scratch.current, scratch.used) = (0, 0);
+                std::mem::take(&mut scratch.chunks)
+            });
+            // No submission reads these chunks. Return them off the list lock.
+            give_chunks(&mut chunks);
+            self.record.session().scratch(|scratch| scratch.chunks = chunks);
         }
     }
 
@@ -14609,9 +14893,14 @@ impl HostList {
         }
     }
 
+    #[inline(always)]
+    fn tracks_twins(&self) -> bool {
+        self.flags.as_ref().map_or_else(twin_versioning, |f| f.twin_versioning)
+    }
+
     fn note_twin_write(&self, dest: usize) {
         self.note_gpu_commands(|| {
-            self.synced_twin.lock().unwrap_or_else(|e| e.into_inner()).retain_after_write(dest, twin_versioning())
+            self.synced_twin.lock().unwrap_or_else(|e| e.into_inner()).retain_after_write(dest, self.tracks_twins())
         });
     }
 
@@ -14673,7 +14962,7 @@ impl HostList {
         {
             return false;
         }
-        if write && twin_versioning() {
+        if write && self.tracks_twins() {
             // Preserve synchronized depth/twin pairs of unrelated resources;
             // only invalidate pairs that reference the written texture itself.
             self.note_gpu_commands(|| true);
@@ -14687,12 +14976,12 @@ impl HostList {
         if copy.rest().is_some() {
             self.own_use(copy, wanted);
         }
+        let mut session = self.record.session();
         if crate::copyback::writes(legal) {
-            {
-                let mut deferred = self.deferred();
+            session.deferred(|deferred| {
                 deferred.wrote.entry(resource as usize).or_insert_with(|| copy.clone());
                 self.mark_dirty(DIRTY_WROTE);
-            }
+            });
             // Diagnostics: a GPU writer of a texture whose lock writes go
             // into its host copy (`crate::texevents` `lock_written`).
             #[cfg(feature = "diagnostics")]
@@ -14701,9 +14990,8 @@ impl HostList {
         // (By what the title asks: unordered access to a depth texture,
         // which its host copy's flags do not allow, writes its twin.)
         let class = use_class(wanted);
-        let (before, _new) = {
-            self.mark_dirty(DIRTY_NAMED);
-            let mut named = self.named.lock().unwrap_or_else(|e| e.into_inner());
+        self.mark_dirty(DIRTY_NAMED);
+        let (before, _new) = session.named(|named| {
             let n = named.entry(copy_ptr).or_insert_with(|| Named::of(copy));
             let before = std::mem::replace(&mut n.last, class);
             if before != class {
@@ -14714,7 +15002,8 @@ impl HostList {
             n.write |= write;
             set.update(copy_ptr, cacheable.then_some(wanted));
             (before, new)
-        };
+        });
+        drop(session);
         // Diagnostics: what the title's barriers say of the texture where
         // the use stands. (Unordered access asked of a depth texture is
         // its twin's: the title has the texture in that layout all the
@@ -14774,8 +15063,9 @@ impl HostList {
     /// for the diagnostics that read a texture inside the list.
     #[cfg(feature = "diagnostics")]
     pub(crate) fn last_use(&self, copy: &std::sync::Arc<crate::resource::HostTexture>) -> Option<u32> {
-        let named = self.named.lock().unwrap_or_else(|e| e.into_inner());
-        named.get(&(std::sync::Arc::as_ptr(copy) as usize)).map(|n| n.last).filter(|&last| last != 0)
+        self.record.session().named(|named| {
+            named.get(&(std::sync::Arc::as_ptr(copy) as usize)).map(|n| n.last).filter(|&last| last != 0)
+        })
     }
 
     /// The list's number and how often the last use of a texture it names
@@ -14794,11 +15084,11 @@ impl HostList {
     /// written where the entry says so.
     pub(crate) fn stated(&self, copy: &std::sync::Arc<crate::resource::HostTexture>, sub: [u32; 6], layout: u32, written: bool) {
         self.mark_dirty(DIRTY_NAMED | DIRTY_ENTRIES);
-        {
-            let mut named = self.named.lock().unwrap_or_else(|e| e.into_inner());
+        let mut session = self.record.session();
+        session.named(|named| {
             named.entry(std::sync::Arc::as_ptr(copy) as usize).or_insert_with(|| Named::of(copy)).write |= written;
-        }
-        self.entries.lock().unwrap_or_else(|e| e.into_inner()).push((copy.clone(), sub, layout));
+        });
+        session.entries(|entries| entries.push((copy.clone(), sub, layout)));
     }
 
     /// The list is submitted, in the title's order: its textures are in
@@ -14808,9 +15098,11 @@ impl HostList {
         if !self.has_dirty(DIRTY_ENTRIES) {
             return;
         }
-        for (copy, sub, layout) in self.entries.lock().unwrap_or_else(|e| e.into_inner()).iter() {
-            copy.stated(*sub, *layout);
-        }
+        self.record.session().entries(|entries| {
+            for (copy, sub, layout) in entries.iter() {
+                copy.stated(*sub, *layout);
+            }
+        });
     }
 
     /// The host layout of flattened subresource `subresource` of `copy` at
@@ -14826,11 +15118,12 @@ impl HostList {
             return Some(initial);
         }
         let shape = copy.shape();
-        let entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
-        let relevant = entries.iter().filter_map(|(held, sub, stated)| {
-            std::sync::Arc::ptr_eq(held, copy).then_some((*sub, *stated))
-        });
-        crate::barriers::resolve_subresource_layout(shape, initial, relevant, subresource)
+        self.record.session().entries(|entries| {
+            let relevant = entries.iter().filter_map(|(held, sub, stated)| {
+                std::sync::Arc::ptr_eq(held, copy).then_some((*sub, *stated))
+            });
+            crate::barriers::resolve_subresource_layout(shape, initial, relevant, subresource)
+        })
     }
 
     /// A texture of the layer's own (`crate::resource::HostTexture::rest`)
@@ -14842,19 +15135,18 @@ impl HostList {
         let Some(rest) = copy.rest() else { return };
         let wanted = legal_for(copy.flags(), wanted);
         let to = if wanted & !rest == 0 { rest } else { wanted };
-        let from = {
-            self.mark_dirty(DIRTY_AWAY);
-            let mut away = self.away.lock().unwrap_or_else(|e| e.into_inner());
+        self.mark_dirty(DIRTY_AWAY);
+        let Some(from) = self.record.session().away(|away| {
             let at = away.iter().position(|(c, _)| std::sync::Arc::ptr_eq(c, copy));
             let from = at.map_or(rest, |at| away[at].1);
             match at {
-                _ if from == to => return,
+                _ if from == to => return None,
                 Some(at) if to == rest => drop(away.swap_remove(at)),
                 Some(at) => away[at].1 = to,
                 None => away.push((copy.clone(), to)),
             }
-            from
-        };
+            Some(from)
+        }) else { return };
         let (from, to) = if self.compute {
             // Issue #206: never emit graphics-only states (e.g. PIXEL_SHADER_RESOURCE,
             // RENDER_TARGET, DEPTH_*) on a D3D12_COMMAND_LIST_TYPE_COMPUTE list.
@@ -14879,7 +15171,7 @@ impl HostList {
             return;
         }
         const COMPUTE_STATES: u32 = 0x1 | 0x8 | 0x40 | 0x200 | 0x400 | 0x800 | 0x40_0000;
-        let away = std::mem::take(&mut *self.away.lock().unwrap_or_else(|e| e.into_inner()));
+        let away = self.record.session().away(std::mem::take);
         let barriers: Vec<D3D12_RESOURCE_BARRIER> = away
             .iter()
             .filter_map(|(copy, state)| {
@@ -14904,7 +15196,9 @@ impl HostList {
     /// a copy): held until the list is reset, whatever the title releases.
     pub(crate) fn holds_twin(&self, twin: &std::sync::Arc<crate::resource::Twin>) {
         self.mark_dirty(DIRTY_TWINS);
-        self.twins.lock().unwrap_or_else(|e| e.into_inner()).entry(std::sync::Arc::as_ptr(twin) as usize).or_insert_with(|| twin.clone());
+        self.record.session().twins(|twins| {
+            twins.entry(std::sync::Arc::as_ptr(twin) as usize).or_insert_with(|| twin.clone());
+        });
     }
 
     /// Records the copy of the subresources `sub` of depth texture `depth`
@@ -14934,9 +15228,9 @@ impl HostList {
                 self.note_twin_write(depth.texture.as_raw() as usize);
                 self.holds_twin(twin);
                 self.mark_dirty(DIRTY_NAMED);
-                self.named.lock().unwrap_or_else(|e| e.into_inner())
-                    .entry(std::sync::Arc::as_ptr(depth) as usize)
-                    .or_insert_with(|| Named::of(depth)).write = true;
+                self.record.session().named(|named| {
+                    named.entry(std::sync::Arc::as_ptr(depth) as usize).or_insert_with(|| Named::of(depth)).write = true;
+                });
                 return true;
             }
         }
@@ -14974,8 +15268,9 @@ impl HostList {
         self.holds_twin(twin);
         if !colour {
             self.mark_dirty(DIRTY_NAMED);
-            let mut named = self.named.lock().unwrap_or_else(|e| e.into_inner());
-            named.entry(std::sync::Arc::as_ptr(depth) as usize).or_insert_with(|| Named::of(depth)).write = true;
+            self.record.session().named(|named| {
+                named.entry(std::sync::Arc::as_ptr(depth) as usize).or_insert_with(|| Named::of(depth)).write = true;
+            });
         }
         crate::cardzones::own(self, "layer: depth textures and their twins");
         self.own_use(&twin.colour, if colour { COPY_DEST } else { COPY_SOURCE });
@@ -15097,7 +15392,7 @@ impl HostList {
 
     #[cfg(feature = "diagnostics")]
     fn note(&self, what: impl FnOnce() -> String, range: Option<(u64, u64)>) {
-        if !dred_on() {
+        if !self.flags.as_ref().map_or_else(dred_on, |f| f.dred) {
             crate::capture::op(std::ptr::from_ref(self) as usize, what);
             return;
         }
@@ -15124,7 +15419,7 @@ impl HostList {
     /// command of the layer's own has no marker before it.
     #[cfg(not(feature = "diagnostics"))]
     pub(crate) fn note_program(&self, what: impl FnOnce() -> String) {
-        if dred_on() {
+        if self.flags.as_ref().map_or_else(dred_on, |f| f.dred) {
             self.marker(what(), None);
         }
     }
@@ -15166,9 +15461,9 @@ impl HostList {
         if self.has_gpu_work() {
             return false;
         }
-        {
-            let deferred = self.deferred();
-            if !(deferred.copies.is_empty()
+        let mut session = self.record.session();
+        session.deferred(|deferred| {
+            deferred.copies.is_empty()
                 && deferred.uploads.is_empty()
                 && deferred.kept.is_empty()
                 && deferred.copies_held.is_empty()
@@ -15176,32 +15471,23 @@ impl HostList {
                 && deferred.textures.is_empty()
                 && deferred.writes.is_empty()
                 && deferred.backs.is_empty()
-                && deferred.at_close.is_empty())
-            {
-                return false;
-            }
-        }
-        !self.has_dirty(DIRTY_NAMED) || self.named.lock().unwrap_or_else(|e| e.into_inner()).is_empty()
+                && deferred.at_close.is_empty()
+        }) && (!self.has_dirty(DIRTY_NAMED) || session.named(|named| named.is_empty()))
     }
 
-    /// Notes a pipeline the list binds (zero-alloc `Arc<str>` push; callers
-    /// deduplicate per list via `State::noted_pipelines`).
+    /// Callers deduplicate per list via State::noted_pipelines.
     pub(crate) fn used_pipeline(&self, name: &std::sync::Arc<str>) {
         self.mark_dirty(DIRTY_PIPELINES);
-        self.pipelines.lock().unwrap_or_else(|e| e.into_inner()).push(std::sync::Arc::clone(name));
+        self.record.session().used_pipeline(name);
     }
 
-    /// Notes a static layer pipeline label on the list.
     pub(crate) fn used_pipeline_static(&self, name: &'static str) {
         self.mark_dirty(DIRTY_PIPELINES);
-        let mut pipelines = self.pipelines.lock().unwrap_or_else(|e| e.into_inner());
-        if !pipelines.iter().any(|s| s.as_ref() == name) {
-            pipelines.push(std::sync::Arc::from(name));
-        }
+        self.record.session().used_pipeline_static(name);
     }
 
-    fn deferred(&self) -> std::sync::MutexGuard<'_, Deferred> {
-        self.deferred.lock().unwrap_or_else(|e| e.into_inner())
+    fn deferred(&self) -> DeferredGuard<'_> {
+        self.record.deferred()
     }
 
     /// Copies `len` bytes from `src` to `dst` when the list is submitted.
@@ -15255,9 +15541,7 @@ impl HostList {
         }
         let room = len.next_multiple_of(256);
         self.mark_dirty(DIRTY_CARD_CONSTANTS | DIRTY_CARD_READS);
-        let mut c = self.card_constants.lock().unwrap_or_else(|e| e.into_inner());
-        let (buffer, at, was_readable) = c.alloc(host, room)?;
-        let buffer = buffer.clone();
+        let (buffer, at, was_readable) = self.record.card_slot(host, room, shadow, address, len)?;
         // Only the private Pool::Bind slab is written, never a depth twin.
         self.note_gpu_commands(|| true);
         // SAFETY: an open list; both buffers are live and the ranges inside
@@ -15266,12 +15550,6 @@ impl HostList {
             crate::barriers::card_copy_before(self, Some(&shadow.buffer), &buffer, was_readable);
             self.list.CopyBufferRegion(&buffer, at, &shadow.buffer, offset, len);
             crate::barriers::card_copy_after(self, Some(&shadow.buffer), &buffer);
-            c.readable = true;
-            self.card_reads.lock().unwrap_or_else(|e| e.into_inner()).push((
-                std::ptr::from_ref(shadow) as usize,
-                address as usize,
-                (address + len) as usize,
-            ));
             Some((buffer, at))
         }
     }
@@ -15309,9 +15587,7 @@ impl HostList {
         };
         let room = need.next_multiple_of(256);
         self.mark_dirty(DIRTY_CARD_CONSTANTS | DIRTY_CARD_READS);
-        let mut c = self.card_constants.lock().unwrap_or_else(|e| e.into_inner());
-        let (buffer, at, was_readable) = c.alloc(host, room)?;
-        let buffer = buffer.clone();
+        let (buffer, at, was_readable) = self.record.card_slot(host, room, shadow, address, copy_len)?;
         let src = (copy_len > 0).then_some(&shadow.buffer);
         // Both the copy and its zero fill write only the private Pool::Bind slab.
         self.note_gpu_commands(|| true);
@@ -15325,14 +15601,6 @@ impl HostList {
                 self.list.CopyBufferRegion(&buffer, at + copy_len, zsrc, 0, pad_len);
             }
             crate::barriers::card_copy_after(self, src, &buffer);
-            c.readable = true;
-            if copy_len > 0 {
-                self.card_reads.lock().unwrap_or_else(|e| e.into_inner()).push((
-                    std::ptr::from_ref(shadow) as usize,
-                    address as usize,
-                    (address + copy_len) as usize,
-                ));
-            }
             Some(buffer.GetGPUVirtualAddress() + at)
         }
     }
@@ -15383,11 +15651,12 @@ impl HostList {
         if !self.has_dirty(DIRTY_SCRATCH) {
             return None;
         }
-        let s = self.scratch.lock().unwrap_or_else(|e| e.into_inner());
-        s.chunks
-            .iter()
-            .find(|(c, size)| c.card && c.data <= dst && dst + len <= c.data + *size as usize)
-            .map(|(c, _)| (c.buffer.clone(), (dst - c.data) as u64))
+        self.record.session().scratch(|s| {
+            s.chunks
+                .iter()
+                .find(|(c, size)| c.card && c.data <= dst && dst + len <= c.data + *size as usize)
+                .map(|(c, _)| (c.buffer.clone(), (dst - c.data) as u64))
+        })
     }
 
     #[cfg(test)]
@@ -15652,7 +15921,6 @@ impl HostList {
         };
         let host = host()?;
         self.mark_dirty(DIRTY_SCRATCH);
-        let mut s = self.scratch.lock().unwrap_or_else(|e| e.into_inner());
         let len = len.max(1).next_multiple_of(align);
         if len > SCRATCH_CHUNK {
             let (buffer, data) = scratch_buffer(host, len.next_multiple_of(256))?;
@@ -15663,36 +15931,38 @@ impl HostList {
             self.deferred().hold_upload(buffer, len);
             return Some((place, gpu, data));
         }
-        // Align `s.used` up to `align` when a 256-byte allocation follows a 16-byte one.
-        let mut at = s.used.next_multiple_of(align);
-        // The chunk in use while `len` fits in what is left of it, else the
-        // next one (a list's first chunk may be a small one).
-        while s.current < s.chunks.len() && at + len > s.chunks[s.current].1 {
-            (s.current, s.used) = (s.current + 1, 0);
-            at = 0;
-        }
-        if s.current == s.chunks.len() {
-            let size = if s.chunks.is_empty() && len <= SCRATCH_FIRST {
-                SCRATCH_FIRST
-            } else {
-                SCRATCH_CHUNK
+        let reserve = |s: &mut Scratch| {
+            // A 256-byte allocation may follow a 16-byte one.
+            let mut at = s.used.next_multiple_of(align);
+            while s.current < s.chunks.len() && at + len > s.chunks[s.current].1 {
+                (s.current, s.used) = (s.current + 1, 0);
+                at = 0;
+            }
+            let Some((chunk, _)) = s.chunks.get(s.current) else {
+                return Err(if s.chunks.is_empty() && len <= SCRATCH_FIRST { SCRATCH_FIRST } else { SCRATCH_CHUNK });
             };
-            let chunk = take_chunk(host, size)?;
-            s.chunks.push((chunk, size));
-            s.used = 0;
-            at = 0;
+            s.used = at + len;
+            let place = place.then(|| (lent(&chunk.buffer), at));
+            Ok((place, chunk.gpu + at, (chunk.data + at as usize) as *mut u8))
+        };
+        // End the first session before taking a pool lock or allocating.
+        let reserved = self.record.session().scratch(reserve);
+        match reserved {
+            Ok(slot) => Some(slot),
+            Err(size) => {
+                let chunk = take_chunk(host, size)?;
+                self.record.session().scratch(|s| {
+                    s.chunks.push((chunk, size));
+                    reserve(s).ok()
+                })
+            }
         }
-        let (data, gpu) = (s.chunks[s.current].0.data, s.chunks[s.current].0.gpu);
-        s.used = at + len;
-        let place = place.then(|| (lent(&s.chunks[s.current].0.buffer), at));
-        Some((place, gpu + at, (data + at as usize) as *mut u8))
     }
 
     /// The bytes of scratch chunks the list holds now (after a reset:
     /// none).
     pub(crate) fn scratch_kept(&self) -> u64 {
-        let scratch = self.scratch.lock().unwrap_or_else(|e| e.into_inner());
-        scratch.chunks.iter().map(|c| c.1).sum()
+        self.record.session().scratch(|s| s.chunks.iter().map(|c| c.1).sum())
     }
 
     /// The host address of the list's indirect-work budget, zeroed at each
@@ -16822,7 +17092,7 @@ fn flight_snapshot(flights: &[&Flight], noted: usize) -> Vec<FlightReport> {
             let Some(list) = f.lists.get(index).map(crate::list::Detached::host) else { continue };
             lists.push(ListReport {
                 index, order,
-                pipelines: try_snapshot(&list.pipelines, Clone::clone),
+                pipelines: list.record.try_pipelines(),
                 #[cfg(feature = "diagnostics")]
                 notes: try_snapshot(&list.notes, |notes| {
                     let take = if i < noted { 400 } else { 0 };
@@ -19393,7 +19663,7 @@ unsafe fn append_breadcrumbs(
         let run = index.map(|i| runs[i]);
         if done == 0 {
             if let Some(r) = run {
-                let pipelines = describe_pipelines(try_snapshot(&r.pipelines, Clone::clone).as_deref());
+                let pipelines = describe_pipelines(r.record.try_pipelines().as_deref());
                 stopped.push_str(&format!(", its pipelines {pipelines}"));
             }
             continue;
@@ -21982,10 +22252,10 @@ mod removal_report_tests {
             list.bump_indirect_epoch();
             let second = list.card_srv_padded(&shadow, address, 4, 16).unwrap();
             assert_ne!(first, second);
-            assert_eq!(list.card_reads.lock().unwrap().len(), 2);
+            assert_eq!(list.record.session().card_reads(|reads| reads.len()), 2);
             list.close();
             list.release();
-            assert!(list.card_constants.lock().unwrap().slabs.is_empty());
+            assert!(list.record.session().card_constants(|c| c.slabs.is_empty()));
         });
     }
 
