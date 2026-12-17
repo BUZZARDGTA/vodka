@@ -1,28 +1,47 @@
 # Changelog
 
-## 0.7.8 - Distant night lamps, HDR bloom fix, NIS sharpening, 120 FPS and VRAM/CPU gains
+## 0.7.8 - Independent graphics presets, VRAM feedback and ray-traced reflection fixes
 
-**Upgrade from v0.7.7.** Keep your existing cache. Thanks to the verified 5-profile translation table (`25,904` programs), 99.95% of v0.7.7 shader outputs and driver PSO blobs stay warm on disk: only 12 shaders on NVIDIA (9 on AMD) update.
+**Upgrade from v0.7.7.** Keep your shader cache. Across all 25,904 verified programs, only 190 NVIDIA shader outputs (99.3% unchanged) and 9 AMD shader outputs (99.97% unchanged) differ from v0.7.7, so compatible cached translations and driver pipelines stay reusable. Allow a brief first-launch pass to prepare the changed shaders.
 
-### Lighting, sharpening and visual fixes
-- Fix distant night streetlamps lighting nothing past 60-80 m by translating cube-array light profiles as `TextureCubeArray` with matching host SRV views (PandaChanMan#1221, 6 shaders, `LARP_CUBE_ARRAYS=0` rollback).
-- Fix HDR RCAS/CAS sharpening crushing bright sun discs and bloom by replacing the inverse-Reinhard radiance cap with a gamma-2 log2 roundtrip covering full FP16 highlights.
-- Add selectable MIT-licensed **NVIDIA Image Scaling (NIS)** sharpening in linear HDR alongside RCAS/CAS, including Radeon FSR integration without double sharpening (`LARP_SHARPENER=nis`, 13 locales).
-- Enable `SUN_TILE_PACK` by default to fix 16x16 sunlight black squares (nerofrizzy/Whiskey, `LARP_SUN_TILE_PACK=0`), fix underwater froxel column partitioning (`926c46bab3b86bd6`, larp-more-better #90 via recompdev/tequila), and add the non-POT sun shadow atlas point-sample nudge (`52a86f2c41d1882b`, `LARP_ROUNDED_POINT_SAMPLES=0`).
-- Fix Format 26 (`R11G11B10_FLOAT`) alias-pool headroom accounting (blue/cyan artifacts on 8 GB+ GPUs), tighten exact-page tiled aliasing with whole-member overlap guards, and add WAR/RAW Enhanced Barriers for format-aliased textures (recompdev/tequila).
+### Launcher and controls
+- On **Play**, choose a **Console profile** (Series S, Series X or PS5 Pro) independently of the **Graphics preset** (Max FPS, Performance, Balanced or Quality). **Undo** reverts the last change during the current session. Simplify the wording across all 13 locales.
+- On Windows, **Auto** resolution accounts for the primary monitor and console profile. When reducing draw distance, keep object LOD at or above 0.5 unless the game already uses a lower value. Add a **120 FPS** cap.
+- Pass `--console` to offline shader preparation so Series S prepares the same pipelines it uses in game. Clear stale frame generation overrides on Linux. At startup, rotate `launcher.log` to `launcher.log.1` when it exceeds 5 MiB.
+- Add Windows PC Setup checks for DXR and the page file, with an undoable NVAPI repair. Fix a false shader warning ([#3733](https://github.com/skuza-oss/vodka/issues/3733)) and show the exact `shader-replace` folder next to the selected executable when files are missing (@HombaGay420 [#3806](https://github.com/skuza-oss/vodka/pull/3806)).
+- Accept verified mirror redirects to `lucia.st` ([#2490](https://github.com/skuza-oss/vodka/issues/2490)) and prerelease tags. Handle UTF-8 byte order marks in launcher files.
+- Map the exact center value of 128 to zero on both DualSense and DualShock 4 sticks over USB and Bluetooth.
 
-### Launcher, presets and controls
-- Add a **120 FPS** cap (`20/30/40/60/120`) across engine settings, frame pacer, VRAM advisor and launcher.
-- Add a vendor-aware **PS5 Pro** preset (NVIDIA DLSS/RR/Reflex vs AMD FSR) with transactional profile-bound one-click Restore across all 13 locales.
-- Add Windows PC Setup **DXR** (one-click NVAPI fix with Undo) and **Pagefile** checks.
-- Fix the false-positive "Shader replacements: Fix needed" warning in PC Setup ([#3733](https://github.com/skuza-oss/vodka/issues/3733)) with a permanent release-build checksum guard, and allow verified GTAHub mirror attachment redirects to `lucia.st` ([#2490](https://github.com/skuza-oss/vodka/issues/2490)).
-- Center DualSense sticks cleanly at `128`, add the F9 overlay `FG (est.)` row, and make Reflex effective-Off stop sleeping and sending markers cleanly.
+### VRAM estimates and the Last run badge
+- Show estimated VRAM use as a range rounded to one decimal place. The launcher and in-game advisor share a calibrated model in `vram-model.json`. It uses separate pool sizes for budgets below 10 GiB and budgets of 10 GiB or more.
+- Account for internal and output megapixels separately. Adjust estimates for Ray Reconstruction, Frame Generation, Frame Warp, neural rendering, PS5 Pro detail, texture quality and AMD RDNA.
+- For a matching GPU and settings, the **Last run** badge uses `vram-observed.json` to show measured peak usage against the available budget and whether the game encountered memory pressure.
 
-### GPU memory, stability and CPU performance
-- Unconditionally evict unmapped `PLACED_TEXTURES` entries on pager unmap (`LARP_PLACED_UNMAP_EVICT=0`) to fix multi-GB long-drive texture VRAM leaks and stale-texture flashes, plus two-phase 4-frame `slotfree` / 3-frame `texevents` retirement and direct compute `Dispatch` 65,535 clamping (recompdev/tequila).
-- Speed up hair shadow masks on NVIDIA Wave32 with `LOCAL_WAVE_BODY` (motixo [#1850](https://github.com/skuza-oss/vodka/pull/1850), 3 shaders, no-op on AMD Wave64).
-- Reduce CPU frame preparation time (`-12.7%` median `prep_ms`) via worker-side parallel command-list `Close()`, grouped `HostListRecord` recording, lock-free descriptor stage `quick_meta`, zero-alloc compact transient descriptor cache, `buffer_seq` memo isolation, and hot pipeline-flag caching.
-- Add opt-in `VODKA_EVIDENCE` release telemetry hooks and speed up checked 5-profile `shader-manifest` generation.
+### Ray-traced reflections, lighting and sharpening
+- Turn `LARP_PINGPONG_EXCHANGE` off by default to fix doubled, smeared or ghosted reflections on NVIDIA Wave32 since v0.7.2 and the `CS_IrradianceCache_Shade` slowdown (@HombaGay420 [#2835](https://github.com/skuza-oss/vodka/pull/2835), reports [#2264](https://github.com/skuza-oss/vodka/issues/2264), [#2222](https://github.com/skuza-oss/vodka/issues/2222), [#2662](https://github.com/skuza-oss/vodka/issues/2662), [#2789](https://github.com/skuza-oss/vodka/issues/2789) and [#2185](https://github.com/skuza-oss/vodka/issues/2185)). Prevent `coalesce_exchanges` from moving `ReadOnly` loads ahead of a barrier.
+- Restore light from distant streetlamps by sampling their profiles as cube arrays (PandaChanMan). Fix black squares in sunlight with corrected tile packing (nerofrizzy/Whiskey) and sun-shadow atlas sampling. Correct how underwater volumetric lighting divides work across columns (larp-more-better via recompdev/tequila).
+- Preserve bright HDR highlights and bloom with RCAS and CAS. Add selectable **NVIDIA Image Scaling** (NIS) sharpening in linear HDR, including support for FSR without double sharpening.
+- Correct Format 26 (`R11G11B10_FLOAT`) alias-pool accounting to prevent blue or cyan artifacts. Check overlapping tiled resources and synchronize reads and writes when textures share memory across formats (recompdev/tequila, ka1qux/Clancy and nerofrizzy).
+- Resolve FSR inputs and finish mask copies before transitioning resources. Restore their previous states even when a dispatch fails or is skipped. Thanks to VGLALALA (@ddxsuperman) for [#3606](https://github.com/skuza-oss/vodka/pull/3606).
+- Keep hair shadow sampling local to each NVIDIA Wave32 half while preserving the final reductions (motixo [#1850](https://github.com/skuza-oss/vodka/pull/1850)).
+
+### DLSS 5 (openNR) and Frame Generation
+- Restore openNR with native 2× DLSS Frame Generation on RTX 40. The guard checks the requested and active frame counts. With MFGUnlocker at 3× or 4×, openNR stays paused to avoid a known GPU hang (@HombaGay420 [#3790](https://github.com/skuza-oss/vodka/pull/3790), [#2435](https://github.com/skuza-oss/vodka/issues/2435) and [#3756](https://github.com/skuza-oss/vodka/issues/3756)). Return `nr/timing.rs` GPU timing logs to `DEBUG`.
+- Use native DLSS Frame Generation on RTX 50 and native 2× on RTX 40 without loading MFGUnlocker. On RTX 20/30, choosing the INT8 path sets `LARP_DLSS_INT8_FG=1` without loading the unlocker ([#3798](https://github.com/skuza-oss/vodka/issues/3798)). Warn before launch when the combination will pause openNR ([#3797](https://github.com/skuza-oss/vodka/issues/3797)).
+- Show the Frame Generation provider and estimated multiplier in the full F9 overlay. Stop Reflex sleeps and markers when Reflex is off. Delay recreating an unused DLSS Super Resolution standby while Ray Reconstruction is active (@Foam0 [#3238](https://github.com/skuza-oss/vodka/pull/3238)).
+
+### Runtime stability and memory
+- Fix the draw-record pool exhaustion crash at `+0x4f3fc13`. Expand the pool to 40,000 records and redirect overflow writes to thread-local scratch space. An affected draw may temporarily lack textures until its record is rebuilt (@sanleesam [#3802](https://github.com/skuza-oss/vodka/pull/3802)).
+- Release idle sharpening textures when sharpening is disabled. For Frame Warp, this covers only the output, margin and distortion-field textures (@NebulaeTUT [#3741](https://github.com/skuza-oss/vodka/pull/3741)). Detect NVIDIA DXCache folders relocated through junctions or symbolic links (@HombaGay420 [#3816](https://github.com/skuza-oss/vodka/pull/3816)).
+- Evict unmapped placed textures in batches to prevent memory buildup and stale texture flashes on long drives. Keep resources alive through pending work, retire slots in stages and clamp direct compute dispatches to 65,535 groups per axis (recompdev/tequila and larp-more-better).
+- Use smaller geometry allocations on tight budgets. Correct ray-tracing spill handling and prevent traces from using unsubmitted acceleration structures (@necrobytes [#3295](https://github.com/skuza-oss/vodka/pull/3295)).
+- Improve scratch reuse, 3D mip sizing, VRAM budget tracking, frame pacing and pipeline stall reporting (@andrewpozdnakov7-jpg, @hodenbaer and @Kal0s-design in [#3546](https://github.com/skuza-oss/vodka/pull/3546), [#3680](https://github.com/skuza-oss/vodka/pull/3680), [#3555](https://github.com/skuza-oss/vodka/pull/3555), [#3674](https://github.com/skuza-oss/vodka/pull/3674), [#3584](https://github.com/skuza-oss/vodka/pull/3584) and [#3685](https://github.com/skuza-oss/vodka/pull/3685)).
+- Group command recording and close command lists on worker threads. Reuse descriptor and pipeline lookups, keep texture updates from invalidating unrelated buffer caches and refine worker scheduling (@andrewpozdnakov7-jpg [#3579](https://github.com/skuza-oss/vodka/pull/3579)). Reduce redundant DirectStorage wakeups and update Opus and XMA decoding.
+
+### Preparation and diagnostics
+- Skip previously prepared pipelines only after a driver cache check succeeds. Reuse shader validation across GPU profiles and limit lockfile hashing to shader dependencies. Release builds check shader keys and the replacement pack checksum.
+- Improve GPU residency and allocation diagnostics (@icalx212 [#3693](https://github.com/skuza-oss/vodka/pull/3693)). Release telemetry and experiments with asynchronous texture uploads, scoped barriers, heap placement and ray-tracing allocation remain opt-in.
+- Add opt-in diagnostics for Reflex and D3D12 background processing. `LARP_SL_REFLEX_LIMIT`, `LARP_SL_REFLEX_MARKERS_OPT`, `LARP_SL_REFLEX_SLEEP`, `LARP_REFLEX_WITH_XEFG` and `LARP_D3D12_BG_MODE` are all `RUNTIME_ONLY` and leave defaults unchanged.
 
 ## 0.7.7 - Shareable profiles, Photo Mode PNGs and GPU-specific shader caching
 
@@ -41,12 +60,14 @@
 - Keep native rendering within stock host buffer budgets (@hodenbaer [#2451](https://github.com/skuza-oss/vodka/pull/2451)). Make lighting and Phase 11 splitting opt-in as a reflection mitigation (@HombaGay420 [#2751](https://github.com/skuza-oss/vodka/pull/2751), reports [#2696](https://github.com/skuza-oss/vodka/issues/2696) and [#2862](https://github.com/skuza-oss/vodka/issues/2862)). Add an optional fixed instance-list guard (@sanleesam [#3217](https://github.com/skuza-oss/vodka/pull/3217), report [#2700](https://github.com/skuza-oss/vodka/issues/2700)).
 
 ### GPU memory, pacing and stability
-- Compact eligible prebuilt BLAS on native NVIDIA by default (ka1qux / Clancy). Track RT memory and use dedicated 4 MiB RT slabs. Release stale RT tables and streamline geometry retirement (@fantastic-candy [#2892](https://github.com/skuza-oss/vodka/pull/2892), [#2844](https://github.com/skuza-oss/vodka/pull/2844)). Retire late alias views (@hodenbaer [#1532](https://github.com/skuza-oss/vodka/pull/1532)).
+- Compact eligible prebuilt BLAS on native NVIDIA by default (ka1qux / Clancy), including eligible leased non-updatable compactable title BLAS spills. Track RT memory and use dedicated 4 MiB RT slabs. Release stale RT tables and streamline geometry retirement (@fantastic-candy [#2892](https://github.com/skuza-oss/vodka/pull/2892), [#2844](https://github.com/skuza-oss/vodka/pull/2844)). Retire late alias views (@hodenbaer [#1532](https://github.com/skuza-oss/vodka/pull/1532)).
+- Replace bump-only 16 MiB copy slabs with slot-reusing 4 MiB producer-segregated slabs (`LARP_COPY_SLAB_REUSE`), GPU zero-fill on reuse, fence-retired freed slots, and dynamic per-bin `Bind` spare caps (`32 MiB` on tight cards) with two-window cold trimming. Isolate 16 MiB `CardGeometryTiles` heaps and 32 MiB small card heaps, unmap over-budget sparse tiles at 0.5 s, add elastic pager shrink ([#3521](https://github.com/skuza-oss/vodka/pull/3521)) and bounded pager refusal backoff, and allow opt-in AMD tiled aliasing (`LARP_ALIAS_SHARE=1`).
 - Keep owned resources alive through delayed barriers and release recordings outside locks. Saturate subresource ends and validate cube ranges (mynzjerko and MrEikka / jaxe via ByBogdy). Reclaim descriptor snapshots and staging slots (@fantastic-candy [#2886](https://github.com/skuza-oss/vodka/pull/2886), [#2855](https://github.com/skuza-oss/vodka/pull/2855)).
 - Use absolute frame-cap deadlines, fence frame-generation inputs, defer retirement after disabling FG (@fantastic-candy [#2918](https://github.com/skuza-oss/vodka/pull/2918)), recover XeSS, XeFG and Reflex state, and fence Frame Warp timing. Guard Neural Rendering sessions, GPU headroom and direct mode (report [#3123](https://github.com/skuza-oss/vodka/issues/3123)).
 - Collect device-removal details without blocking a failed signal path (@HombaGay420 [#2752](https://github.com/skuza-oss/vodka/pull/2752)). Harden heap-corruption logging, spatial audio fallback and controller diagnostics.
 
 ### CPU, textures and storage
+- Optimize CPU draw, descriptor, command-list, upload and audio hot paths (Waves 1-3 + LLVM PGO release build): L1 `StagedMemo`, batched stripe table snapshots, `TransientTableCache`, `FlatBundleCache`, `BundleRecordCache`, static-only Root Signature 1.1 `Sent` invalidation, empty thin-list short-circuit, ordered mixed barrier coalescing, restored async-compute overlap, single-flush `CopyBatch` / `CardClock`, adaptive `sendprep` splitting, batched texture descriptor remakes, persistent plain-ZLIB DirectStorage decode store (8 GiB cap), AVX2+FMA DSP convolver/FFT, `larp-opus` AVX2 RTCD, and 64-bit XMA SIMD decoding.
 - Spread aligned texture reads across workers (ending3729 [RDNA #99](https://github.com/VGLALALA/vodka-rdna/pull/99)). Drain pending uploads in order (report [#2612](https://github.com/skuza-oss/vodka/issues/2612)), rotate texture checks and honor secondary sampler bias (@ilovetoscam [#1099](https://github.com/skuza-oss/vodka/pull/1099)). Reduce heap-range lock contention and cache per-list descriptor lookups.
 - Account for uploads during preparation, streamline fixed-size command recording and batch adjacent DirectStorage writes (@fantastic-candy [#3009](https://github.com/skuza-oss/vodka/pull/3009), [#2737](https://github.com/skuza-oss/vodka/pull/2737), [#2826](https://github.com/skuza-oss/vodka/pull/2826)). Group scans, evict decoded data outside locks, retry allocation and retain scratch across bursts. Skip empty XMem clears.
 - Trim idle bind and indirect buffers, reserve room on constrained cards and add optional copy slab bins (@likecrank-dotcom [#2008](https://github.com/skuza-oss/vodka/pull/2008)), CBV scratch reuse (@hodenbaer [#2469](https://github.com/skuza-oss/vodka/pull/2469)) and asynchronous command-list close.
@@ -54,13 +75,12 @@
 Thanks to VGLALALA (@ddxsuperman) for maintaining [vodka-rdna](https://github.com/VGLALALA/vodka-rdna) and sharing the texture, capture and shader work above.
 
 ### RTX 3070 8 GB verification (Windows, driver 621.47, 6C/12T CPU)
-- **VIrage `vodka-gate` (Series S, 180 km/h `fast-drive` + downtown + indoor, clean mod-free binaries, `shader_misses=0`):**
-  - `RayTracing` VRAM peak: **398 to 489 MB** vs 706 to 1,009 MB in v0.7.6 (**-350 to -520 MB**; median 297 to 298 MB vs 379 to 609 MB).
-  - `Bind` VRAM peak: **121 to 122 MB** vs 195 to 199 MB (**-76 MB**). Total `card_mb` peak: **7,642 to 7,780 MB** vs 8,247 to 8,674 MB (**-600+ MB**, eliminating 8 GB spill during fast driving).
-  - `fast-drive` (180 km/h): **25.69 to 25.99 FPS** vs 22.61 to 24.60 FPS, p99 **63.6 to 68.8 ms** vs 89.9 to 105.2 ms (**-33% to -40%**), hitches >=100 ms **0 to 4** vs 25 to 47 (**-95%**).
-  - Opt-in switches (`LARP_CBV_SCRATCH_REUSE`, `LARP_ASYNC_CLOSE`, `LARP_COPY_SLAB_BINS`) each stayed opt-in after A/B screening regressed `fast-drive` p99 (+14.7% to +27.9%) on 6C/12T.
-- **Prologue (`Run-Bench.ps1`, 1080p DLSS Quality, RT HW, no FG):** median **60.00 fps** vs 56.50 fps, 1% low **49.80 fps** vs 43.70 fps (+14.0%), CPU prep **3.40 ms** vs 3.60 ms, peak VRAM **6,655 MB** vs 6,821 MB. CPU-bound 720p Ultra Perf: CPU prep **3.20 ms** vs 3.40 ms, peak VRAM **6,245 MB** vs 6,430 MB.
-- **Separate visual + MP4 video gate (`vodka-gate` + `vodka-rain-gate`, `shader_misses=0`):** Confirmed lit bathroom mirror reflections, clean open-water transmission (`#2585`), razor-sharp highway signs (`#1099`), clean overcast rain reflections, and zero VRAM-full banner during downtown and fast-drive runs.
+- **VIrage `vodka-gate` (`1080q-60`, Series S, indoor shadows + downtown + 180 km/h `fast-drive`, clean mod-free PGO binaries, `shader_misses=0`):**
+  - `jason-house`: **41.04 FPS** vs 38.58 FPS (**+6.4%**), 0 hitches >= 50 ms.
+  - `vice-city-downtown-1`: **40.34 FPS** vs 37.88 FPS (**+6.5%**), p99 **35.74 ms** vs 36.87 ms, 0 hitches >= 50 ms.
+  - `fast-drive` (180 km/h): **36.78 FPS** vs 32.55 FPS (**+13.0%**), p99 **42.88 ms** vs 59.20 ms (**-27.6%**), hitches >= 50 ms **10** vs 135 (**-92.6%**), hitches >= 100 ms **0** vs 6, worst frame **74.2 ms** vs 3,410.7 ms.
+  - VRAM: `card_mb` median **5,655 MB** vs 6,572 MB (**-917 MB**), `Copies` peak **746 MB** vs 1,194 MB (**-448 MB**), `RayTracing` peak **391 MB** vs 729 MB (**-338 MB**), `Bind` peak **136 MB** vs 232 MB (**-96 MB**), **0 VRAM pressure events** (`+438 MB` min headroom vs 11 pressure events / `-56 MB` in v0.7.6).
+- **Separate visual + MP4 video gate (`vodka-gate` + `vodka-rain-gate`, `shader_misses=0`):** Confirmed lit bathroom mirror reflections, clean open-water transmission (`#2585`), sharp highway signs (`#1099`), clean overcast rain reflections, and zero VRAM-full banner during downtown and fast-drive runs.
 
 ## 0.7.6 - Driving texture streaming & freeze fix, promoted-cache hardening, SMT/hybrid audio hardening, Auto Perf Alerts & stability fixes
 
@@ -154,7 +174,7 @@ Thanks to VGLALALA (@ddxsuperman) for maintaining [vodka-rdna](https://github.co
 **Upgrading straight from v0.7.1 via the launcher?** v0.7.3 automatically restores any missing promoted shader sidecar files skipped by the older v0.7.1 updater on startup and before launch.
 
 ### RTX 40 dark 16×16 tile hotfix & `shader-replace/` protection
-- Route the two affected NVIDIA sun-tile compute shaders (`2f03a2df10503cef` depth processor and `9991e29feaa26e3e` sun-tile classifier) through unpromoted bindings (`lean = true`) on NVIDIA without altering global shader translations or rebuilding the rest of the pipeline cache, keeping v0.7.2's promoted-binding FPS gains everywhere else. Thanks to `@PandaChanMan` (`PandaChanMan#1221`) for isolating `2f03a2df10503cef`.
+- Route the two affected NVIDIA sun-tile compute shaders (`2f03a2df10503cef` depth processor and `9991e29feaa26e3e` sun-tile classifier) through unpromoted bindings (`lean = true`) on NVIDIA without altering global shader translations or rebuilding the rest of the pipeline cache, keeping v0.7.2's promoted-binding FPS gains everywhere else. Thanks to `@PandaChanMan` for isolating `2f03a2df10503cef`.
 - Fix promoted-binding runtime cache and write-ordering bugs in `draw.rs` and `host.rs`: expire CPU-padded piece snapshots on GPU writes, use exact range-aware pending-write overlap checks for same-list GPU writes, prevent unrelated barriers from forcing uncached CBV copies, and refresh texture readiness without evicting cached buffer descriptors.
 - Harden `shader-replace/` integrity end-to-end: reject incompatible resource dimensions, conflicting shift fields, corrupt bundled DXIL, and mismatched promoted sidecars at runtime; verify the bundled pack against its SHA-256 fingerprint in PC Setup; quarantine stale files with rollback on update failure; auto-restore missing v0.7.2+ promoted sidecars on upgrades from v0.7.1; and use a safe explicit sidecar allowlist for future launcher updates.
 
