@@ -1204,7 +1204,14 @@ impl State {
     /// becomes a small page first, all of its slots handed out; a small page
     /// emptied goes back, and takes 64 KiB from the title's count. Returns the
     /// resulting contiguous free slot run on the touched small-page class.
-    fn unslot(&mut self, t: &Locked, address: usize, n: u32, what: &str) -> FreedSlots {
+    fn unslot(
+        &mut self,
+        t: &Locked,
+        address: usize,
+        n: u32,
+        what: &str,
+        placed: Option<&mut crate::resource::PlacedEvicted>,
+    ) -> FreedSlots {
         let Some(page) = self.page_of(address) else {
             breach(format_args!("{what}: {address:#x} is outside the arena; nothing is given back"));
             return FreedSlots::default();
@@ -1244,6 +1251,11 @@ impl State {
             return FreedSlots::default();
         }
         s.used &= !mask;
+        // A valid release can reuse these slots before the whole page goes
+        // back. Refused allocations were never published to the title.
+        if let Some(placed) = placed {
+            placed.take(address as u64, u64::from(n) * SLOT as u64);
+        }
         // The buffers whose memory lies in the slots have their pieces
         // released, and the ray-tracing structures named in them end.
         crate::pieces::released(address, (n as usize) << 12);
@@ -1661,7 +1673,7 @@ unsafe fn alloc_map_locked_inner(t: &Locked, st: &mut State, map: *mut u8, allow
             // SAFETY: as above.
             let at = unsafe { chunk(map, i).add(1).read_unaligned() } as usize;
             if s < BIG {
-                let _ = st.unslot(t, at, slots_for(s), "a refused map's hand-out back");
+                let _ = st.unslot(t, at, slots_for(s), "a refused map's hand-out back", None);
             } else {
                 let kind = if i >= virtuals { Kind::Gpu } else { Kind::Cpu };
                 let _ = st.unblock(at, s, kind, "a refused map's hand-out back");
@@ -1710,6 +1722,9 @@ fn slots_for(size: u64) -> u32 {
 /// # Safety
 /// As [`alloc_map`].
 pub unsafe fn free_map(map: *mut u8) {
+    // Adapted from recompdev/tequila 49973e7 (GPL-3.0). Detach before
+    // warm reuse, notify staged views and retire only after both unlocks.
+    let mut placed = crate::resource::PlacedEvicted::new();
     let cap = cached_warm_cap();
     let t = Locked::take();
     // SAFETY: the map's header, by the contract.
@@ -1730,7 +1745,7 @@ pub unsafe fn free_map(map: *mut u8) {
     if kept != 0 && virtuals != 0 {
         let i = virtuals - 1;
         let (at, size) = (field(i, 1) as usize, field(i, 2));
-        freed_slots.merge(trim(st, &t, at, size, kept));
+        freed_slots.merge(trim(st, &t, at, size, kept, &mut placed));
         virtuals -= 1;
     } else if kept != 0 {
         breach(format_args!("a map with a page count and no virtual chunk; the count is not read"));
@@ -1745,7 +1760,7 @@ pub unsafe fn free_map(map: *mut u8) {
         let (at, size) = (field(i, 1) as usize, field(i, 2));
         let gpu = i >= first_physical;
         if size < BIG {
-            freed_slots.merge(st.unslot(&t, at, slots_for(size), "a map's small chunk"));
+            freed_slots.merge(st.unslot(&t, at, slots_for(size), "a map's small chunk", Some(&mut placed)));
             add(if gpu { FREED_SLOTS_GPU } else { FREED_SLOTS_CPU }, 1);
             continue;
         }
@@ -1757,7 +1772,7 @@ pub unsafe fn free_map(map: *mut u8) {
         t.release_used(bytes);
         add(if gpu { FREED_GPU } else { FREED_CPU }, 1);
         if gpu {
-            unmap_block(at, bytes as usize);
+            unmap_block(at, bytes as usize, &mut placed);
         }
     }
     let freed_budget = t.used() < used_before;
@@ -1765,14 +1780,16 @@ pub unsafe fn free_map(map: *mut u8) {
     let pending = st.take_pending();
     drop(g);
     drop(t);
+    drop(placed);
     finish_decommits(pending);
     notify_freed(freed_budget, freed_slots);
 }
 
-fn unmap_block(at: usize, len: usize) {
+fn unmap_block(at: usize, len: usize, placed: &mut crate::resource::PlacedEvicted) {
     #[cfg(test)]
     tests::LAST_BLOCK_UNMAP.set(Some((at, len)));
     crate::texevents::unmapped(at, len);
+    placed.take(at as u64, len as u64);
 }
 
 /// The trim of the chunk at `at`, `size` bytes, to its first `kept` slots
@@ -1780,7 +1797,14 @@ fn unmap_block(at: usize, len: usize) {
 /// the kept slots' go back (and leave the title's count), and the kept
 /// slots' last page becomes a small page whose slots past them go back.
 /// Returns any resulting free slot run on the touched small-page class.
-fn trim(st: &mut State, t: &Locked, at: usize, size: u64, kept: u16) -> FreedSlots {
+fn trim(
+    st: &mut State,
+    t: &Locked,
+    at: usize,
+    size: u64,
+    kept: u16,
+    placed: &mut crate::resource::PlacedEvicted,
+) -> FreedSlots {
     add(TRIMS, 1);
 
     if size >= BIG {
@@ -1803,7 +1827,7 @@ fn trim(st: &mut State, t: &Locked, at: usize, size: u64, kept: u16) -> FreedSlo
             return FreedSlots::default();
         }
         if kept & 0xF != 0 {
-            return st.unslot(t, at + (usize::from(kept) << 12), 16 - u32::from(kept & 0xF), "a trim");
+            return st.unslot(t, at + (usize::from(kept) << 12), 16 - u32::from(kept & 0xF), "a trim", Some(placed));
         }
         return FreedSlots::default();
     }
@@ -1819,7 +1843,7 @@ fn trim(st: &mut State, t: &Locked, at: usize, size: u64, kept: u16) -> FreedSlo
     }
     let n = slots_for(size);
     if u32::from(kept) < n {
-        return st.unslot(t, at + (usize::from(kept) << 12), n - u32::from(kept), "a trim of a small chunk");
+        return st.unslot(t, at + (usize::from(kept) << 12), n - u32::from(kept), "a trim of a small chunk", Some(placed));
     }
     FreedSlots::default()
 }
@@ -3202,6 +3226,42 @@ mod tests {
             assert_eq!(t.used(), 0);
             assert_eq!(BREACHES.load(Relaxed), before + 1);
         });
+    }
+
+    #[test]
+    fn unmap_detaches_gpu_blocks_and_only_the_returned_small_slots() {
+        use crate::resource::{placed_unmap_tests::*, texture_at};
+        let _serial = TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let _arena = TestArena::open(4, 4 * PAGE as u64);
+        let mut block = single_physical_map(PAGE as u64);
+        let mut first = single_physical_map(SLOT as u64);
+        let mut second = single_physical_map(SLOT as u64);
+        for map in [&mut block, &mut first, &mut second] {
+            assert!(unsafe { alloc_map(map.as_mut_ptr()) });
+        }
+        let a = map_dest(&block) as u64;
+        let b = map_dest(&first) as u64;
+        let c = map_dest(&second) as u64;
+        assert_eq!(b / PAGE as u64, c / PAGE as u64);
+        let keep = [a, b, c].map(|address| texture_at(address, &DESC).unwrap());
+        let rollback = std::env::var("LARP_PLACED_UNMAP_EVICT")
+            .is_ok_and(|s| s.trim() == "0" || s.trim().eq_ignore_ascii_case("off"));
+        unsafe { free_map(first.as_mut_ptr()) };
+        assert_eq!(present(b), rollback);
+        assert!(present(a) && present(c));
+        unsafe { free_map(block.as_mut_ptr()) };
+        assert_eq!(present(a), rollback);
+        assert!(present(c));
+        unsafe { free_map(second.as_mut_ptr()) };
+        assert_eq!(present(c), rollback);
+        assert!(STATE.try_lock().is_ok());
+        assert!(!TEST_TITLE_LOCK.load(Ordering::Acquire));
+        if rollback {
+            assert_eq!(texture_at(c, &DESC), Some(keep[2]));
+        }
+        for address in [a, b, c] {
+            cleanup(address);
+        }
     }
 
     #[test]

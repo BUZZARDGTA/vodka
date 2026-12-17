@@ -58,7 +58,7 @@ const RTV_PIN_WINDOW: u64 = 16;
 const DSV_PIN_WINDOW: u64 = 4;
 
 /// Monotonic invalidation epoch for per-thread [`TargetViews`] caches.
-/// Incremented when a host texture (`HostTexture::drop`), raw target resource
+/// Incremented when a target-capable texture (`HostTexture::drop`), raw target resource
 /// or swap-chain back buffer (`ResizeBuffers`) is released so a
 /// reused COM pointer can never match a stale cached descriptor.
 static TARGET_VIEW_EPOCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
@@ -66,6 +66,11 @@ static TARGET_VIEW_EPOCH: std::sync::atomic::AtomicU64 = std::sync::atomic::Atom
 #[inline]
 pub(crate) fn invalidate_target_views() {
     TARGET_VIEW_EPOCH.fetch_add(1, Ordering::Release);
+}
+
+#[cfg(test)]
+pub(crate) fn target_view_epoch() -> u64 {
+    TARGET_VIEW_EPOCH.load(Ordering::Acquire)
 }
 
 type RtvKey = (usize, Option<[u32; 6]>);
@@ -1247,11 +1252,17 @@ pub(crate) fn shown_after_let_go(texture: &ID3D12Resource, slot: u32, by: &str) 
     }
 }
 
-/// Raw resources (including cast twins) can outlive their HostTexture.
+/// Shared by HostTexture::drop and raw retirement (including cast twins).
 /// Even a typeless resource needs the corresponding flag for an RTV or DSV.
-fn invalidate_retired_target(desc: &D3D12_RESOURCE_DESC, epoch: &AtomicU64) {
+/// Adapted from recompdev/tequila 49973e7 (GPL-3.0).
+#[inline]
+pub(crate) fn is_target_capable(flags: u32) -> bool {
     let targets = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL;
-    if (desc.Flags & targets) != D3D12_RESOURCE_FLAG_NONE {
+    flags & targets.0 as u32 != 0
+}
+
+fn invalidate_retired_target(desc: &D3D12_RESOURCE_DESC, epoch: &AtomicU64) {
+    if is_target_capable(desc.Flags.0 as u32) {
         epoch.fetch_add(1, Ordering::Release);
     }
 }
@@ -21200,6 +21211,26 @@ mod target_views_and_card_before_tests {
         assert_eq!(retire(D3D12_RESOURCE_DIMENSION_TEXTURE3D, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET), 2);
         assert_eq!(retire(D3D12_RESOURCE_DIMENSION_TEXTURE2D, D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL), 3);
         assert_eq!(retire(D3D12_RESOURCE_DIMENSION_BUFFER, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET), 4);
+
+        // The same pointer can name an SRV-only texture, then a castable target.
+        // Neither typeless format nor UAV capability alone implies an RTV/DSV.
+        use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R32_TYPELESS;
+        let uav = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+        for (flags, expected) in [
+            (uav, 4),
+            (uav | D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, 5),
+            (D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL, 6),
+            (D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE, 6),
+        ] {
+            let desc = D3D12_RESOURCE_DESC {
+                Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+                Format: DXGI_FORMAT_R32_TYPELESS,
+                Flags: flags,
+                ..Default::default()
+            };
+            super::invalidate_retired_target(&desc, &epoch);
+            assert_eq!(epoch.load(Ordering::Acquire), expected);
+        }
     }
 
     #[test]
