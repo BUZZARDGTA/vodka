@@ -326,12 +326,8 @@ impl Front {
     #[inline]
     fn put<const N: usize>(&mut self, mut command: [u64; N]) {
         const { assert!(N > 0) }
-        if self.closed {
+        if self.closed || self.recording.is_none() {
             return;
-        }
-        let Some(recording) = &self.recording else { return };
-        if matches!(command[0], plain_op::WAIT_VALUE | plain_op::WAIT_VALUE64) {
-            recording.may_cut.store(true, Relaxed);
         }
         self.has_work |= !is_pure_state_op(command[0]);
         // Include the header in the same append. Only the following words count as arguments.
@@ -1297,10 +1293,6 @@ pub(crate) struct Recording {
     /// A translated memory wait already guarantees a queue cut. The
     /// submitter may use this bit, never the still-open back itself.
     cut: AtomicBool,
-    /// The title recorded a memory wait into it, so a prefix of its batch may
-    /// become sendable there. Only a hint for whom to wait on: the cut itself
-    /// is still read from the translated list.
-    may_cut: AtomicBool,
     /// Set before submission closes this recording. A reset gets a fresh one.
     required: AtomicBool,
     /// Number of threads currently waiting on [`Self::moved`]; avoids calling
@@ -1415,7 +1407,6 @@ impl Recording {
             }),
             done: AtomicBool::new(false),
             cut: AtomicBool::new(false),
-            may_cut: AtomicBool::new(false),
             required: AtomicBool::new(false),
             waiters: std::sync::atomic::AtomicU32::new(0),
             back_ptr: std::sync::atomic::AtomicUsize::new(0),
@@ -2120,29 +2111,6 @@ impl Prefix {
     }
 }
 
-/// The recording to sleep on. While a recorded memory wait can still make a
-/// prefix sendable, that is the first gap in guest order. Otherwise nothing
-/// can be sent before the whole batch is done, so it is the recording with
-/// the most left: waking for any other only leads to sleeping again.
-fn wait_target<'a>(
-    slots: &'a [Option<Arc<Recording>>],
-    prefix: &Prefix,
-    can_send: bool,
-    pending: &'a [Arc<Recording>],
-) -> (&'a Arc<Recording>, bool) {
-    let rest = slots.get(prefix.next..).unwrap_or_default();
-    // A list not written down can hold a wait of its own.
-    let may_cut = |slot: &Option<Arc<Recording>>| slot.as_ref().is_none_or(|r| r.may_cut.load(Relaxed));
-    if can_send
-        && let Some(Some(gap)) = rest.first()
-        && rest.iter().any(may_cut)
-    {
-        return (gap, true);
-    }
-    let last = pending.iter().max_by_key(|r| r.remaining_work());
-    (last.expect("a batch waits only with work pending"), false)
-}
-
 impl crate::queue::ThinBatch<'_> {
     pub(crate) fn prefix_enabled() -> bool {
         prefix_flush()
@@ -2285,9 +2253,12 @@ fn submitted_prefix(lists: &[This], mut send: Option<impl FnOnce(&[This])>) -> V
                     boost_owner(rec, false);
                 }
             }
-            let (target, is_gap) = wait_target(&slots, &prefix, send.is_some(), &pending);
+            // While a prefix can still be sent, donate to the first gap
+            // in guest order. Promotion order is only for scheduling.
+            let gap = send.as_ref().and_then(|_| slots.get(prefix.next)).and_then(Option::as_ref);
+            let target = gap.unwrap_or(&pending[0]);
             let inner = held(&target.inner);
-            if !target.done() && !(is_gap && target.cut.load(Acquire)) {
+            if !target.done() && !(gap.is_some() && target.cut.load(Acquire)) {
                 let start = (threshold != 0).then(std::time::Instant::now);
                 let notified = target.wait_for_change(inner, true, std::time::Duration::from_millis(5));
                 if !notified {
@@ -3897,43 +3868,6 @@ mod scheduler_tests {
             assert_eq!(ready.len(), 1);
             assert!(Arc::ptr_eq(&ready[0], &other));
         }
-    }
-
-    #[test]
-    fn submit_sleeps_on_the_last_to_finish_unless_a_wait_can_free_a_prefix() {
-        let [small, big, tail] = std::array::from_fn(|_| job(true));
-        small.handed_words.store(10, Release);
-        big.handed_words.store(500, Release);
-        tail.handed_words.store(20, Release);
-        let slots = [Some(small.clone()), Some(big.clone()), Some(tail.clone())];
-        let pending = [small.clone(), big.clone(), tail.clone()];
-        let prefix = Prefix::default();
-        let on = |slots: &[Option<Arc<Recording>>], can_send| {
-            let (target, is_gap) = wait_target(slots, &prefix, can_send, &pending);
-            (Arc::as_ptr(target), is_gap)
-        };
-        assert_eq!(on(&slots, true), (Arc::as_ptr(&big), false));
-        tail.may_cut.store(true, Relaxed);
-        assert_eq!(on(&slots, true), (Arc::as_ptr(&small), true));
-        // Sent already, or past the wait: nothing more can be sent early.
-        assert_eq!(on(&slots, false), (Arc::as_ptr(&big), false));
-        tail.may_cut.store(false, Relaxed);
-        // A list not written down may hold a wait nobody announced.
-        let mut direct = slots.to_vec();
-        direct.push(None);
-        assert_eq!(on(&direct, true), (Arc::as_ptr(&small), true));
-    }
-
-    #[test]
-    fn a_recorded_memory_wait_is_announced_before_its_translation() {
-        let mut list = super::upload_tests::closed_list();
-        list.thin.get_mut().unwrap().begin(0, std::ptr::null());
-        let this: This = (&raw mut *list).cast_const().cast();
-        draw(this, 3, 1, 0, 0);
-        let recording = locked_front(this).recording.clone().unwrap();
-        assert!(!recording.may_cut.load(Relaxed));
-        wait_value64(this, 0x1000, 3, 7, 0);
-        assert!(recording.may_cut.load(Relaxed) && !recording.cut.load(Relaxed));
     }
 
     #[test]
