@@ -128,6 +128,9 @@ struct Recorded {
     /// Boxed: a submission takes it, and the bound views and roots it holds
     /// inline are kilobytes that would be copied at every hand-over.
     state: Box<crate::draw::State>,
+    /// `state` came cleared from [`spare_state`] and nothing has used it
+    /// since: the next reset only has to bind its pipeline.
+    pristine: bool,
     earlier: Vec<Part>,
     gate: Vec<ValueWait>,
     compute: bool,
@@ -135,6 +138,14 @@ struct Recorded {
     taken: bool,
     worked: bool,
     syncs: u32,
+}
+
+impl Recorded {
+    /// [`crate::draw::State::tables_done`], which marks the state used.
+    fn tables_done(&mut self) {
+        self.pristine = false;
+        self.state.tables_done();
+    }
 }
 
 /// SAFETY: only the exclusive recorder or translator may use this projection.
@@ -175,6 +186,7 @@ const _: () = assert!(offset_of!(List, pipeline_shadow) + 32 == 0x560);
 #[inline]
 fn with_back_state(back: &mut Recorded, f: impl FnOnce(&crate::host::HostList, &mut crate::draw::State)) {
     let Some(list) = back.host.as_ref() else { return };
+    debug_assert!(!back.pristine, "a host is given only by a reset, which takes the mark");
     #[cfg(feature = "diagnostics")]
     let started = std::time::Instant::now();
     f(list, &mut back.state);
@@ -205,7 +217,7 @@ pub(crate) fn tables_done(lists: &[This]) {
         }
         let mut list = locked_recording(this);
         if !waits_in(&list) {
-            list.state.tables_done();
+            list.tables_done();
         }
     }
 }
@@ -266,9 +278,10 @@ pub(crate) fn host_lists_of(this: This) -> smallvec::SmallVec<[Borrowed; 2]> {
     list.earlier.iter().map(|p| &p.host).chain(list.host.as_ref()).cloned().map(Borrowed).collect()
 }
 
-/// The last owner of a thin recording is returning its closed back to the pool.
-pub(super) fn release_back(this: This) {
-    let (earlier, uploads, gate, host);
+/// The last owner of a thin recording is returning its closed back to the
+/// pool. Whether the shell now holds nothing: no host, and a cleared state.
+pub(super) fn release_back(this: This) -> bool {
+    let (earlier, uploads, gate, host, pristine);
     {
         let mut list = locked_recording(this);
         earlier = std::mem::take(&mut list.earlier);
@@ -278,9 +291,10 @@ pub(super) fn release_back(this: This) {
         // an abandoned or synchronously completed recording. Its cut parts
         // were settled and closed at each cut, the tail at title close.
         if !list.taken {
-            list.state.tables_done();
+            list.tables_done();
         }
         host = list.host.take();
+        pristine = list.pristine;
         if !list.taken && list.closed && list.state.heap_pass_owed == 0 {
             for lease in earlier.iter().map(|part| &part.host).chain(host.iter()) {
                 lease.reclaimable.store(true, std::sync::atomic::Ordering::Relaxed);
@@ -290,6 +304,7 @@ pub(super) fn release_back(this: This) {
     // Only the final borrower may join a parked close and release allocators.
     // Do that off-lock, even when the shell will fit in BACKS.
     drop((gate, uploads, earlier, host));
+    pristine
 }
 
 pub(crate) fn has_setup_sync(this: This) -> bool {
@@ -351,7 +366,7 @@ pub(crate) fn mark_sent(lists: &[Detached], order: &[usize]) {
 }
 
 /// A released list, retained upload bytes and oversized indirect bytes.
-struct Idle(crate::host::HostList, u64, u64);
+struct Idle(Box<crate::host::HostList>, u64, u64);
 
 const INDIRECT_HOT_MIN: u64 = 64 << 10;
 static IDLE_INDIRECT_BYTES: [std::sync::atomic::AtomicU64; 2] =
@@ -428,12 +443,25 @@ static SPARE_STATES: std::sync::Mutex<Vec<Box<crate::draw::State>>> = std::sync:
 /// A cleared draw state ([`SPARE_STATES`]), or a new one.
 fn spare_state() -> Box<crate::draw::State> {
     let spare = SPARE_STATES.lock().unwrap_or_else(|e| e.into_inner()).pop();
-    spare.unwrap_or_default()
+    spare.unwrap_or_else(|| {
+        // A default state is not yet a cleared one (`pending_replay`).
+        let mut state = Box::<crate::draw::State>::default();
+        state.clear();
+        state
+    })
+}
+
+/// Keeps a state already cleared for [`spare_state`], up to the pool's limit.
+fn keep_spare_state(state: Box<crate::draw::State>) {
+    let mut spare = SPARE_STATES.lock().unwrap_or_else(|e| e.into_inner());
+    if spare.len() < SPARE_STATES_MOST {
+        spare.push(state);
+    }
 }
 
 /// A host list that has run and was given back ([`IDLE`]), if one of the
 /// type asked for (`compute`, as `HostList::compute`) is kept.
-fn idle_list(compute: bool) -> Option<crate::host::HostList> {
+fn idle_list(compute: bool) -> Option<Box<crate::host::HostList>> {
     let mut idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
     let pool = usize::from(compute);
     let Idle(list, bytes, excess) = idle.lists[pool].pop()?;
@@ -457,20 +485,20 @@ fn compute_for(kind: u32) -> bool {
 /// A host list open for recording on one of this thread's allocators (for
 /// the part after a cut), of the type asked for (`compute`, as the part
 /// before it): one that has run, or a new one.
-fn fresh_list(compute: bool) -> Option<crate::host::HostList> {
+fn fresh_list(compute: bool) -> Option<Box<crate::host::HostList>> {
     match idle_list(compute) {
         Some(list) => {
             list.open();
             Some(list)
         }
-        None => crate::host::host().and_then(|h| h.new_list_for(compute).ok()),
+        None => crate::host::host().and_then(|h| h.new_list_for(compute).ok()).map(Box::new),
     }
 }
 
 /// Closed, on no allocator. Only a reset or a repeated submission needs one.
-fn spare_list(compute: bool) -> Option<crate::host::HostList> {
+fn spare_list(compute: bool) -> Option<Box<crate::host::HostList>> {
     idle_list(compute)
-        .or_else(|| crate::host::host().and_then(|h| h.new_closed_list_for(compute).ok()))
+        .or_else(|| crate::host::host().and_then(|h| h.new_closed_list_for(compute).ok()).map(Box::new))
 }
 
 /// The host sides of lists whose submission has run (submissions are
@@ -484,10 +512,7 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
         // (the state cleared as dropping it did, and kept for another).
         if let Some(mut state) = _state {
             state.clear();
-            let mut spare = SPARE_STATES.lock().unwrap_or_else(|e| e.into_inner());
-            if spare.len() < SPARE_STATES_MOST {
-                spare.push(state);
-            }
+            keep_spare_state(state);
         }
         drop(_uploads);
         if !ran.contains(&i) {
@@ -502,7 +527,9 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
 /// Recycle only after both the queue and any borrowers of this closed list
 /// have finished. The final Arc may go away on either side of a reset.
 struct HostLease {
-    host: Option<crate::host::HostList>,
+    /// Boxed for its whole life: a host list is kilobytes, and a hundred or
+    /// more a frame go from the idle pool to a lease and back.
+    host: Option<Box<crate::host::HostList>>,
     sent: std::sync::atomic::AtomicBool,
     ran: std::sync::atomic::AtomicBool,
     // Only set on a closed repeat placeholder or a settled back being
@@ -511,7 +538,7 @@ struct HostLease {
 }
 
 impl HostLease {
-    fn new(host: crate::host::HostList) -> Arc<Self> {
+    fn new(host: Box<crate::host::HostList>) -> Arc<Self> {
         Arc::new(Self { host: Some(host), sent: false.into(), ran: false.into(), reclaimable: false.into() })
     }
 
@@ -526,7 +553,7 @@ impl std::ops::Deref for HostLease {
     type Target = crate::host::HostList;
 
     fn deref(&self) -> &Self::Target {
-        self.host.as_ref().expect("host taken only at drop")
+        self.host.as_deref().expect("host taken only at drop")
     }
 }
 
@@ -896,6 +923,7 @@ impl Recorded {
     }
 
     fn take_payload(&mut self) -> (Vec<Vec<u8>>, Box<crate::draw::State>) {
+        self.pristine = true;
         (std::mem::take(&mut self.uploads), std::mem::replace(&mut self.state, spare_state()))
     }
 }
@@ -1055,11 +1083,13 @@ fn back_list_boxed(kind: u32) -> Box<List> {
 }
 
 fn boxed(kind: u32, pipeline: This, made: Made) -> Box<List> {
+    // A back starts on a cleared state, its pipeline bound by its reset.
+    let pristine = made == Made::Back && pipeline.is_null();
     let mut recorded = Recorded {
         compute: compute_for(kind),
         host: match made {
             Made::Title => crate::host::host().and_then(|h| match h.new_list_for(kind == 2) {
-                Ok(list) => Some(list),
+                Ok(list) => Some(Box::new(list)),
                 Err(e) => {
                     tracing::warn!(error = %e, "command lists: no host command list");
                     None
@@ -1068,9 +1098,20 @@ fn boxed(kind: u32, pipeline: This, made: Made) -> Box<List> {
             Made::Front | Made::Back => None,
         }
         .map(HostLease::new),
-        ..Recorded::default()
+        state: if pristine { spare_state() } else { Box::default() },
+        pristine,
+        // Spelled out: `..default()` would make a second draw state to drop.
+        uploads: Vec::new(),
+        earlier: Vec::new(),
+        gate: Vec::new(),
+        closed: false,
+        taken: false,
+        worked: false,
+        syncs: 0,
     };
-    recorded.state.reset(pipeline);
+    if !pristine {
+        recorded.state.reset(pipeline);
+    }
     Box::new(List {
         object: match (crate::device::newer(), made == Made::Front) {
             (true, false) => Object::new(&NEWER_LIST_FUNCTIONS),
@@ -1136,7 +1177,7 @@ extern "system" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT
     // Every submission of the list has run (submissions are waited for).
     // The parts of a recording that was cut and never submitted go with it
     // (a submission takes the parts it runs).
-    {
+    let pristine = {
         // SAFETY: the title passes one of our lists, and neither records
         // into it nor submits it during its reset.
         let list = unsafe { recording(this) };
@@ -1150,11 +1191,18 @@ extern "system" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT
         list.taken = false;
         list.worked = false;
         list.syncs = 0;
-    }
+        std::mem::take(&mut list.pristine)
+    };
     with_state(this, |host, state| {
         host.reset();
         crate::cardzones::own(host, crate::cardzones::START);
-        state.reset(pipeline);
+        if pristine {
+            // Cleared when the last submission was recycled, and untouched
+            // since: clearing it again only walks its cold tables.
+            state.set_pipeline(pipeline);
+        } else {
+            state.reset(pipeline);
+        }
     });
     S_OK
 }
@@ -2780,9 +2828,10 @@ fn count_dispatch() {
     count_dispatches(1);
 }
 
-#[allow(clippy::too_many_arguments)]
-fn execute_indirect_with(
-    run_state: impl FnOnce(&mut dyn FnMut(&crate::host::HostList, &mut crate::draw::State)),
+/// `back`: the list of ours the execution is recorded into (none: it is
+/// only counted as dropped).
+fn execute_indirect_back(
+    back: Option<&mut Recorded>,
     signature: This,
     max: u32,
     arguments: This,
@@ -2790,6 +2839,7 @@ fn execute_indirect_with(
     count: This,
     count_offset: u64,
 ) {
+    let _zone = larp_tracy::zone_fine!("list: ExecuteIndirect");
     let Some((stride, args)) = crate::signature::layout(signature) else {
         return;
     };
@@ -2808,7 +2858,7 @@ fn execute_indirect_with(
         const DISPATCH_SINGLE: u32 = 105;
         let kind = if *kind == DISPATCH_SINGLE { DISPATCH } else { *kind };
         let spec = (kind, stride, max);
-        let mut records = source
+        let records = source
             .filter(|_| count.is_null() || counter.is_some())
             .and_then(|src| crate::indirect::records(spec, src, counter));
         // A valid zero-count command reads no argument records and cannot
@@ -2824,17 +2874,33 @@ fn execute_indirect_with(
                 counter.map(|b| b.width),
             ));
         }
-        let mut step = |list: &crate::host::HostList, s: &mut crate::draw::State| {
-            ran = records.take().is_some_and(|r| s.execute_indirect(list, spec, r));
-            if kind != DISPATCH {
-                s.queried(list, ran);
-            }
-        };
-        run_state(&mut step);
+        if let Some(back) = back {
+            with_back_state(back, |list, s| {
+                ran = records.is_some_and(|r| s.execute_indirect(list, spec, r));
+                if kind != DISPATCH {
+                    s.queried(list, ran);
+                }
+            });
+        }
     }
-    if ran {
-        return;
+    if !ran {
+        indirect_dropped(signature, stride, args, max, source, offset, !count.is_null());
     }
+}
+
+/// Counts an indirect execution that was not recorded, and says so once per
+/// signature.
+#[cold]
+#[inline(never)]
+fn indirect_dropped(
+    signature: This,
+    stride: u32,
+    args: &[[u32; 4]],
+    max: u32,
+    source: Option<crate::indirect::Buffer>,
+    offset: u64,
+    counted: bool,
+) {
     #[cfg(feature = "diagnostics")]
     if !matches!(args, [[_, ..]]) {
         crate::pipeline::note_why(format!("unsupported indirect signature {args:?}"));
@@ -2861,32 +2927,10 @@ fn execute_indirect_with(
             address = ?source.and_then(|b| b.base.checked_add(b.offset)).map(|a| format!("{a:#x}")),
             width = ?source.map(|b| b.width),
             offset,
-            counted = !count.is_null(),
+            counted,
             "indirect execution: dropped (said once per signature)"
         );
     }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn execute_indirect_back(
-    back: &mut Recorded,
-    signature: This,
-    max: u32,
-    arguments: This,
-    offset: u64,
-    count: This,
-    count_offset: u64,
-) {
-    let _zone = larp_tracy::zone_fine!("list: ExecuteIndirect");
-    execute_indirect_with(
-        |step| with_back_state(back, |list, s| step(list, s)),
-        signature,
-        max,
-        arguments,
-        offset,
-        count,
-        count_offset,
-    );
 }
 
 /// `ExecuteIndirect(signature, max count, arguments, offset, count buffer,
@@ -2907,10 +2951,13 @@ extern "system" fn execute_indirect(
     count: This,
     count_offset: u64,
 ) {
-    let _zone = larp_tracy::zone_fine!("list: ExecuteIndirect");
     count_draw();
-    execute_indirect_with(
-        |step| with_state(this, |list, s| step(list, s)),
+    // A title list written down: the list of ours, its stream translated so far.
+    let this = thin::for_external(this);
+    // SAFETY: the sole recorder owns this list, with nothing left to translate.
+    let back = (!this.is_null()).then(|| unsafe { recording(this) });
+    execute_indirect_back(
+        back,
         signature,
         max,
         arguments,

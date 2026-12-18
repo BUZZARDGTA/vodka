@@ -326,8 +326,12 @@ impl Front {
     #[inline]
     fn put<const N: usize>(&mut self, mut command: [u64; N]) {
         const { assert!(N > 0) }
-        if self.closed || self.recording.is_none() {
+        if self.closed {
             return;
+        }
+        let Some(recording) = &self.recording else { return };
+        if matches!(command[0], plain_op::WAIT_VALUE | plain_op::WAIT_VALUE64) {
+            recording.may_cut.store(true, Relaxed);
         }
         self.has_work |= !is_pure_state_op(command[0]);
         // Include the header in the same append. Only the following words count as arguments.
@@ -1273,6 +1277,12 @@ fn trace_us() -> u64 {
 /// `Pool::Bind` / allocator VRAM.
 const BACKS_MOST: usize = 48;
 
+/// Shells that hold nothing at all (no host list, a cleared draw state) are
+/// kept past [`BACKS_MOST`]: gameplay records well over a hundred lists a
+/// frame, and each one thrown away is a draw state built again on a
+/// translator. They pin neither card memory nor title resources.
+const BACKS_PRISTINE_MOST: usize = 160;
+
 /// Lists of ours no recording uses, split by host command list type:
 /// `[0]` direct, `[1]` compute (`kind == 2`).
 static BACKS: [Mutex<Vec<usize>>; 2] = [Mutex::new(Vec::new()), Mutex::new(Vec::new())];
@@ -1287,6 +1297,10 @@ pub(crate) struct Recording {
     /// A translated memory wait already guarantees a queue cut. The
     /// submitter may use this bit, never the still-open back itself.
     cut: AtomicBool,
+    /// The title recorded a memory wait into it, so a prefix of its batch may
+    /// become sendable there. Only a hint for whom to wait on: the cut itself
+    /// is still read from the translated list.
+    may_cut: AtomicBool,
     /// Set before submission closes this recording. A reset gets a fresh one.
     required: AtomicBool,
     /// Number of threads currently waiting on [`Self::moved`]; avoids calling
@@ -1401,6 +1415,7 @@ impl Recording {
             }),
             done: AtomicBool::new(false),
             cut: AtomicBool::new(false),
+            may_cut: AtomicBool::new(false),
             required: AtomicBool::new(false),
             waiters: std::sync::atomic::AtomicU32::new(0),
             back_ptr: std::sync::atomic::AtomicUsize::new(0),
@@ -1731,11 +1746,11 @@ impl Recording {
                 // Left in the middle.
                 super::close(inner.back as This);
             }
-            super::release_back(inner.back as This);
+            let most = if super::release_back(inner.back as This) { BACKS_PRISTINE_MOST } else { BACKS_MOST };
             let pool = usize::from(compute_for(self.kind));
             let keep = {
                 let mut backs = held(&pools[pool]);
-                (backs.len() < BACKS_MOST).then(|| backs.push(inner.back)).is_some()
+                (backs.len() < most).then(|| backs.push(inner.back)).is_some()
             };
             if !keep {
                 // SAFETY: `back_list` made it with `Box::into_raw`; nobody uses it.
@@ -2027,6 +2042,17 @@ fn promote_pending(
     (first, wake)
 }
 
+/// Queued recordings a submission waits for, counted up to `most`.
+fn queued_required(ready: &VecDeque<Arc<Recording>>, most: usize) -> usize {
+    ready.iter().filter(|r| r.required.load(Relaxed)).take(most).count()
+}
+
+// Workers still waking up get the first pick, one recording each. Whatever
+// the batch has queued beyond that would only wait for a worker to finish
+// something else, so the submitter takes the smallest of it at once instead
+// of sleeping. (A trace showed a third of all recordings begun while the
+// submitter slept.)
+//
 // Only remove a live queue entry from this batch. Running jobs can
 // change size during promotion, and copies sort ahead of graphics, so
 // pending.last() alone need not be the smallest available job.
@@ -2037,7 +2063,8 @@ fn claim_pending(
     active: usize,
     workers: usize,
 ) -> Option<Arc<Recording>> {
-    if ready.is_empty() || smallest && active < workers {
+    let waking = workers.saturating_sub(active);
+    if ready.is_empty() || smallest && waking != 0 && queued_required(ready, waking + 1) <= waking {
         return None;
     }
     // The smallest is usually still queued. Avoid a search of READY
@@ -2103,6 +2130,29 @@ impl Prefix {
         }
         false
     }
+}
+
+/// The recording to sleep on. While a recorded memory wait can still make a
+/// prefix sendable, that is the first gap in guest order. Otherwise nothing
+/// can be sent before the whole batch is done, so it is the recording with
+/// the most left: waking for any other only leads to sleeping again.
+fn wait_target<'a>(
+    slots: &'a [Option<Arc<Recording>>],
+    prefix: &Prefix,
+    can_send: bool,
+    pending: &'a [Arc<Recording>],
+) -> (&'a Arc<Recording>, bool) {
+    let rest = slots.get(prefix.next..).unwrap_or_default();
+    // A list not written down can hold a wait of its own.
+    let may_cut = |slot: &Option<Arc<Recording>>| slot.as_ref().is_none_or(|r| r.may_cut.load(Relaxed));
+    if can_send
+        && let Some(Some(gap)) = rest.first()
+        && rest.iter().any(may_cut)
+    {
+        return (gap, true);
+    }
+    let last = pending.iter().max_by_key(|r| r.remaining_work());
+    (last.expect("a batch waits only with work pending"), false)
 }
 
 impl crate::queue::ThinBatch<'_> {
@@ -2205,7 +2255,11 @@ fn submitted_prefix(lists: &[This], mut send: Option<impl FnOnce(&[This])>) -> V
         // Drain all remaining incomplete recordings: prefer stealing any
         // queued item in this batch over sleeping on an in-flight item.
         let mut check_ready = true;
+        // A worker that was left its pick and has not come for it in time
+        // loses it (it may be waking behind the title's busier threads).
+        let mut overdue = false;
         loop {
+            let mut left_for_workers = false;
             pending.retain(|r| !r.done());
             if pending.is_empty() {
                 break;
@@ -2231,11 +2285,14 @@ fn submitted_prefix(lists: &[This], mut send: Option<impl FnOnce(&[This])>) -> V
                     // Retry after a completion if workers are still waking.
                     // With no queued work, only a timed-out wait needs a rescan.
                     check_ready = smallest && !ready.queue.is_empty();
-                    claim_pending(
-                        &mut ready.queue, &pending, smallest,
-                        ACTIVE_WORKERS.load(Acquire), LIVE_WORKERS.load(Acquire),
-                    )
+                    let workers = LIVE_WORKERS.load(Acquire);
+                    let active = if overdue { workers } else { ACTIVE_WORKERS.load(Acquire) };
+                    let claimed = claim_pending(&mut ready.queue, &pending, smallest, active, workers);
+                    left_for_workers =
+                        claimed.is_none() && smallest && queued_required(&ready.queue, 1) != 0;
+                    claimed
                 };
+                overdue = false;
                 if let Some(rec) = claimed {
                     check_ready = true;
                     run_inline(rec);
@@ -2247,16 +2304,15 @@ fn submitted_prefix(lists: &[This], mut send: Option<impl FnOnce(&[This])>) -> V
                     boost_owner(rec, false);
                 }
             }
-            // While a prefix can still be sent, donate to the first gap
-            // in guest order. Promotion order is only for scheduling.
-            let gap = send.as_ref().and_then(|_| slots.get(prefix.next)).and_then(Option::as_ref);
-            let target = gap.unwrap_or(&pending[0]);
+            let (target, is_gap) = wait_target(&slots, &prefix, send.is_some(), &pending);
             let inner = held(&target.inner);
-            if !target.done() && !(gap.is_some() && target.cut.load(Acquire)) {
+            if !target.done() && !(is_gap && target.cut.load(Acquire)) {
                 let start = (threshold != 0).then(std::time::Instant::now);
-                let notified = target.wait_for_change(inner, true, std::time::Duration::from_millis(5));
+                let patience = std::time::Duration::from_millis(if left_for_workers { 1 } else { 5 });
+                let notified = target.wait_for_change(inner, true, patience);
                 if !notified {
                     check_ready = true;
+                    overdue = true;
                 }
                 if let Some(start) = start {
                     sleep_us += start.elapsed().as_micros() as u64;
@@ -2477,11 +2533,16 @@ macro_rules! plain {
             $(Word::retain($a, f);)*
             f.put([Plain::$op as u64, $(Word::word($a)),*]);
         })*
+        /// The same numbers as constants: patterns of one jump table, where
+        /// a guard for each would be compared in turn.
+        mod plain_op {
+            $(pub(super) const $op: u64 = super::Plain::$op as u64;)*
+        }
         /// Whether `op` was one of them; made on `list`.
         #[inline]
         fn run_plain(op: u64, list: This, w: &[u64]) -> bool {
             match op {
-                $(n if n == Plain::$op as u64 => {
+                $(plain_op::$op => {
                     let mut words = w.iter();
                     $(let $a: $t = Word::unword(words.next().copied().unwrap_or(0));)*
                     let _ = words;
@@ -2558,20 +2619,16 @@ const ROOT_VIEW: u64 = after(18);
 /// can publish G-buffer bindings. Keep all of those and unknown opcodes.
 #[inline]
 const fn is_pure_state_op(op: u64) -> bool {
-    matches!(
-        op,
+    match op {
         RESET | CLOSE | VIEWPORTS | SCISSORS | BLEND_FACTOR | HEAPS | COMPUTE_CONSTANTS
-            | GRAPHICS_CONSTANTS | INDEX_BUFFER | VERTEX_BUFFERS | ROOT_VIEW
-    ) || op == Plain::COMPUTE_CONSTANT as u64
-        || op == Plain::GRAPHICS_CONSTANT as u64
+        | GRAPHICS_CONSTANTS | INDEX_BUFFER | VERTEX_BUFFERS | ROOT_VIEW
+        | plain_op::COMPUTE_CONSTANT | plain_op::GRAPHICS_CONSTANT => true,
         // Capture, quad counters and CBV writer tracking run at translation
         // under diagnostics. ROOT_VIEW already took its size on the front.
-        || (!cfg!(feature = "diagnostics")
-            && (op == Plain::STENCIL_REF as u64
-                || op == Plain::DEPTH_BOUNDS as u64
-                || op == Plain::QUAD_MASK as u64
-                || op == Plain::COMPUTE_VIEW as u64
-                || op == Plain::GRAPHICS_VIEW as u64))
+        plain_op::STENCIL_REF | plain_op::DEPTH_BOUNDS | plain_op::QUAD_MASK
+        | plain_op::COMPUTE_VIEW | plain_op::GRAPHICS_VIEW => !cfg!(feature = "diagnostics"),
+        _ => false,
+    }
 }
 
 /// The bytes of `count` things at `items` (none if null).
@@ -2987,89 +3044,107 @@ fn at_slice<T>(w: &[u64], from: usize, count: usize) -> &[T] {
 /// one closed it. A recording let go of passes its calls over (all but
 /// its reset and close, and the upload blocks it took).
 fn translate(list: This, stream: &[u64], recording: &Recording) -> (u64, bool) {
-    let abandoned = &recording.abandoned;
-    let (mut calls, mut closed) = (0u64, false);
-    let mut counts = ChunkCounts::default();
-    let mut skip = abandoned.load(Acquire);
-    // Helper re-borrows `back` freshly per opcode so cold `super::*` calls
-    // (such as `RESET`, `WAIT_*`, `WRITE*`, `CLOSE`) never alias an active recording borrow.
-    let back_mut = || -> &mut Recorded {
-        // SAFETY: `list` is always a non-thin back `List` owned exclusively by this translator.
-        unsafe { super::recording(list) }
-    };
-    for (op, w) in commands(stream) {
-        calls += 1;
-        if calls % 64 == 0 {
-            skip = abandoned.load(Acquire);
+    let mut progress = Progress { calls: 0, skip: recording.abandoned.load(Acquire), counts: ChunkCounts::default() };
+    let mut commands = commands(stream);
+    let mut closed = false;
+    // SAFETY: `list` is always a non-thin back `List` owned exclusively by
+    // this translator. The borrow ends with each run of calls, before a call
+    // that takes the list itself and so makes its own.
+    while let Some((op, w)) = translate_run(unsafe { super::recording(list) }, &mut commands, recording, &mut progress) {
+        closed |= translate_call(list, op, w, recording);
+    }
+    (progress.calls, closed)
+}
+
+/// What [`translate`] keeps over a chunk.
+struct Progress {
+    calls: u64,
+    /// The recording was let go of: its calls are passed over.
+    skip: bool,
+    counts: ChunkCounts,
+}
+
+/// State, draws and dispatches, up to the next call that needs the list
+/// itself, which is returned (none: the stream is at its end).
+#[inline]
+fn translate_run<'a>(
+    back: &mut Recorded,
+    commands: &mut impl Iterator<Item = (u64, &'a [u64])>,
+    recording: &Recording,
+    Progress { calls, skip, counts }: &mut Progress,
+) -> Option<(u64, &'a [u64])> {
+    for (op, w) in commands {
+        *calls += 1;
+        if *calls % 64 == 0 {
+            *skip = recording.abandoned.load(Acquire);
         }
         if op == UPLOAD {
             // SAFETY: made by `allocate_upload`, named once.
             let Upload { block, place, size, .. } = *unsafe { Box::from_raw(w[0] as *mut Upload) };
-            let back = back_mut();
             back.uploads.push(block);
-            if back.host.is_some() && !skip {
+            if back.host.is_some() && !*skip {
                 back.state.upload_block(place, size);
             }
             continue;
         }
-        if skip && op != CLOSE && op != RESET {
+        if *skip && op != CLOSE && op != RESET {
             continue;
         }
         let n = w.first().map_or(0, |&n| n as usize);
         match op {
-            op if op == Plain::SET_PIPELINE as u64 => {
+            plain_op::SET_PIPELINE => {
                 let _zone = larp_tracy::zone_fine!("list: set pipeline");
                 let pipeline = word(w, 0) as This;
                 crate::pipeline::bound(pipeline);
-                super::with_back_state(back_mut(), |_, s| s.set_pipeline(pipeline));
+                super::with_back_state(back, |_, s| s.set_pipeline(pipeline));
             }
             TABLE => {
                 let _zone = larp_tracy::zone_fine!("list: table");
                 let (compute, noted, slot) = (w[0] & 1 != 0, w[0] & 2 != 0, (w[0] >> 32) as u32);
                 let (handle, layout) = (w[1], noted.then_some(w[2]));
-                super::with_back_state(back_mut(), |_, s| s.set_table_noted(compute, slot, handle, layout));
+                super::with_back_state(back, |_, s| s.set_table_noted(compute, slot, handle, layout));
             }
             ROOT_VIEW => {
                 let _zone = larp_tracy::zone_fine!("list: root view");
                 let (compute, slot) = (w[0] & 1 != 0, (w[0] >> 32) as u32);
                 let (address, size) = (w[1], w[2]);
-                super::with_back_state(back_mut(), |_, s| s.set_view(compute, slot, address, size));
+                super::with_back_state(back, |_, s| s.set_view(compute, slot, address, size));
             }
-            op if op == Plain::GRAPHICS_VIEW as u64 => {
+            plain_op::GRAPHICS_VIEW => {
                 let _zone = larp_tracy::zone_fine!("list: root view");
                 let (slot, address) = (word(w, 0) as u32, word(w, 1));
                 #[cfg(feature = "diagnostics")]
                 crate::writers::view(false, slot, address, false);
-                super::with_back_state(back_mut(), |_, s| s.set_view(false, slot, address, 0));
+                super::with_back_state(back, |_, s| s.set_view(false, slot, address, 0));
             }
-            op if op == Plain::COMPUTE_VIEW as u64 => {
+            plain_op::COMPUTE_VIEW => {
                 let _zone = larp_tracy::zone_fine!("list: root view");
                 let (slot, address) = (word(w, 0) as u32, word(w, 1));
                 #[cfg(feature = "diagnostics")]
                 crate::writers::view(true, slot, address, false);
-                super::with_back_state(back_mut(), |_, s| s.set_view(true, slot, address, 0));
+                super::with_back_state(back, |_, s| s.set_view(true, slot, address, 0));
             }
-            op if op == Plain::GRAPHICS_CONSTANT as u64 => {
+            plain_op::GRAPHICS_CONSTANT => {
                 let (slot, value, offset) = (word(w, 0) as u32, word(w, 1) as u32, word(w, 2) as u32);
-                super::with_back_state(back_mut(), |_, s| s.set_constants(false, slot, &[value], offset));
+                super::with_back_state(back, |_, s| s.set_constants(false, slot, &[value], offset));
             }
-            op if op == Plain::COMPUTE_CONSTANT as u64 => {
+            plain_op::COMPUTE_CONSTANT => {
                 let (slot, value, offset) = (word(w, 0) as u32, word(w, 1) as u32, word(w, 2) as u32);
-                super::with_back_state(back_mut(), |_, s| s.set_constants(true, slot, &[value], offset));
+                super::with_back_state(back, |_, s| s.set_constants(true, slot, &[value], offset));
             }
             GRAPHICS_CONSTANTS => {
                 let _zone = larp_tracy::zone_fine!("list: constants");
                 let (slot, offset, count) = (w[0] as u32, (w[0] >> 32) as u32, w[1] as usize);
                 let values = at_slice::<u32>(w, 2, count);
-                super::with_back_state(back_mut(), |_, s| s.set_constants(false, slot, values, offset));
+                super::with_back_state(back, |_, s| s.set_constants(false, slot, values, offset));
             }
             COMPUTE_CONSTANTS => {
                 let _zone = larp_tracy::zone_fine!("list: constants");
                 let (slot, offset, count) = (w[0] as u32, (w[0] >> 32) as u32, w[1] as usize);
                 let values = at_slice::<u32>(w, 2, count);
-                super::with_back_state(back_mut(), |_, s| s.set_constants(true, slot, values, offset));
+                super::with_back_state(back, |_, s| s.set_constants(true, slot, values, offset));
             }
-            op if op == Plain::DRAW_INDEXED as u64 => {
+            plain_op::DRAW_INDEXED => {
                 let _zone = larp_tracy::zone_fine!("list: draw");
                 counts.draws += 1;
                 let (indices, instances, first, base, first_instance) = (
@@ -3079,11 +3154,11 @@ fn translate(list: This, stream: &[u64], recording: &Recording) -> (u64, bool) {
                     word(w, 3) as i32,
                     word(w, 4) as u32,
                 );
-                super::with_back_state(back_mut(), |host, s| {
+                super::with_back_state(back, |host, s| {
                     s.draw_indexed(host, indices, instances, first, base, first_instance)
                 });
             }
-            op if op == Plain::DRAW as u64 => {
+            plain_op::DRAW => {
                 let _zone = larp_tracy::zone_fine!("list: draw");
                 counts.draws += 1;
                 let (vertices, instances, first, first_instance) = (
@@ -3092,17 +3167,17 @@ fn translate(list: This, stream: &[u64], recording: &Recording) -> (u64, bool) {
                     word(w, 2) as u32,
                     word(w, 3) as u32,
                 );
-                super::with_back_state(back_mut(), |host, s| {
+                super::with_back_state(back, |host, s| {
                     s.draw(host, vertices, instances, first, first_instance)
                 });
             }
-            op if op == Plain::DISPATCH as u64 => {
+            plain_op::DISPATCH => {
                 let _zone = larp_tracy::zone_fine!("list: dispatch");
                 counts.dispatches += 1;
                 let (x, y, z) = (word(w, 0) as u32, word(w, 1) as u32, word(w, 2) as u32);
-                super::with_back_state(back_mut(), |host, s| s.dispatch(host, x, y, z, false));
+                super::with_back_state(back, |host, s| s.dispatch(host, x, y, z, false));
             }
-            op if op == Plain::DISPATCH_X as u64 => {
+            plain_op::DISPATCH_X => {
                 let _zone = larp_tracy::zone_fine!("list: dispatch");
                 counts.dispatches += 1;
                 let (x, y, z, flags) = (
@@ -3114,9 +3189,9 @@ fn translate(list: This, stream: &[u64], recording: &Recording) -> (u64, bool) {
                 #[cfg(feature = "diagnostics")]
                 super::note_dispatch_x_flags(flags);
                 let threads = flags & super::USE_THREAD_DIMENSIONS != 0;
-                super::with_back_state(back_mut(), |host, s| s.dispatch(host, x, y, z, threads));
+                super::with_back_state(back, |host, s| s.dispatch(host, x, y, z, threads));
             }
-            op if op == Plain::DISPATCH_MESH as u64 => {
+            plain_op::DISPATCH_MESH => {
                 let _zone = larp_tracy::zone_fine!("list: mesh dispatch");
                 counts.draws += 1;
                 let (x, y, z) = (word(w, 0) as u32, word(w, 1) as u32, word(w, 2) as u32);
@@ -3126,9 +3201,9 @@ fn translate(list: This, stream: &[u64], recording: &Recording) -> (u64, bool) {
                         tracing::warn!(x, y, z, "mesh dispatches: one with y or z groups; only x is run (said once)")
                     });
                 }
-                super::with_back_state(back_mut(), |host, s| s.dispatch_mesh(host, x));
+                super::with_back_state(back, |host, s| s.dispatch_mesh(host, x));
             }
-            op if op == Plain::DISPATCH_MESH_X as u64 => {
+            plain_op::DISPATCH_MESH_X => {
                 let _zone = larp_tracy::zone_fine!("list: mesh dispatch");
                 counts.draws += 1;
                 let (x, indirect) = (word(w, 0) as u32, word(w, 2));
@@ -3136,13 +3211,13 @@ fn translate(list: This, stream: &[u64], recording: &Recording) -> (u64, bool) {
                     static ONCE: std::sync::Once = std::sync::Once::new();
                     ONCE.call_once(|| tracing::warn!("mesh dispatches: an indirect one dropped (said once)"));
                 } else {
-                    super::with_back_state(back_mut(), |host, s| s.dispatch_mesh(host, x));
+                    super::with_back_state(back, |host, s| s.dispatch_mesh(host, x));
                 }
             }
-            op if op == Plain::EXECUTE_INDIRECT as u64 => {
+            plain_op::EXECUTE_INDIRECT => {
                 counts.draws += 1;
                 super::execute_indirect_back(
-                    back_mut(),
+                    Some(&mut *back),
                     word(w, 0) as This,
                     word(w, 1) as u32,
                     word(w, 2) as This,
@@ -3155,48 +3230,48 @@ fn translate(list: This, stream: &[u64], recording: &Recording) -> (u64, bool) {
                 let _zone = larp_tracy::zone_fine!("list: vertex buffers");
                 let (start, count) = (w[0] as u32, (w[0] >> 32) as u32);
                 if w[1] == 0 {
-                    super::with_back_state(back_mut(), |_, s| s.clear_vertex_buffers(start, count));
+                    super::with_back_state(back, |_, s| s.clear_vertex_buffers(start, count));
                 } else {
                     let views = at_slice::<VertexView>(w, 2, count as usize);
-                    super::with_back_state(back_mut(), |_, s| s.set_vertex_buffers(start, views));
+                    super::with_back_state(back, |_, s| s.set_vertex_buffers(start, views));
                 }
             }
             INDEX_BUFFER => {
                 let _zone = larp_tracy::zone_fine!("list: index buffer");
                 let view = at_slice::<IndexView>(w, 1, n).first();
-                super::with_back_state(back_mut(), |_, s| s.set_index_buffer(view));
+                super::with_back_state(back, |_, s| s.set_index_buffer(view));
             }
-            op if op == Plain::TOPOLOGY as u64 => {
+            plain_op::TOPOLOGY => {
                 let topology = word(w, 0) as u32;
-                super::with_back_state(back_mut(), |host, s| s.set_topology(host, topology));
+                super::with_back_state(back, |host, s| s.set_topology(host, topology));
             }
             VIEWPORTS => {
                 let items = at_slice::<D3D12_VIEWPORT>(w, 1, n);
-                super::with_back_state(back_mut(), |host, s| s.set_viewports(host, items));
+                super::with_back_state(back, |host, s| s.set_viewports(host, items));
             }
             SCISSORS => {
                 let items = at_slice::<RECT>(w, 1, n);
-                super::with_back_state(back_mut(), |host, s| s.set_scissors(host, items));
+                super::with_back_state(back, |host, s| s.set_scissors(host, items));
             }
-            op if op == Plain::STENCIL_REF as u64 => {
+            plain_op::STENCIL_REF => {
                 let reference = word(w, 0) as u32;
-                super::with_back_state(back_mut(), |host, s| s.set_stencil_ref(host, reference));
+                super::with_back_state(back, |host, s| s.set_stencil_ref(host, reference));
             }
             BLEND_FACTOR => {
                 let factor = at_slice::<[f32; 4]>(w, 1, n).first();
-                super::with_back_state(back_mut(), |host, s| s.set_blend_factor(host, factor));
+                super::with_back_state(back, |host, s| s.set_blend_factor(host, factor));
             }
-            op if op == Plain::DEPTH_BOUNDS as u64 => {
+            plain_op::DEPTH_BOUNDS => {
                 let (min, max) = (f32::unword(word(w, 0)), f32::unword(word(w, 1)));
-                super::with_back_state(back_mut(), |host, s| s.set_depth_bounds(host, min, max));
+                super::with_back_state(back, |host, s| s.set_depth_bounds(host, min, max));
             }
-            op if op == Plain::QUAD_MASK as u64 => {
+            plain_op::QUAD_MASK => {
                 let mask = word(w, 0);
-                super::with_back_state(back_mut(), |_, s| s.set_quad_mask(mask));
+                super::with_back_state(back, |_, s| s.set_quad_mask(mask));
             }
             HEAPS => {
                 let items = at_slice::<This>(w, 1, n);
-                super::with_back_state(back_mut(), |_, s| s.set_heaps(items));
+                super::with_back_state(back, |_, s| s.set_heaps(items));
             }
             TARGETS => {
                 let _zone = larp_tracy::zone_fine!("list: targets");
@@ -3209,76 +3284,89 @@ fn translate(list: This, stream: &[u64], recording: &Recording) -> (u64, bool) {
                     }
                 }
                 let depth = if w[2] != 0 { place(count) } else { 0 };
-                super::with_back_state(back_mut(), |host, s| s.set_targets(host, &handles[..count], depth));
+                super::with_back_state(back, |host, s| s.set_targets(host, &handles[..count], depth));
             }
-            RESET => {
-                // (Only whether there is an allocator is looked at.)
-                let allocator: This = std::ptr::NonNull::<u64>::dangling().as_ptr().cast_const().cast();
-                super::reset(list, allocator, w[0] as This);
-            }
-            CLOSE => {
-                super::close(list);
-                closed = true;
-            }
-            BARRIER => {
-                super::barrier(list, n as u32, at_or(w, 1));
-            }
-            BARRIER_GROUPS => {
-                let carried = w.get(1) == Some(&1);
-                if !carried {
-                    super::barrier_groups(list, n as u32, std::ptr::null());
-                    continue;
-                }
-                let mut groups: smallvec::SmallVec<[Group; 8]> = smallvec::SmallVec::with_capacity(n);
-                let mut from = 2 + n;
-                for k in 0..n {
-                    let head = w[2 + k];
-                    let (kind, count) = (head as u32, (head >> 32) as u32);
-                    let bytes = group_record_size(kind).unwrap_or(0) * count as usize;
-                    groups.push(Group { kind, count, records: at(w, from, bytes) });
-                    from += bytes.div_ceil(8);
-                }
-                super::barrier_groups(list, n as u32, groups.as_ptr().cast());
-            }
-            CLEAR_RTV => {
-                super::clear_rtv(list, w[1..].as_ptr() as u64, at_or(w, 1 + RECORD), n as u32, at(w, 1 + RECORD + 2, n));
-            }
-            CLEAR_DSV => {
-                super::clear_dsv(
-                    list,
-                    w[3..].as_ptr() as u64,
-                    w[1] as u32,
-                    Word::unword(w[2]),
-                    (w[1] >> 32) as u8,
-                    n as u32,
-                    at(w, 3 + RECORD, n),
-                );
-            }
-            COPY_TEXTURE => {
-                let step = size_of::<CopyLocation>().div_ceil(8);
-                let boxed = (w[1] >> 32) as usize;
-                super::copy_texture_region(
-                    list,
-                    at_or(w, 2),
-                    w[0] as u32,
-                    (w[0] >> 32) as u32,
-                    w[1] as u32,
-                    at_or(w, 2 + step),
-                    at(w, 2 + 2 * step, boxed),
-                );
-            }
-            _ => {
-                let _ = run_plain(op, list, w);
-                if (op == Plain::WAIT_VALUE as u64 || op == Plain::WAIT_VALUE64 as u64)
-                    && prefix_flush() && !recording.cut.load(Relaxed) && super::waits_in(back_mut())
-                {
-                    // A failed host allocation may have left no actual wait.
-                    recording.publish_cut();
-                }
-            }
+            _ => return Some((op, w)),
         }
     }
-    (calls, closed)
+    None
+}
+
+/// The rest of [`translate`]: a call made on the list itself, not on its
+/// borrowed recording. Whether it closed the list.
+#[inline(never)]
+fn translate_call(list: This, op: u64, w: &[u64], recording: &Recording) -> bool {
+    let n = w.first().map_or(0, |&n| n as usize);
+    match op {
+        RESET => {
+            // (Only whether there is an allocator is looked at.)
+            let allocator: This = std::ptr::NonNull::<u64>::dangling().as_ptr().cast_const().cast();
+            super::reset(list, allocator, w[0] as This);
+        }
+        CLOSE => {
+            super::close(list);
+            return true;
+        }
+        BARRIER => {
+            super::barrier(list, n as u32, at_or(w, 1));
+        }
+        BARRIER_GROUPS => {
+            let carried = w.get(1) == Some(&1);
+            if !carried {
+                super::barrier_groups(list, n as u32, std::ptr::null());
+                return false;
+            }
+            let mut groups: smallvec::SmallVec<[Group; 8]> = smallvec::SmallVec::with_capacity(n);
+            let mut from = 2 + n;
+            for k in 0..n {
+                let head = w[2 + k];
+                let (kind, count) = (head as u32, (head >> 32) as u32);
+                let bytes = group_record_size(kind).unwrap_or(0) * count as usize;
+                groups.push(Group { kind, count, records: at(w, from, bytes) });
+                from += bytes.div_ceil(8);
+            }
+            super::barrier_groups(list, n as u32, groups.as_ptr().cast());
+        }
+        CLEAR_RTV => {
+            super::clear_rtv(list, w[1..].as_ptr() as u64, at_or(w, 1 + RECORD), n as u32, at(w, 1 + RECORD + 2, n));
+        }
+        CLEAR_DSV => {
+            super::clear_dsv(
+                list,
+                w[3..].as_ptr() as u64,
+                w[1] as u32,
+                Word::unword(w[2]),
+                (w[1] >> 32) as u8,
+                n as u32,
+                at(w, 3 + RECORD, n),
+            );
+        }
+        COPY_TEXTURE => {
+            let step = size_of::<CopyLocation>().div_ceil(8);
+            let boxed = (w[1] >> 32) as usize;
+            super::copy_texture_region(
+                list,
+                at_or(w, 2),
+                w[0] as u32,
+                (w[0] >> 32) as u32,
+                w[1] as u32,
+                at_or(w, 2 + step),
+                at(w, 2 + 2 * step, boxed),
+            );
+        }
+        plain_op::WAIT_VALUE | plain_op::WAIT_VALUE64 => {
+            let _ = run_plain(op, list, w);
+            // A failed host allocation may have left no actual wait.
+            // SAFETY: the translator's own back, the call on it returned.
+            if prefix_flush() && !recording.cut.load(Relaxed) && super::waits_in(unsafe { super::recording(list) }) {
+                recording.publish_cut();
+            }
+        }
+        _ => {
+            let _ = run_plain(op, list, w);
+        }
+    }
+    false
 }
 
 /// The table of a list whose calls are written down: that of the others
@@ -3820,7 +3908,8 @@ mod scheduler_tests {
             assert!(first.is_none());
             assert_eq!(wake, n);
             let ready = &mut held(&queue).queue;
-            assert!(claim_pending(ready, &pending, true, 5, 6).is_none());
+            // Each waking worker is left one recording.
+            assert!(claim_pending(ready, &pending, true, 0, n).is_none());
             assert!(Arc::ptr_eq(&take_ready(ready, true, true).unwrap(), jobs.last().unwrap()));
             for expected in &jobs[..2] {
                 assert!(Arc::ptr_eq(&claim_pending(ready, &pending, true, 6, 6).unwrap(), expected));
@@ -3830,6 +3919,74 @@ mod scheduler_tests {
             assert_eq!(ready.len(), 1);
             assert!(Arc::ptr_eq(&ready[0], &other));
         }
+    }
+
+    #[test]
+    fn submit_takes_only_the_surplus_over_waking_workers() {
+        let jobs: Vec<_> = [300, 10, 200].into_iter().map(|words| {
+            let r = job(true);
+            r.handed_words.store(words, Release);
+            r
+        }).collect();
+        let background = || job(false);
+        let mut ready = VecDeque::from(jobs.clone());
+        // Later work of the title is no surplus of this batch.
+        ready.extend([background(), background(), background()]);
+        // Three queued, two of six workers still waking: the smallest is spare.
+        let taken = claim_pending(&mut ready, &jobs, true, 4, 6).unwrap();
+        assert!(Arc::ptr_eq(&taken, &jobs[1]));
+        // Two are left for the two.
+        assert!(claim_pending(&mut ready, &jobs, true, 4, 6).is_none());
+        assert_eq!(queued_required(&ready, 10), 2);
+        // One came and took the largest, or is overdue (all count as active).
+        assert!(Arc::ptr_eq(&take_ready(&mut ready, true, true).unwrap(), &jobs[0]));
+        assert!(claim_pending(&mut ready, &jobs, true, 5, 6).is_none());
+        assert!(Arc::ptr_eq(&claim_pending(&mut ready, &jobs, true, 6, 6).unwrap(), &jobs[2]));
+        assert!(claim_pending(&mut ready, &jobs, true, 6, 6).is_none());
+        assert_eq!(ready.len(), 3);
+        // Without required marks (the early priority opted out) the workers
+        // keep first pick as before.
+        let plain = [background(), background()];
+        let mut ready = VecDeque::from(plain.to_vec());
+        assert!(claim_pending(&mut ready, &plain, true, 5, 6).is_none());
+        assert!(claim_pending(&mut ready, &plain, true, 6, 6).is_some());
+    }
+
+    #[test]
+    fn submit_sleeps_on_the_last_to_finish_unless_a_wait_can_free_a_prefix() {
+        let [small, big, tail] = std::array::from_fn(|_| job(true));
+        small.handed_words.store(10, Release);
+        big.handed_words.store(500, Release);
+        tail.handed_words.store(20, Release);
+        let slots = [Some(small.clone()), Some(big.clone()), Some(tail.clone())];
+        let pending = [small.clone(), big.clone(), tail.clone()];
+        let prefix = Prefix::default();
+        let on = |slots: &[Option<Arc<Recording>>], can_send| {
+            let (target, is_gap) = wait_target(slots, &prefix, can_send, &pending);
+            (Arc::as_ptr(target), is_gap)
+        };
+        assert_eq!(on(&slots, true), (Arc::as_ptr(&big), false));
+        tail.may_cut.store(true, Relaxed);
+        assert_eq!(on(&slots, true), (Arc::as_ptr(&small), true));
+        // Sent already, or past the wait: nothing more can be sent early.
+        assert_eq!(on(&slots, false), (Arc::as_ptr(&big), false));
+        tail.may_cut.store(false, Relaxed);
+        // A list not written down may hold a wait nobody announced.
+        let mut direct = slots.to_vec();
+        direct.push(None);
+        assert_eq!(on(&direct, true), (Arc::as_ptr(&small), true));
+    }
+
+    #[test]
+    fn a_recorded_memory_wait_is_announced_before_its_translation() {
+        let mut list = super::upload_tests::closed_list();
+        list.thin.get_mut().unwrap().begin(0, std::ptr::null());
+        let this: This = (&raw mut *list).cast_const().cast();
+        draw(this, 3, 1, 0, 0);
+        let recording = locked_front(this).recording.clone().unwrap();
+        assert!(!recording.may_cut.load(Relaxed));
+        wait_value64(this, 0x1000, 3, 7, 0);
+        assert!(recording.may_cut.load(Relaxed) && !recording.cut.load(Relaxed));
     }
 
     #[test]
@@ -5062,6 +5219,40 @@ mod upload_tests {
         assert!(super::BACKS_MOST * 2 <= 96);
     }
 
+    #[test]
+    fn only_shells_that_hold_nothing_are_kept_past_the_limit() {
+        let pools = Default::default();
+        let retire = |back: Box<List>| {
+            let mut recording = super::Recording::new(0);
+            let inner = recording.inner.get_mut().unwrap();
+            inner.closed = true;
+            inner.back = Box::into_raw(back) as usize;
+            recording.retire_back(&pools);
+        };
+        let kept = || super::held(&pools[usize::from(compute_for(0))]).len();
+        for _ in 0..super::BACKS_MOST + 20 {
+            let mut back = back_list_boxed(0);
+            // Its state was used, or its tables given back.
+            back.recorded.get_mut().unwrap().tables_done();
+            retire(back);
+        }
+        assert_eq!(kept(), super::BACKS_MOST);
+        for _ in 0..super::BACKS_PRISTINE_MOST {
+            let mut back = back_list_boxed(0);
+            // A submission took the recording and left a cleared state.
+            let list = back.recorded.get_mut().unwrap();
+            list.pristine = false;
+            list.taken = true;
+            drop(list.take_payload());
+            retire(back);
+        }
+        assert_eq!(kept(), super::BACKS_PRISTINE_MOST);
+        for addr in super::held(&pools[usize::from(compute_for(0))]).drain(..) {
+            // SAFETY: the isolated pool owns each returned shell exactly once.
+            unsafe { drop(Box::from_raw(addr as *mut List)) };
+        }
+    }
+
     fn drop_and_reclaim_back(back: Box<List>) -> Box<List> {
         let mut recording = super::Recording::new(0);
         let addr = Box::into_raw(back) as usize;
@@ -5085,6 +5276,8 @@ mod upload_tests {
             let lease = lease_tests::stub();
             list.host = Some(lease.clone());
             list.closed = true;
+            // As the reset that gave it the host does.
+            assert!(std::mem::take(&mut list.pristine));
             let inner = recording.inner.get_mut().unwrap();
             inner.closed = true;
             inner.back = Box::into_raw(back) as usize;
@@ -5110,13 +5303,15 @@ mod upload_tests {
         use windows::core::Interface;
         let pools = Default::default();
         let host = crate::host::host().expect("D3D12 host");
-        let mut native = host.new_closed_list_for(false).unwrap();
+        let mut native = Box::new(host.new_closed_list_for(false).unwrap());
         let identity = native.list.as_raw();
         for _ in 0..200 {
             let mut recording = super::Recording::new(0);
             let mut back = back_list_boxed(0);
             native.open();
-            back.recorded.get_mut().unwrap().host = Some(HostLease::new(native));
+            let list = back.recorded.get_mut().unwrap();
+            list.host = Some(HostLease::new(native));
+            list.pristine = false;
             recording.inner.get_mut().unwrap().back = Box::into_raw(back) as usize;
             recording.abandoned.store(true, super::Relaxed);
             recording.retire_back(&pools);
@@ -5156,7 +5351,7 @@ mod upload_tests {
             let address = bytes.as_ptr() as u64;
             let shadow = crate::shadow::find(address, 4).unwrap();
             let mut back = closed_list();
-            let host = HostLease::new(device.new_list().unwrap());
+            let host = HostLease::new(Box::new(device.new_list().unwrap()));
             let slab = host.card_constants_at(&shadow, address, 4).unwrap();
             assert!(!host.released());
             back.recorded.get_mut().unwrap().host = Some(host);
