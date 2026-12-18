@@ -26,30 +26,78 @@ pub(super) enum DlssFg {
     Unlocker,
 }
 
-/// The saved choices this launch starts with. F10 can change the first two
-/// while the game runs.
+/// What this launch starts with, from its environment and the saved choices.
+/// F10 can change the first two while the game runs.
 #[derive(Clone, Copy)]
 pub(super) struct FrameGenChoice<'a> {
     pub generator: &'a str,
     pub multiplier: &'a str,
+    /// The rate Intel's swap chain starts with. It replaces every other
+    /// generator, whatever `generator` says.
+    pub xess: Option<u32>,
     pub neural_rendering: bool,
 }
 
-impl FrameGenChoice<'_> {
-    pub(super) fn generates(&self) -> bool {
-        matches!(self.multiplier, "2x" | "3x" | "4x")
+impl<'a> FrameGenChoice<'a> {
+    /// Reads `inherited` the way the game does (`settings::env` in larp-hle,
+    /// `xefg::asked` in larp-gpu): numbers work as well as names, and a value
+    /// it cannot read leaves the saved choice in place.
+    pub(super) fn resolve<'e>(
+        inherited: impl Fn(&str) -> Option<&'e std::ffi::OsStr>,
+        saved: &'a Values,
+    ) -> Self {
+        let env = |key| {
+            let text = inherited(key)?.to_str()?.trim().to_ascii_lowercase();
+            (!text.is_empty()).then_some(text)
+        };
+        let saved = |key: &str| saved.get(key).map(String::as_str);
+        let generator = match env("LARP_FRAME_GENERATOR").as_deref() {
+            Some("1" | "dlss") => Some("dlss"),
+            Some("2" | "fsr") => Some("fsr"),
+            Some("xess") => Some("xess"),
+            _ => None,
+        }
+        .or_else(|| saved("frame_generator"))
+        .unwrap_or(DEFAULT);
+        let multiplier = match env("LARP_FRAME_GENERATION").as_deref() {
+            Some("0" | "off") => Some("off"),
+            Some("1" | "2" | "2x") => Some("2x"),
+            Some("3" | "3x") => Some("3x"),
+            Some("4" | "4x") => Some("4x"),
+            _ => None,
+        }
+        .or_else(|| saved("frame_generation"))
+        .unwrap_or("off");
+        let rate = |text: &str| {
+            let rate = text.trim_end_matches('x').parse().ok();
+            rate.filter(|n| (2..=4).contains(n))
+        };
+        // Once set, the variable decides alone, also when it says off.
+        let xess = match env("LARP_XESS_FG") {
+            Some(text) => rate(&text),
+            None if generator == "xess" => rate(multiplier),
+            None => None,
+        };
+        Self {
+            generator,
+            multiplier,
+            xess,
+            neural_rendering: saved("neural_rendering") == Some("on"),
+        }
     }
 
     /// DLSS generates from the first frame. Auto tries DLSS on RTX.
     pub(super) fn starts_dlss(&self) -> bool {
-        self.generates() && matches!(self.generator, DEFAULT | "dlss")
+        self.xess.is_none()
+            && matches!(self.multiplier, "2x" | "3x" | "4x")
+            && matches!(self.generator, DEFAULT | "dlss")
     }
 }
 
 /// What DLSS frame generation needs loaded before the game creates its
 /// device. Streamline settles its support there, so RTX 20/30 get their hook
 /// on every launch that may switch DLSS on in F10, also while frame
-/// generation is off or FSR generates. Keep in step with unlockerApplies in
+/// generation is off or FSR generates. Keep in step with launchHook in
 /// runtimePlan.ts.
 pub(super) fn dlss_fg_runtime(
     launch: &config::LaunchOptions,
@@ -59,8 +107,7 @@ pub(super) fn dlss_fg_runtime(
 ) -> DlssFg {
     let int8 = launch.dlss_int8 != "off";
     // XeSS replaces the swap chain at startup and leaves Streamline out.
-    let xess = choice.generator == "xess" && choice.generates();
-    if !streamline_present || xess || !(int8 || launch.use_mfg_unlocker) {
+    if !streamline_present || choice.xess.is_some() || !(int8 || launch.use_mfg_unlocker) {
         return DlssFg::NoPlugin;
     }
     match nvidia_arch().as_deref() {

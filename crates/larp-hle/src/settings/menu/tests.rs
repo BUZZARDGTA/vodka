@@ -1008,6 +1008,15 @@ fn f10_never_shows_unloaded_dlss_frame_generation_as_active() {
         let (value, tag, notice, applies, ready, _) = shown(&s);
         assert_eq!((value.as_str(), tag, notice, applies.as_str(), ready.as_str()), (name, None, None, "Now", "DLSS, FSR"));
     }
+
+    // With upscaling off neither row applies now, and nothing is ready.
+    s.menu.frame_gen.upscaling = false;
+    for item in [kind, rate] {
+        select(&mut s, Tab::Graphics, item);
+        let (_, tag, notice, applies, ready, _) = shown(&s);
+        assert_eq!((tag.unwrap().text.as_str(), applies.as_str(), ready.as_str()), ("Not running", "With upscaling on", "None"));
+        assert!(notice.unwrap().contains("upscaling"));
+    }
     std::fs::remove_file(s.path).unwrap();
 }
 

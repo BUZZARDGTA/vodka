@@ -2,9 +2,9 @@
 //! generator is settled while the game starts, so a choice made later can be
 //! saved and still have nothing to run on. The menu words what this returns.
 
-use std::sync::atomic::Ordering::Relaxed;
+use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
 
-use super::{DLSS_MOST_SETTLED, GAVE_UP, Generator, MOST_GENERATED, OFFERED, generated_each, most_now, running};
+use super::{DLSS_MOST_SETTLED, GAVE_UP, Generator, MOST_GENERATED, OFFERED, most_now};
 use crate::streamline::{self, Cause};
 
 /// The generators F10 offers. XeSS is not a [`Generator`]: its swap chain
@@ -37,12 +37,34 @@ impl Backend {
     }
 }
 
-impl From<Generator> for Backend {
-    fn from(generator: Generator) -> Self {
-        match generator {
-            Generator::Dlss => Backend::Dlss,
-            Generator::Fsr => Backend::Fsr,
-        }
+/// What the last presents really showed: the generator and its rate in one
+/// value, so a reader never pairs one generator with another's rate. The
+/// count asked for is elsewhere ([`super::generated_each`]) and stays up
+/// through a pause.
+pub(crate) struct Observed(AtomicU32);
+
+pub(crate) static OBSERVED: Observed = Observed::new();
+
+impl Observed {
+    const fn new() -> Self {
+        Observed(AtomicU32::new(0))
+    }
+
+    /// Generated frames were shown, `rate` pictures to each of the title's.
+    /// A rate of one is none.
+    pub(crate) fn shown(&self, backend: Backend, rate: u32) {
+        let rate = rate.min(MOST_GENERATED + 1);
+        self.0.store(if rate < 2 { 0 } else { (backend as u32) << 8 | rate }, Relaxed);
+    }
+
+    /// Nothing is generated: off, paused, failed, or about to be resized.
+    pub(crate) fn clear(&self) {
+        self.0.store(0, Relaxed);
+    }
+
+    pub(super) fn get(&self) -> Option<(Backend, u32)> {
+        let seen = self.0.load(Relaxed);
+        (seen != 0).then(|| (Backend::ALL[(seen >> 8) as usize], seen & 0xff))
     }
 }
 
@@ -105,9 +127,10 @@ pub struct Live {
     /// What Auto generates with now.
     pub auto: Option<Backend>,
     pub dlss_stack: DlssStack,
-    /// Generating as of the last present, and the rate.
+    /// Seen generating at the last present, and the rate ([`Observed`]).
     pub running: Option<(Backend, u32)>,
-    /// The layer's upscaler is on. Its dispatch feeds every generator.
+    /// The layer's upscaler is on. Its dispatch feeds every generator, so
+    /// none is [`Live::ready`] without it.
     pub upscaling: bool,
 }
 
@@ -134,14 +157,14 @@ impl Live {
     }
 
     pub fn ready(&self) -> impl Iterator<Item = Backend> + '_ {
-        Backend::ALL.into_iter().filter(move |&b| self.of(b).is_ok())
+        Backend::ALL.into_iter().filter(move |&b| self.upscaling && self.of(b).is_ok())
     }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Xess {
-    /// With the rate Intel's library held the request to, if it did.
-    Presents(Option<u32>),
+    /// With the highest rate Intel's library offers on this GPU.
+    Presents(u32),
     Failed,
     Idle { installed: bool },
 }
@@ -159,7 +182,7 @@ fn assess(dlss: Result<(u32, bool), Blocked>, fsr: Result<u32, Blocked>, xess: X
         )
     };
     let xess = match xess {
-        Xess::Presents(cap) => Ok(Cap { most: cap.unwrap_or(MOST_GENERATED + 1), known: cap.is_some() }),
+        Xess::Presents(most) => Ok(Cap { most: most.min(MOST_GENERATED + 1), known: true }),
         Xess::Failed => Err(Blocked::Unsupported("XeSS could not start in this session. The log has the details.")),
         Xess::Idle { installed: true } => Err(Blocked::Startup),
         Xess::Idle { installed: false } => Err(Blocked::NotInstalled),
@@ -216,7 +239,7 @@ fn offered(generator: Generator) -> Result<u32, Blocked> {
 /// How every generator stands now.
 pub fn live() -> Live {
     let xess = if crate::xefg::presents() {
-        Xess::Presents(crate::xefg::capped().map(|(_, cap)| cap))
+        Xess::Presents(crate::xefg::most())
     } else if crate::xefg::failed() {
         Xess::Failed
     } else {
@@ -231,10 +254,7 @@ pub fn live() -> Live {
         } else {
             DlssStack::Native
         },
-        running: match crate::xefg::status() {
-            Some((_, shown)) => Some((Backend::Xess, shown)),
-            None => running().zip(Some(generated_each() + 1)).map(|(g, rate)| (g.into(), rate)),
-        },
+        running: OBSERVED.get(),
         upscaling: crate::dlss::on(),
         ..assess(offered(Generator::Dlss).map(|most| (most, known)), offered(Generator::Fsr), xess)
     }
@@ -254,13 +274,15 @@ mod tests {
             (no, Ok(1), IDLE, Some(Backend::Fsr)),
             (Err(Blocked::Stopped), Ok(1), IDLE, Some(Backend::Fsr)),
             (Err(Blocked::RequiresNvidia), Err(Blocked::NotInstalled), IDLE, None),
-            (no, Ok(1), Xess::Presents(None), Some(Backend::Xess)),
+            (no, Ok(1), Xess::Presents(2), Some(Backend::Xess)),
             (no, Ok(1), Xess::Failed, Some(Backend::Fsr)),
         ] {
-            let live = assess(dlss, fsr, xess);
+            let live = Live { upscaling: true, ..assess(dlss, fsr, xess) };
             assert_eq!(live.auto, auto, "{live:?}");
             assert!(live.auto.is_none_or(|b| live.of(b).is_ok()));
             assert_eq!(live.ready().count() == 0, auto.is_none());
+            // Without the upscaler nothing can generate now.
+            assert_eq!(Live { upscaling: false, ..live }.ready().count(), 0);
         }
     }
 
@@ -275,19 +297,20 @@ mod tests {
         }
         let fsr = assess(Err(Blocked::NeedsUnlock), Ok(1), IDLE).of(Backend::Fsr);
         assert_eq!(fsr, Ok(Cap { most: 2, known: true }));
-        for (said, cap) in [(Some(2), Cap { most: 2, known: true }), (None, Cap { most: 4, known: false })] {
-            assert_eq!(assess(Ok((1, true)), Ok(1), Xess::Presents(said)).of(Backend::Xess), Ok(cap));
+        for most in [2, 4] {
+            let live = assess(Ok((1, true)), Ok(1), Xess::Presents(most));
+            assert_eq!(live.of(Backend::Xess), Ok(Cap { most, known: true }));
         }
     }
 
     #[test]
     fn xess_is_exclusive_and_loads_only_at_startup() {
-        let live = assess(Ok((3, true)), Ok(1), Xess::Presents(None));
+        let live = assess(Ok((3, true)), Ok(1), Xess::Presents(2));
         assert!(live.xess_presents());
         assert_eq!(live.of(Backend::Dlss), Err(Blocked::XessChosen));
         assert_eq!(live.of(Backend::Fsr), Err(Blocked::XessChosen));
         // A restart would not bring these, so it must not be suggested.
-        let amd = assess(Err(Blocked::RequiresNvidia), Err(Blocked::NotInstalled), Xess::Presents(None));
+        let amd = assess(Err(Blocked::RequiresNvidia), Err(Blocked::NotInstalled), Xess::Presents(2));
         assert_eq!(amd.of(Backend::Dlss), Err(Blocked::RequiresNvidia));
         assert_eq!(amd.of(Backend::Fsr), Err(Blocked::NotInstalled));
 
@@ -316,6 +339,40 @@ mod tests {
             };
             assert!(advice.contains(word), "{advice}");
         }
+    }
+
+    #[test]
+    fn an_observation_keeps_the_generator_and_its_rate_together() {
+        let seen = Observed::new();
+        assert_eq!(seen.get(), None);
+        for backend in Backend::ALL {
+            for rate in 2..=4 {
+                seen.shown(backend, rate);
+                assert_eq!(seen.get(), Some((backend, rate)));
+            }
+            // One picture to each of the title's is no generation.
+            seen.shown(backend, 1);
+            assert_eq!(seen.get(), None);
+            seen.shown(backend, 2);
+            seen.clear();
+            assert_eq!(seen.get(), None);
+        }
+
+        // Switching generators never shows one with the other's rate.
+        let (dlss, fsr) = ((Backend::Dlss, 4), (Backend::Fsr, 2));
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                for _ in 0..20_000 {
+                    seen.shown(dlss.0, dlss.1);
+                    seen.shown(fsr.0, fsr.1);
+                    seen.clear();
+                }
+            });
+            for _ in 0..20_000 {
+                let got = seen.get();
+                assert!(got.is_none_or(|got| got == dlss || got == fsr), "{got:?}");
+            }
+        });
     }
 
     #[test]

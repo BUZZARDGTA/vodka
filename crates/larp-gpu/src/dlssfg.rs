@@ -95,6 +95,7 @@ use crate::object::This;
 
 mod live;
 pub use live::{Backend, Blocked, Cap, DlssStack, Live, live};
+pub(crate) use live::OBSERVED;
 use live::Refusal;
 
 /// The most frames generated to one of the title's (a 4x rate).
@@ -1638,7 +1639,9 @@ impl Presenting {
         Show::Called { entered, returned, hr: hr.0 }
     }
 
+    /// The next frame has none before it to generate from.
     fn cut(&mut self) {
+        OBSERVED.clear();
         self.earlier = None;
         self.anew = true;
     }
@@ -1899,6 +1902,7 @@ fn switch(
         }
         GENERATED_EACH.store(0, Relaxed);
         RUNNING.store(0, Relaxed);
+        OBSERVED.clear();
         invalidate_inputs(true);
         tracing::info!("frame generation: off; the title's frames are presented as they are");
         return 0;
@@ -2224,6 +2228,8 @@ pub(crate) fn present(
         tracing::trace!(?due, ?returned, already_due = returned >= due, "FSR kept deadline");
     }
     p.waiting = Some(due);
+    // Before the pacer can take the kept picture and find its present failed.
+    OBSERVED.shown(Backend::Fsr, each + 1);
     drop(presenting);
     WAITING.notify_one();
     true
@@ -2254,6 +2260,23 @@ fn recent_presents(previous: u64, continuous: bool, state: Option<(u32, u32, u32
     }
 }
 
+/// Takes in `state`, what Streamline says of the preceding present, with
+/// `active` frames asked for to each of the title's. Only a `continuous`
+/// reading that shows generated frames counts as generating.
+fn note_streamline(active: u32, continuous: bool, state: Option<(u32, u32, u32)>) {
+    let history = recent_presents(SL_PRESENTS.load(Relaxed), continuous, state);
+    SL_PRESENTS.store(history, Relaxed);
+    let presented = (history & 0xff) as u32;
+    OBSERVED.shown(Backend::Dlss, presented.min(active + 1));
+}
+
+/// Streamline shows no generated frames from here: off, paused, failed,
+/// set anew or resized.
+fn forget_streamline() {
+    SL_PRESENTS.store(0, Relaxed);
+    OBSERVED.clear();
+}
+
 /// Counts are generated frames. Streamline's observations include the real
 /// frame too. None means the requested mode hasn't taken effect yet.
 fn dlss_status(asked: u32, most: u32, recent: Option<u64>) -> String {
@@ -2278,7 +2301,7 @@ fn dlss_status(asked: u32, most: u32, recent: Option<u64>) -> String {
 /// Streamline's frame generation off, its resources kept.
 fn streamline_off() {
     crate::streamline::dlssg(false, 1);
-    SL_PRESENTS.store(0, Relaxed);
+    forget_streamline();
     SL_EACH.store(0, Relaxed);
     GENERATED_EACH.store(0, Relaxed);
     RUNNING.store(0, Relaxed);
@@ -2353,7 +2376,7 @@ fn streamline_frame(
     debug_assert_ne!(count, 0);
     let changed = count != SL_EACH.load(Relaxed);
     if changed {
-        SL_PRESENTS.store(0, Relaxed);
+        forget_streamline();
         SL_EACH.store(count, Relaxed);
         GENERATED_EACH.store(count, Relaxed);
         RUNNING.store(Generator::Dlss.index() as u32 + 1, Relaxed);
@@ -2375,7 +2398,7 @@ fn streamline_frame(
     static SL_WAS_ON: AtomicBool = AtomicBool::new(false);
     let off = |earlier: &mut Option<View>, counter: &AtomicU64, reason: &'static str| {
         counter.fetch_add(1, Relaxed);
-        SL_PRESENTS.store(0, Relaxed);
+        forget_streamline();
         *earlier = None;
         if SL_WAS_ON.swap(false, Relaxed) {
             tracing::info!(reason, "DLSS frame generation: paused for frame");
@@ -2598,7 +2621,7 @@ fn streamline_frame(
     static SKIP_PREVIOUS: AtomicBool = AtomicBool::new(false);
     let continuous = continuous_interval(&SKIP_PREVIOUS, reset);
     let rearm = |requested, grace| {
-        SL_PRESENTS.store(0, Relaxed);
+        forget_streamline();
         SKIP_PREVIOUS.store(true, Relaxed);
         let result = crate::streamline::dlssg_rearm(requested);
         if let Some(actual) = result {
@@ -2649,7 +2672,7 @@ fn streamline_frame(
     let state = crate::streamline::dlssg_state();
     // This reading covers the preceding interval. Exclude transitions and
     // record it before F9 applies its post-rearm grace estimate.
-    SL_PRESENTS.store(recent_presents(SL_PRESENTS.load(Relaxed), continuous, state), Relaxed);
+    note_streamline(active_count, continuous, state);
     let (status, presented) = if let Some((status, presented, most)) = state {
         // The panel's shown rate (F9) counts only the frames Streamline actually
         // generated. Allow a brief post-rearm grace window (5 presents) so
@@ -2787,10 +2810,11 @@ pub(crate) fn before_resize() {
     }
     *held(&SL_WARPED) = None;
     *held(&SL_EARLIER) = None;
+    // Every generator's, XeSS included: none has shown a frame at this size.
+    forget_streamline();
     crate::framewarp::clear_field_refused();
     if crate::streamline::active() && SL_EACH.load(Relaxed) != 0 {
         crate::streamline::resizing();
-        SL_PRESENTS.store(0, Relaxed);
     }
 }
 
@@ -3304,6 +3328,41 @@ mod tests {
         for invalid in [None, Some((1, 2, 1)), Some((0, 0, 1)), Some((0, u32::MAX, 1))] {
             assert_eq!(recent_presents(prior, true, invalid), 0);
         }
+    }
+
+    /// The only test here that writes the shared observation.
+    #[test]
+    fn f10_sees_generation_only_while_streamline_shows_generated_frames() {
+        use super::{Backend, GENERATED_EACH, OBSERVED, Relaxed, before_resize, forget_streamline, note_streamline};
+        let running = || super::live().running;
+        let generate = || note_streamline(3, true, Some((0, 4, 3)));
+        // 4x is asked for throughout, as it is during a pause.
+        GENERATED_EACH.store(3, Relaxed);
+        assert_eq!(running(), None, "asked for is not generating");
+        generate();
+        assert_eq!(running(), Some((Backend::Dlss, 4)));
+        // A late count never passes the rate asked for.
+        note_streamline(1, true, Some((0, 4, 3)));
+        assert_eq!(running(), Some((Backend::Dlss, 2)));
+
+        // A failed or single present, an error, no reading, and a reading
+        // across a pause or a camera cut.
+        for (continuous, state) in [
+            (true, Some((0, 1, 3))), (true, Some((0, 0, 3))), (true, Some((2, 4, 3))), (true, None), (false, Some((0, 4, 3))),
+        ] {
+            generate();
+            note_streamline(3, continuous, state);
+            assert_eq!(running(), None, "{continuous} {state:?}");
+        }
+        generate();
+        forget_streamline();
+        assert_eq!(running(), None, "paused for a frame without inputs");
+        for backend in Backend::ALL {
+            OBSERVED.shown(backend, 2);
+            before_resize();
+            assert_eq!(running(), None, "{backend:?} across a resize");
+        }
+        GENERATED_EACH.store(0, Relaxed);
     }
 
     #[test]

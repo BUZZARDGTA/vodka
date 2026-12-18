@@ -102,12 +102,24 @@ fn generator(live: &Live, c: Choice) -> Report {
             let text = "XeSS stays on until you restart the game. Auto then picks DLSS or FSR.";
             return Report::blocked("Restart required", "After a restart", text.into());
         }
-        return if live.auto.is_none() { none(live) } else { limit(live, c) };
+        return if live.auto.is_none() { none(live) } else { loaded(live, c) };
     };
     match live.of(backend) {
-        Ok(_) => limit(live, c),
+        Ok(_) => loaded(live, c),
         Err(why) => blocked(live, backend, why),
     }
+}
+
+/// The session has the generator. Every one of them also needs the upscaler.
+fn loaded(live: &Live, c: Choice) -> Report {
+    if live.upscaling {
+        return limit(live, c);
+    }
+    Report::blocked(
+        "Not running",
+        "With upscaling on",
+        "Turn on DLSS, FSR or XeSS upscaling. Frame generation needs it.".into(),
+    )
 }
 
 fn multiplier(live: &Live, c: Choice) -> Report {
@@ -118,17 +130,16 @@ fn multiplier(live: &Live, c: Choice) -> Report {
     if let Err(why) = live.of(backend) {
         return blocked(live, backend, why);
     }
-    if !live.upscaling {
-        return Report::blocked(
-            "Not running",
-            "With upscaling on",
-            "Turn on DLSS, FSR or XeSS upscaling. Frame generation needs it.".into(),
-        );
-    }
-    let mut report = limit(live, c);
-    if c.saved.is_some_and(|saved| saved != backend) && report.notice.is_none() {
-        let next = c.saved.map_or("Auto", Backend::name);
-        report.notice = Some(format!("{} is used until you restart the game. {next} then takes over.", backend.name()));
+    let mut report = loaded(live, c);
+    if let Some(next) = c.saved.filter(|&saved| saved != backend)
+        && report.notice.is_none()
+    {
+        let then = match live.of(next) {
+            // A restart alone does not bring it, so do not promise it.
+            Err(why) if !why.restart() => reason(next, why),
+            _ => format!("{} then takes over.", next.name()),
+        };
+        report.notice = Some(format!("{} is used until you restart the game. {then}", backend.name()));
     }
     report
 }
@@ -166,9 +177,10 @@ fn none(live: &Live) -> Report {
     live.of(first).err().map_or_else(Report::default, |why| blocked(live, first, why))
 }
 
-fn blocked(live: &Live, backend: Backend, why: Blocked) -> Report {
+/// Why `backend` cannot run, and the remedy.
+fn reason(backend: Backend, why: Blocked) -> String {
     let name = backend.name();
-    let reason = match why {
+    match why {
         Blocked::Startup => format!("{name} loads only when the game starts. Restart the game to use it."),
         Blocked::XessChosen => format!("XeSS was chosen when the game started. Restart the game to use {name}."),
         Blocked::NeedsUnlock => format!(
@@ -183,7 +195,10 @@ fn blocked(live: &Live, backend: Backend, why: Blocked) -> Report {
         Blocked::NoUpscaler => "Turn on DLSS, FSR or XeSS upscaling, then restart the game.".into(),
         Blocked::GameBuild => "Frame generation does not support this game build.".into(),
         Blocked::Unsupported(advice) => advice.into(),
-    };
+    }
+}
+
+fn blocked(live: &Live, backend: Backend, why: Blocked) -> Report {
     let tag = match why {
         Blocked::NotInstalled => "Not installed",
         Blocked::RequiresNvidia => "NVIDIA only",
@@ -198,7 +213,7 @@ fn blocked(live: &Live, backend: Backend, why: Blocked) -> Report {
         _ => live.ready().find(|&b| b != backend)
             .map_or_else(String::new, |b| format!(" To use frame generation now, pick {}.", b.name())),
     };
-    Report::blocked(tag, applies, reason + &instead)
+    Report::blocked(tag, applies, reason(backend, why) + &instead)
 }
 
 #[cfg(test)]
@@ -336,11 +351,49 @@ mod tests {
     }
 
     #[test]
-    fn frame_generation_without_an_upscaler_is_not_active() {
+    fn xess_that_is_not_installed_is_never_promised_for_the_next_start() {
+        for (why, part) in [
+            (Blocked::NotInstalled, "XeSS frame generation is not installed. Install it"),
+            (Blocked::Unsupported("XeSS could not start."), "XeSS could not start."),
+        ] {
+            let live = session(Err(Blocked::NeedsUnlock), Ok(TWO), Err(why));
+            let c = Choice { rate: 2, saved: Some(Backend::Xess), run: Some(Backend::Fsr) };
+            let notice = multiplier(&live, c).notice.unwrap();
+            assert!(notice.starts_with("FSR is used until you restart the game.") && notice.contains(part), "{notice}");
+            assert!(!notice.contains("takes over"), "{notice}");
+        }
+        // The same from XeSS to a generator this PC does not have.
+        let live = session(Err(Blocked::RequiresNvidia), Err(Blocked::XessChosen), Ok(TWO));
+        for (saved, part) in [(Backend::Dlss, "needs an NVIDIA RTX GPU"), (Backend::Fsr, "FSR then takes over")] {
+            let c = Choice { rate: 2, saved: Some(saved), run: Some(Backend::Xess) };
+            assert!(multiplier(&live, c).notice.unwrap().contains(part));
+        }
+    }
+
+    #[test]
+    fn xess_started_at_2x_shows_its_maximum_when_a_higher_rate_is_picked() {
+        let live = session(Err(Blocked::XessChosen), Err(Blocked::XessChosen), Ok(TWO));
+        for rate in 2..=4 {
+            let report = multiplier(&live, pick(rate, Some(Backend::Xess)));
+            assert_eq!(report.tag.as_deref(), (rate > 2).then_some("2x maximum"));
+        }
+    }
+
+    #[test]
+    fn no_row_applies_now_without_an_upscaler() {
         let live = Live { upscaling: false, ..session(Ok(FOUR), Ok(TWO), Err(Blocked::Startup)) };
-        let report = multiplier(&live, pick(2, None));
-        assert!(report.blocked && report.notice.unwrap().contains("upscaling"));
-        assert_eq!(report.tag.as_deref(), Some("Not running"));
+        for saved in [None, Some(Backend::Dlss), Some(Backend::Fsr)] {
+            for report in [multiplier(&live, pick(2, saved)), generator(&live, pick(2, saved))] {
+                assert!(report.blocked && report.notice.unwrap().contains("upscaling"));
+                assert_eq!((report.tag.as_deref(), report.applies), (Some("Not running"), Some("With upscaling on")));
+            }
+        }
+        assert_eq!(live.ready().count(), 0);
+        // A generator that is not loaded gives its own reason, and no other
+        // one is offered as working now.
+        let xess = generator(&live, Choice { rate: 2, saved: Some(Backend::Xess), run: Some(Backend::Fsr) });
+        assert_eq!(xess.applies, Some("After a restart"));
+        assert!(!xess.notice.unwrap().contains("pick"));
         assert_eq!(multiplier(&live, pick(1, None)), Report::default());
     }
 }

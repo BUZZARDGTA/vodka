@@ -330,6 +330,7 @@ mod tests {
                 ("LARP_STREAMLINE_DIR".into(), "/custom/streamline".into()),
                 ("LARP_FRAME_GENERATOR".into(), "dlss".into()),
                 ("LARP_FRAME_GENERATION".into(), "3x".into()),
+                ("LARP_XESS_FG".into(), "2".into()),
             ]
             .into(),
         );
@@ -347,6 +348,8 @@ mod tests {
             ctx.inherited("LARP_FRAME_GENERATION"),
             Some(OsStr::new("off"))
         );
+        // The launch plan reads this one to keep the DLSS hooks out.
+        assert_eq!(ctx.inherited("LARP_XESS_FG"), Some(OsStr::new("2")));
         for kind in [Kind::Play, Kind::Shaders] {
             let child = ctx.command(kind);
             for key in ["LARP_MFG_UNLOCKER", "LARP_DLSS_INT8_FG", "LARP_DLSS_INT8"] {

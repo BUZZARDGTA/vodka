@@ -374,25 +374,11 @@ fn build_for_adapter(
     } else {
         Values::new()
     };
-    let generator = ctx
-        .inherited("LARP_FRAME_GENERATOR")
-        .and_then(|s| s.to_str())
-        .or_else(|| saved_settings.get("frame_generator").map(String::as_str))
-        .unwrap_or(DEFAULT);
-    let multiplier = ctx
-        .inherited("LARP_FRAME_GENERATION")
-        .and_then(|s| s.to_str())
-        .or_else(|| saved_settings.get("frame_generation").map(String::as_str))
-        .unwrap_or("off");
-    let choice = FrameGenChoice {
-        generator,
-        multiplier,
-        neural_rendering: saved_settings
-            .get("neural_rendering")
-            .is_some_and(|v| v == "on"),
-    };
-    if kind == Kind::Play && generator == "xess" && choice.generates() {
-        child.env("LARP_XESS_FG", multiplier.trim_end_matches('x'));
+    let choice = FrameGenChoice::resolve(|key| ctx.inherited(key), &saved_settings);
+    if kind == Kind::Play
+        && let Some(rate) = choice.xess
+    {
+        child.env("LARP_XESS_FG", rate.to_string());
     }
     let runtime = dlss_fg_runtime(launch, streamline_dir.is_some(), choice, nvidia_arch);
     let mfg = match resolve_mfg_unlocker(root, &paths.game_dir, launch, runtime) {

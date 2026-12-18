@@ -11,7 +11,7 @@ import { vendor } from '../src/runtimePlan.ts'
 const names = [
   'saveTitleSetting', 'formatChoiceLabel', 'settingValue', 'frameGenerationOptions', 'isNvidiaGpu', 'isIntelGpu', 'neuralRenderingGpu',
   'detectHardware', 'compactGpuName', 'getFieldDimState', 'renderTitleSettingRow', 'refreshSettings',
-  'formatSliderReadout', 'selectedFrameGenProvider', 'frameGenProvider', 'unlockerApplies', 'unlockerRelevant', 'warnNeuralRendering', 'neuralRenderingWarning',
+  'formatSliderReadout', 'selectedFrameGenProvider', 'frameGenProvider', 'launchHook', 'selectedLaunchHook', 'unlockerRelevant', 'warnNeuralRendering', 'neuralRenderingWarning',
   'saveSegmentedSetting', 'setLaunchOptionValue',
 ]
 const variables = ['TITLE_CASE']
@@ -205,13 +205,20 @@ test('manual multipliers and INT8 changes save only the effective unlocker and r
     app.saveSegmentedSetting('frame_generator', 'fsr')
     assert.equal(app.getFieldDimState('dlssInt8').disabled, true)
     assert.equal(launch.useMfgUnlocker, older, 'FSR keeps the choice for the next switch to DLSS')
+    // With openNR on, the unlocker loads only for a saved DLSS choice.
+    assert.equal(app.getFieldDimState('useMfgUnlocker').disabled, true)
+    app.values.neural_rendering = 'off'
     assert.equal(app.getFieldDimState('useMfgUnlocker').disabled, !older)
+    app.values.neural_rendering = 'on'
     assert.equal(app.neuralRenderingWarning(), '')
     app.saveSegmentedSetting('frame_generator', 'dlss')
     assert.equal(launch.useMfgUnlocker, older)
     app.saveSegmentedSetting('frame_generation', 'default')
     assert.equal(launch.useMfgUnlocker, older, 'RTX 20/30 stay ready while frame generation is off')
+    assert.equal(app.getFieldDimState('useMfgUnlocker').disabled, true)
+    app.values.neural_rendering = 'off'
     assert.equal(app.getFieldDimState('useMfgUnlocker').disabled, !older)
+    app.values.neural_rendering = 'on'
     assert.equal(app.neuralRenderingWarning(), '')
     launch.useMfgUnlocker = false
     app.saveSegmentedSetting('frame_generation', 'off')

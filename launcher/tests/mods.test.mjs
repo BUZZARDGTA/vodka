@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import { registerHooks } from 'node:module'
 import test from 'node:test'
 import { LAUNCHER_LANGUAGES, setLanguage, t } from '../src/i18n.ts'
-import { frameGenProvider, runtimePlan, unlockerApplies, vendor, warnNeuralRendering } from '../src/runtimePlan.ts'
+import { frameGenProvider, launchHook, runtimePlan, vendor, warnNeuralRendering } from '../src/runtimePlan.ts'
 
 registerHooks({
   resolve(specifier, context, next) {
@@ -106,24 +106,66 @@ test('DLSS providers and openNR warnings track the selected generation path, inc
   }
 })
 
-test('RTX 20/30 keep the unlocker choice relevant while frame generation is off or FSR generates', () => {
+// The same table as dlss_fg_runtime in the launcher backend.
+test('a launch loads the RTX 20/30 hook while frame generation is off or FSR generates', () => {
+  const hooks = (arch, cases) => {
+    for (const [multiplier, generator, neural, expected] of cases) {
+      const label = [arch, multiplier, generator, neural].join('/')
+      assert.equal(launchHook(arch, false, multiplier, generator, neural), expected, label)
+    }
+  }
   for (const arch of ['turing', 'rtx20', 'ampere', 'rtx30']) {
-    for (const [multiplier, generator, expected] of [
-      ['off', 'default', true], ['default', 'dlss', true], ['2x', 'dlss', true], ['2x', 'fsr', true],
-      ['off', 'xess', true], ['2x', 'xess', false],
-    ]) {
-      assert.equal(unlockerApplies(arch, false, multiplier, generator), expected, [arch, multiplier, generator].join('/'))
-      assert.equal(unlockerApplies(arch, true, multiplier, generator), false, 'INT8 supplies frame generation itself')
+    hooks(arch, [
+      ['off', 'default', false, 'unlocker'], ['default', 'dlss', false, 'unlocker'], ['2x', 'dlss', false, 'unlocker'],
+      ['2x', 'fsr', false, 'unlocker'], ['off', 'xess', false, 'unlocker'], ['2x', 'xess', false, 'none'],
+      // openNR keeps it out until DLSS frame generation is saved. Auto is DLSS here.
+      ['off', 'default', true, 'none'], ['off', 'dlss', true, 'none'], ['2x', 'fsr', true, 'none'],
+      ['2x', 'dlss', true, 'unlocker'], ['3x', 'default', true, 'unlocker'],
+    ])
+    for (const neural of [true, false]) {
+      for (const multiplier of ['off', '2x']) {
+        for (const generator of ['default', 'dlss', 'fsr']) {
+          assert.equal(launchHook(arch, true, multiplier, generator, neural), 'int8', 'openNR does not pause with INT8')
+        }
+      }
+      assert.equal(launchHook(arch, true, '2x', 'xess', neural), 'none')
     }
   }
   for (const arch of ['ada', 'rtx40']) {
-    for (const [multiplier, generator, expected] of [
-      ['off', 'dlss', false], ['2x', 'dlss', false], ['3x', 'dlss', true], ['4x', 'default', true], ['4x', 'fsr', false],
-    ]) assert.equal(unlockerApplies(arch, false, multiplier, generator), expected, [arch, multiplier, generator].join('/'))
+    hooks(arch, [
+      ['off', 'dlss', false, 'none'], ['2x', 'dlss', false, 'none'], ['3x', 'dlss', false, 'unlocker'],
+      ['4x', 'default', true, 'unlocker'], ['4x', 'fsr', false, 'none'],
+    ])
   }
   for (const arch of ['blackwell', 'rtx50', 'rdna3', undefined]) {
-    for (const multiplier of ['off', '2x', '4x']) assert.equal(unlockerApplies(arch, false, multiplier), false)
+    for (const multiplier of ['off', '2x', '4x']) assert.equal(launchHook(arch, false, multiplier), 'none')
   }
+})
+
+test('the plan installs what a standby hook needs for the live switch in F10', () => {
+  const fg = ['streamline', 'mfg', 'dlss-int8', 'xess']
+  const plan = (arch, overrides, vendorId = 0x10de) => runtimePlan(packages, { vendorId, arch },
+    { ...settings, upscaler: 'fsr', unlocker: true, ...overrides }).recommended.map(pkg => pkg.id).filter(id => fg.includes(id))
+  for (const arch of ['turing', 'ampere']) {
+    for (const generation of ['off', 'default']) {
+      assert.deepEqual(plan(arch, { generation }), ['streamline', 'mfg'], generation)
+      assert.deepEqual(plan(arch, { generation, unlocker: false }), [])
+      assert.deepEqual(plan(arch, { generation, customUnlocker: true }), ['streamline'])
+      assert.deepEqual(plan(arch, { generation, neuralRendering: true }), [])
+      for (const unlocker of [true, false]) {
+        assert.deepEqual(plan(arch, { generation, int8: true, neuralRendering: true, unlocker }), ['dlss-int8', 'streamline'])
+      }
+    }
+    assert.deepEqual(plan(arch, { generation: '2x', generator: 'fsr' }), ['streamline', 'mfg'])
+    assert.deepEqual(plan(arch, { generation: '2x', neuralRendering: true }), ['streamline', 'mfg'])
+    // Streamline stays out of an XeSS run.
+    assert.deepEqual(plan(arch, { generation: '2x', generator: 'xess' }), ['xess'])
+  }
+  for (const arch of ['ada', 'blackwell', 'unknown', undefined]) {
+    assert.deepEqual(plan(arch, {}), [], arch)
+    assert.deepEqual(plan(arch, { int8: true }), [], arch)
+  }
+  assert.deepEqual(plan('ampere', { int8: true }, 0x1002), [])
 })
 
 test('FG package recommendations ignore stale unlocker flags and include INT8 even with FSR upscaling', () => {

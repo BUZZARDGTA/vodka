@@ -235,10 +235,10 @@ pub(crate) fn reserves_latency() -> bool {
 
 /// The frames shown to each of the title's while XeSS FG generates now (0: not generating).
 static SHOWN_EACH: AtomicU32 = AtomicU32::new(0);
-/// If the user asked for a higher multiplier than Intel's SDK allows on this GPU
-/// (e.g. 3x/4x on NVIDIA/AMD, where Intel caps `libxess_fg` to 2x), stores the
-/// capped multiplier (`> 0`) so the overlay and logs can explain why.
-static CAPPED_TO: AtomicU32 = AtomicU32::new(0);
+/// The highest multiplier Intel's SDK offers on this GPU (2x on NVIDIA/AMD),
+/// whatever was asked for, so the overlay, F10 and logs can explain a higher
+/// one. 0 until the swap chain is made.
+static MOST: AtomicU32 = AtomicU32::new(0);
 static GENERATED: AtomicU64 = AtomicU64::new(0);
 
 /// For the overlay: XeSS FG's version and the multiplier while it generates.
@@ -252,8 +252,17 @@ pub(crate) fn status() -> Option<(String, u32)> {
 /// GPUs at 2x), returns `(requested, active)`.
 pub(crate) fn capped() -> Option<(u32, u32)> {
     if !presents() { return None; }
-    let cap = CAPPED_TO.load(Relaxed);
-    (cap > 0 && asked() > cap).then(|| (asked(), cap))
+    held_to(asked(), most())
+}
+
+fn held_to(asked: u32, most: u32) -> Option<(u32, u32)> {
+    (most > 0 && asked > most).then_some((asked, most))
+}
+
+/// The highest multiplier on this GPU while [`presents`], also where the one
+/// asked for at startup is lower.
+pub(crate) fn most() -> u32 {
+    MOST.load(Relaxed)
 }
 
 fn resolve_xess_dir() -> Result<std::path::PathBuf, String> {
@@ -453,7 +462,7 @@ pub(crate) fn swap_chain(
         return None;
     }
     let mut slot = held();
-    activate(asked(), &STARTUP, &CAPPED_TO, &SHOWN_EACH, &mut slot, || build(factory, device, queue, hwnd, desc))
+    activate(asked(), &STARTUP, &MOST, &SHOWN_EACH, &mut slot, || build(factory, device, queue, hwnd, desc))
 }
 
 // The caller holds the startup lock. Publish the owner and overlay data
@@ -461,7 +470,7 @@ pub(crate) fn swap_chain(
 fn activate<C, R>(
     requested: u32,
     state: &AtomicU8,
-    capped: &AtomicU32,
+    most: &AtomicU32,
     shown: &AtomicU32,
     slot: &mut Option<R>,
     attempt: impl FnOnce() -> Result<(C, R, u32), String>,
@@ -470,16 +479,16 @@ fn activate<C, R>(
         return None;
     }
     match attempt() {
-        Ok((chain, running, multiplier)) => {
+        Ok((chain, running, offered)) => {
             *slot = Some(running);
             shown.store(0, Relaxed);
-            capped.store(if multiplier < requested { multiplier } else { 0 }, Relaxed);
+            most.store(offered, Relaxed);
             state.store(Startup::Active as u8, Release);
             Some(chain)
         }
         Err(why) => {
             shown.store(0, Relaxed);
-            capped.store(0, Relaxed);
+            most.store(0, Relaxed);
             tracing::warn!(why, "XeSS frame generation declined the swap chain, using plain presentation");
             state.store(Startup::PlainFallback as u8, Release);
             None
@@ -558,10 +567,11 @@ fn build(
     // SAFETY: the count is within the reported range.
     checked("interpolation count", unsafe { (api.set_interpolated)(fg, interpolated) })?;
     let swap_chain = proxy.cast().map_err(|e| format!("proxy cast: {e}"))?;
+    let most = props.max_supported_interpolations.saturating_add(1);
     tracing::info!(
         version = VERSION.get().map_or("?", String::as_str),
         asked = asked(),
-        most = props.max_supported_interpolations.saturating_add(1),
+        most,
         multiplier = interpolated.saturating_add(1),
         "XeSS frame generation: its swap chain presents"
     );
@@ -569,7 +579,7 @@ fn build(
         fg: generation.transfer(), xell: latency.transfer(), id: 0, flags, enabled: false,
         tagged: false, slept: None, meter: Meter::new(),
     };
-    Ok((swap_chain, running, interpolated + 1))
+    Ok((swap_chain, running, most))
 }
 
 fn flat(m: [[f32; 4]; 4]) -> [f32; 16] {
@@ -701,6 +711,7 @@ fn set_enabled(api: &Api, r: &mut Running, on: bool) {
         if !on {
             r.meter.pauses += 1;
             SHOWN_EACH.store(0, Relaxed);
+            crate::dlssfg::OBSERVED.clear();
         }
     }
 }
@@ -744,6 +755,8 @@ pub(crate) fn after_present() {
         set_enabled(api, r, false);
         return;
     }
+    // One picture (a failed or plain present) clears it.
+    crate::dlssfg::OBSERVED.shown(crate::dlssfg::Backend::Xess, if r.enabled { status.frames_presented } else { 0 });
     if status.frames_presented > 1 {
         if GENERATED.fetch_add(u64::from(status.frames_presented - 1), Relaxed) == 0 {
             tracing::info!(shown = status.frames_presented, "XeSS frame generation: generating");
@@ -767,6 +780,19 @@ mod tests {
             assert!(claim_sleep(&mut slept, id));
             assert!(!claim_sleep(&mut slept, id));
         }
+    }
+
+    #[test]
+    fn the_sdk_maximum_is_kept_whatever_was_asked_for_at_startup() {
+        // Started at 2x on NVIDIA or AMD: nothing was held back, yet F10 has
+        // to know the maximum before 3x or 4x is picked.
+        for (asked, offered, held) in [(2, 2, None), (3, 2, Some((3, 2))), (4, 2, Some((4, 2))), (2, 4, None), (4, 4, None)] {
+            let (state, most, shown) = (AtomicU8::new(Startup::Pending as u8), AtomicU32::new(0), AtomicU32::new(0));
+            assert_eq!(activate(asked, &state, &most, &shown, &mut None, || Ok(((), (), offered))), Some(()));
+            assert_eq!(most.load(Relaxed), offered);
+            assert_eq!(held_to(asked, most.load(Relaxed)), held);
+        }
+        assert_eq!(held_to(4, 0), None);
     }
 
     #[test]

@@ -22,7 +22,7 @@ import {
   type SegmentedOption,
 } from './controls'
 import { getLanguage, t } from './i18n'
-import { frameGenProvider, runtimePlan, unlockerApplies, vendor, warnNeuralRendering } from './runtimePlan'
+import { frameGenProvider, launchHook, runtimePlan, vendor, warnNeuralRendering } from './runtimePlan'
 import { state } from './state'
 import { type Definition, type LaunchOptions, type Paths, type SetupCheck, type Values } from './types'
 import { esc, renderChoices, renderSwitch } from './ui'
@@ -132,7 +132,8 @@ function selectedRuntimes() {
   return runtimePlan(state.packages, state.hardware, {
     upscaler: settingValue('upscaler'), generator: settingValue('frame_generator'),
     generation: settingValue('frame_generation'), rr: settingValue('ray_reconstruction'),
-    int8: state.config.launch.dlssInt8 !== 'off', unlocker: state.config.launch.useMfgUnlocker && !state.config.launch.mfgUnlocker,
+    int8: state.config.launch.dlssInt8 !== 'off', unlocker: state.config.launch.useMfgUnlocker,
+    customUnlocker: !!state.config.launch.mfgUnlocker, neuralRendering: settingValue('neural_rendering') === 'on',
     frameWarp: settingValue('frame_warp'),
   }, state.boot?.platform?.agility)
 }
@@ -196,10 +197,14 @@ function selectedFrameGenProvider(multiplier = settingValue('frame_generation'),
   return frameGenProvider(isNvidiaGpu() ? state.hardware?.arch : undefined, !!int8 && int8 !== 'off', multiplier, generator)
 }
 
-function unlockerRelevant(): boolean {
+function selectedLaunchHook(multiplier = settingValue('frame_generation'), generator = settingValue('frame_generator')) {
   const int8 = state.config.launch.dlssInt8
-  return unlockerApplies(isNvidiaGpu() ? state.hardware?.arch : undefined, !!int8 && int8 !== 'off',
-    settingValue('frame_generation'), settingValue('frame_generator'))
+  return launchHook(isNvidiaGpu() ? state.hardware?.arch : undefined, !!int8 && int8 !== 'off', multiplier, generator,
+    settingValue('neural_rendering') === 'on')
+}
+
+function unlockerRelevant(): boolean {
+  return selectedLaunchHook() === 'unlocker'
 }
 
 function dlssFgStackState(multiplier = settingValue('frame_generation'), generator = settingValue('frame_generator')) {
@@ -209,11 +214,15 @@ function dlssFgStackState(multiplier = settingValue('frame_generation'), generat
   // Streamline ships nvngx_dlssg.dll. Only DLSS upscaling needs nvngx_dlss.dll.
   const required = ['streamline']
   const launch = state.config.launch
-  if (provider === 'int8') required.push('dlss-int8')
-  if (provider === 'unlocker' && launch.useMfgUnlocker && !launch.mfgUnlocker) required.push('mfg')
+  const hook = selectedLaunchHook(multiplier, generator)
+  const unlock = hook === 'unlocker' && launch.useMfgUnlocker
+  if (hook === 'int8') required.push('dlss-int8')
+  if (unlock && !launch.mfgUnlocker) required.push('mfg')
+  // A hook that only stands by for F10 needs its packages too.
+  const needed = provider !== 'none' || hook === 'int8' || unlock
   return {
     provider, streamlineReady: ok('streamline'), mfgReady: ok('mfg'),
-    missingIds: checked && provider !== 'none' ? required.filter(id => !ok(id)) : [],
+    missingIds: checked && needed ? required.filter(id => !ok(id)) : [],
   }
 }
 
@@ -251,7 +260,7 @@ function runtimeNote(id: 'dlss' | 'xess'): string {
       <button class="btn sm" type="button" data-runtime="xess" data-unavailable="${!state.config.paths.larpExe}">${tx('Install XeSS')}</button>
     </div>`
   }
-  if (getFieldDimState('frame_generator').disabled) return ''
+  if (state.hardwarePending) return ''
   const { missingIds } = dlssFgStackState()
   if (!missingIds.length) return ''
   const names: Record<string, string> = { streamline: 'Streamline', mfg: 'MFG Unlocker', 'dlss-int8': 'DLSS INT8' }

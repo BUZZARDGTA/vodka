@@ -636,6 +636,75 @@ fn play_and_preparation_keep_dlss_frame_generation_ready_while_it_is_off() {
     }
 }
 
+/// Linux passes the launcher's own environment on, so a variable can start
+/// XeSS whatever the settings say. No DLSS hook may load beside it.
+#[test]
+fn an_inherited_xess_rate_keeps_every_dlss_hook_out() {
+    type Env = &'static [(&'static str, &'static str)];
+    const XESS: &str = "LARP_XESS_FG";
+    const RATE: &str = "LARP_FRAME_GENERATION";
+    const KIND: &str = "LARP_FRAME_GENERATOR";
+    let cases: &[(Env, &str, &str, Option<u32>)] = &[
+        (&[], "dlss", "2x", None),
+        (&[], "xess", "3x", Some(3)),
+        (&[], "xess", "off", None),
+        // The variable alone, over any saved generator and the Linux pin.
+        (&[(XESS, "2")], "dlss", "4x", Some(2)),
+        (&[(XESS, " 3X ")], "default", "off", Some(3)),
+        (&[(XESS, "4x"), (RATE, "off")], "fsr", "2x", Some(4)),
+        // Set to anything else it is off, also over saved XeSS.
+        (&[(XESS, "0")], "xess", "2x", None),
+        (&[(XESS, "1")], "xess", "2x", None),
+        (&[(XESS, "on")], "xess", "2x", None),
+        (&[(XESS, "")], "xess", "2x", Some(2)),
+        // The general variables, by name or number as the game reads them.
+        (&[(RATE, "3")], "xess", "off", Some(3)),
+        (&[(RATE, "1")], "xess", "off", Some(2)),
+        (&[(RATE, "0")], "xess", "4x", None),
+        (&[(RATE, "fast")], "xess", "4x", Some(4)),
+        (&[(KIND, "XeSS"), (RATE, "4X")], "dlss", "off", Some(4)),
+        (&[(KIND, "1")], "xess", "2x", None),
+        // For the generator 3 is not a number the game takes.
+        (&[(KIND, "3")], "fsr", "2x", None),
+    ];
+    for &(env, generator, multiplier, xess) in cases {
+        let saved = Values::from([
+            ("frame_generator".into(), generator.into()),
+            ("frame_generation".into(), multiplier.into()),
+        ]);
+        let inherited = |key: &str| {
+            let (_, value) = env.iter().find(|(name, _)| *name == key)?;
+            Some(std::ffi::OsStr::new(*value))
+        };
+        let choice = FrameGenChoice::resolve(inherited, &saved);
+        let label = format!("{env:?} {generator} {multiplier}");
+        assert_eq!(choice.xess, xess, "{label}");
+        assert!(xess.is_none() || !choice.starts_dlss(), "{label}");
+        for arch in ["turing", "ampere", "ada"] {
+            for int8 in ["off", "m-int8"] {
+                let launch = config::LaunchOptions {
+                    dlss_int8: int8.into(),
+                    ..Default::default()
+                };
+                assert!(launch.use_mfg_unlocker);
+                let runtime = dlss_fg_runtime(&launch, true, choice, || Some(arch.into()));
+                if xess.is_some() {
+                    assert_eq!(runtime, DlssFg::NoPlugin, "{label} {arch} {int8}");
+                } else if arch != "ada" {
+                    assert_ne!(runtime, DlssFg::NoPlugin, "{label} {arch} {int8}");
+                }
+            }
+        }
+    }
+    // A numeric rate asks for DLSS as the name does.
+    let saved = Values::new();
+    let choice = FrameGenChoice::resolve(
+        |key| (key == RATE).then_some(std::ffi::OsStr::new("3")),
+        &saved,
+    );
+    assert!(choice.starts_dlss() && choice.multiplier == "3x");
+}
+
 #[test]
 fn mfg_first_launch_menu_is_marked_seen() {
     assert_eq!(
@@ -672,12 +741,12 @@ fn mfg_unlocker_auto_resolves_and_requires_streamline() {
     let mut launch = config::LaunchOptions::default();
     assert!(launch.use_mfg_unlocker);
     let resolve =
-        |launch: &config::LaunchOptions, streamline, arch: Option<&str>, generator, mult| {
-            let choice = FrameGenChoice {
-                generator,
-                multiplier: mult,
-                neural_rendering: false,
-            };
+        |launch: &config::LaunchOptions, streamline, arch: Option<&str>, generator: &str, mult: &str| {
+            let saved = Values::from([
+                ("frame_generator".into(), generator.into()),
+                ("frame_generation".into(), mult.into()),
+            ]);
+            let choice = FrameGenChoice::resolve(|_| None, &saved);
             let runtime =
                 dlss_fg_runtime(launch, streamline, choice, || arch.map(str::to_owned));
             resolve_mfg_unlocker(&root, &game, launch, runtime).unwrap()
