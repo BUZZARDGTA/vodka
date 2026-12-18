@@ -16454,6 +16454,40 @@ mod tests {
     }
 
     #[test]
+    fn recycled_pipeline_bind_and_dirty_reset_start_with_empty_bindings() {
+        for pristine in [false, true] {
+            let mut state = State::default();
+            state.graphics.push(Root::Table(1));
+            state.compute.push(Root::View(2, 32));
+            state.heaps = [3, 4];
+            state.host_roots = [5, 6];
+            state.host_heaps = [7, 8];
+            state.host_pipeline = 9;
+            state.viewports.push(Default::default());
+            state.scissors.push(Default::default());
+            state.targets.push(10);
+            state.depth = 11;
+            state.dirty_targets = true;
+            state.set_quad_mask(0x55);
+            let pipeline = 0x1234usize as This;
+            if pristine {
+                state.clear();
+                state.set_pipeline(pipeline);
+            } else {
+                state.reset(pipeline);
+            }
+            assert_eq!(state.pipeline, pipeline as usize);
+            assert!(state.pending_replay);
+            assert!(state.graphics.is_empty() && state.compute.is_empty());
+            assert_eq!((state.heaps, state.host_roots, state.host_heaps), ([0; 2], [0; 2], [0; 2]));
+            assert_eq!(state.host_pipeline, 0);
+            assert!(state.viewports.is_empty() && state.scissors.is_empty());
+            assert!(state.targets.is_empty() && state.depth == 0 && !state.dirty_targets);
+            assert!(state.quad_mask.is_none());
+        }
+    }
+
+    #[test]
     fn state_clear_and_replay_flags_behave_consistently() {
         let mut s = State::default();
         s.topology = 4;

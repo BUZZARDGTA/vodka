@@ -1177,7 +1177,7 @@ extern "system" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT
     // Every submission of the list has run (submissions are waited for).
     // The parts of a recording that was cut and never submitted go with it
     // (a submission takes the parts it runs).
-    let pristine = {
+    let (spare, pristine) = {
         // SAFETY: the title passes one of our lists, and neither records
         // into it nor submits it during its reset.
         let list = unsafe { recording(this) };
@@ -1185,16 +1185,19 @@ extern "system" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT
         list.earlier.clear();
         list.gate.clear();
         list.closed = false;
-        if list.host.is_none() {
+        // Only a newly acquired spare is known clean. Repeat placeholders
+        // never enter list.host and must pass through release before reuse.
+        let spare = list.host.is_none();
+        if spare {
             list.host = spare_list(list.compute).map(HostLease::new);
         }
         list.taken = false;
         list.worked = false;
         list.syncs = 0;
-        std::mem::take(&mut list.pristine)
+        (spare, std::mem::take(&mut list.pristine))
     };
     with_state(this, |host, state| {
-        host.reset();
+        host.reset_for_recording(spare);
         crate::cardzones::own(host, crate::cardzones::START);
         if pristine {
             // Cleared when the last submission was recycled, and untouched
@@ -3640,6 +3643,48 @@ mod lease_tests {
 
     fn detached(host: Arc<HostLease>) -> Detached {
         Detached { host, _uploads: Vec::new(), _state: None }
+    }
+
+    #[test]
+    fn taking_payload_marks_only_the_replacement_pristine() {
+        let mut list = Recorded::default();
+        list.state.set_quad_mask(0x55);
+        let (_, old) = list.take_payload();
+        assert!(list.pristine);
+        assert!(!std::ptr::eq(&*old, &*list.state));
+        list.tables_done();
+        assert!(!list.pristine);
+    }
+
+    #[test]
+    #[ignore = "requires an isolated D3D12 device and idle list pool"]
+    fn reset_opens_a_released_host_but_clears_a_retained_recording() {
+        let mut back = boxed(0, std::ptr::null(), Made::Back);
+        let this = (&raw const *back).cast();
+        let allocator = std::ptr::dangling();
+        let lease = HostLease::repeat(false).unwrap();
+        lease.mark(crate::host::Repeat { syncs: true, again: true, worked: true });
+        drop(lease);
+        let released_id = IDLE.lock().unwrap().lists[0].last().unwrap().0.id();
+        assert_eq!(reset(this, allocator, std::ptr::null()), S_OK);
+        {
+            let list = back.recorded.get_mut().unwrap();
+            assert!(!list.pristine);
+            let host = list.host.as_ref().unwrap();
+            assert_eq!(host.id(), released_id, "opening must not clear twice");
+            assert!(!host.released());
+            host.bump_indirect_epoch();
+            host.note_gpu_work();
+        }
+        assert_eq!(close(this), S_OK);
+        assert_eq!(reset(this, allocator, std::ptr::null()), S_OK);
+        {
+            let host = back.recorded.get_mut().unwrap().host.as_ref().unwrap();
+            assert_ne!(host.id(), released_id);
+            assert_eq!(host.indirect_epoch(), 0);
+            assert!(!host.has_gpu_work());
+        }
+        assert_eq!(close(this), S_OK);
     }
 
     #[test]

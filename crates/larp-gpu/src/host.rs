@@ -15011,10 +15011,24 @@ impl HostList {
     /// submission finished (a host list is submitted again only after
     /// that), and with the list closed.
     pub(crate) fn reset(&self) {
+        self.reset_for_recording(false);
+    }
+
+    /// `spare` is valid only straight from the idle pool (release joined the
+    /// close and cleared the recording) or fresh closed construction. A closed
+    /// list without an allocator alone is insufficient: repeats can be marked.
+    pub(crate) fn reset_for_recording(&self, spare: bool) {
         #[cfg(feature = "diagnostics")]
         let started = std::time::Instant::now();
-        self.finish_pending_close();
-        self.clear();
+        if spare {
+            debug_assert!(self.released());
+            debug_assert_eq!(self.repeat.load(Ordering::Relaxed), 0);
+            debug_assert_eq!(self.dirty.load(Ordering::Relaxed), 0);
+            self._alive.used();
+        } else {
+            self.finish_pending_close();
+            self.clear();
+        }
         self.open();
         #[cfg(feature = "diagnostics")]
         crate::copystat::add(crate::copystat::C::ResetNs, started.elapsed().as_nanos() as u64);
@@ -15150,6 +15164,18 @@ impl HostList {
             // Every submission of the list has run: return slabs to the global
             // spare pool so idle command lists pin zero `Pool::Bind` VRAM.
             return_card_constants(&self.record);
+        }
+        // The next submission only clears these vectors if their dirty bits
+        // are set. Discard the old ranges before a new recording can set them
+        // again and append to the previous submission's entries.
+        if dirty & DIRTY_CARD_DECLARED != 0 {
+            self.card_declared.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        }
+        if dirty & DIRTY_CARD_CLOSED != 0 {
+            self.card_closed.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        }
+        if dirty & DIRTY_CARD_FILLS != 0 {
+            self.card_fills.lock().unwrap_or_else(|e| e.into_inner()).clear();
         }
         if dirty & DIRTY_NOTES != 0 {
             self.notes.lock().unwrap_or_else(|e| e.into_inner()).clear();
@@ -22877,6 +22903,39 @@ mod removal_report_tests {
         assert_eq!(deferred.gpu_writes, [(8, 48), (usize::MAX - 8, usize::MAX)]);
         deferred.clear();
         assert!(deferred.gpu_writes.is_empty());
+    }
+
+    #[test]
+    #[ignore = "requires an isolated D3D12 device and buffer registry"]
+    fn release_discards_submission_ranges_and_repeat_marks_before_open() {
+        let device = host().unwrap();
+        let list = device.new_list().unwrap();
+        let bytes = [0u8; 512];
+        let base = bytes.as_ptr() as usize;
+        crate::shadow::register(1, base as u64, bytes.len() as u64);
+        let shadow = crate::shadow::find(base as u64, 64).unwrap();
+        let buffer = device.read_back_buffer(crate::hostmem::Pool::Diagnostics, 256).unwrap();
+        list.note_rt_read();
+        list.note_rt_write();
+        list.pass_state.store(true, Ordering::Relaxed);
+        list.close();
+        list.mark(Repeat { syncs: true, again: true, worked: true });
+        list.mark_dirty(DIRTY_CARD_DECLARED | DIRTY_CARD_CLOSED | DIRTY_CARD_FILLS);
+        list.card_declared.lock().unwrap().push((shadow.clone(), base, 16));
+        list.card_closed.lock().unwrap().push((shadow.clone(), base, 16, shadow.clone()));
+        list.card_fills.lock().unwrap().push((buffer, 0, shadow, 0, 16));
+        list.release();
+        list.open();
+        assert!(list.card_declared.lock().unwrap().is_empty());
+        assert!(list.card_closed.lock().unwrap().is_empty());
+        assert!(list.card_fills.lock().unwrap().is_empty());
+        assert_eq!(list.repeat.load(Ordering::Relaxed), 0);
+        assert!(!list.pass_state_left());
+        assert!(!list.rt_read.load(Ordering::Relaxed));
+        assert!(!list.rt_write.load(Ordering::Relaxed));
+        list.close();
+        list.release();
+        crate::shadow::unregister(1, base as u64);
     }
 
     #[cfg(windows)]
