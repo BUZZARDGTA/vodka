@@ -1577,10 +1577,6 @@ static COPY_BACK: [std::sync::atomic::AtomicU64; 2] =
 /// readbacks and frame generation. Helper uploads share the next mark.
 static CARD_CLOCK_US: [std::sync::atomic::AtomicU64; 6] = [const { std::sync::atomic::AtomicU64::new(0) }; 6];
 
-/// The first of [`CARD_CLOCK_US`] (nothing of ours queued) since the last
-/// present, for [`crate::reflex::frame_load`].
-static CARD_IDLE_FRAME_US: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-
 /// Of the thread that holds the submission lock: the microseconds it has
 /// worked so far (preparing, copying back; not its waits for the card), and
 /// since when it works now ([`now_us`] plus one; 0: it does not).
@@ -1679,9 +1675,7 @@ impl ClockState {
         self.sent[queue] = mark;
         if self.idle[queue].take().is_some() {
             if let Some((since, worked_then)) = self.none.take() {
-                let idle = since.elapsed().as_micros() as u64;
-                CARD_CLOCK_US[0].fetch_add(idle, Ordering::Relaxed);
-                CARD_IDLE_FRAME_US.fetch_add(idle, Ordering::Relaxed);
+                CARD_CLOCK_US[0].fetch_add(since.elapsed().as_micros() as u64, Ordering::Relaxed);
                 CARD_CLOCK_US[1].fetch_add(worked().saturating_sub(worked_then), Ordering::Relaxed);
             }
             clock_both(self);
@@ -1950,7 +1944,6 @@ fn card_clock_enabled() -> bool {
         })
         || crate::overlay::advisor::mode() != crate::overlay::advisor::Mode::Off
         || crate::overlay::shown()
-        || crate::reflex::wants_card_clock()
 }
 
 /// For the frame-rate line: [`CARD_CLOCK_US`] per frame, `ms` being the
@@ -18090,7 +18083,6 @@ impl Meter {
     fn frame(&mut self, hwnd: HWND) {
         let now = std::time::Instant::now();
         let h_us = HITCH_US.each_ref().map(|c| c.swap(0, Ordering::Relaxed));
-        let idle_us = CARD_IDLE_FRAME_US.swap(0, Ordering::Relaxed);
         #[cfg(feature = "diagnostics")]
         let fence_waits = crate::fence::waits::drain();
         let drawn_now = crate::draw::drawn();
@@ -18108,8 +18100,6 @@ impl Meter {
             let dt_us = (now - before).as_micros().min(u128::from(u32::MAX)) as u32;
             self.intervals.push(dt_us);
             crate::reflex::frame_load(crate::reflex::Load {
-                frame_us: u64::from(dt_us),
-                idle_us,
                 gpu_wait_us: h_us[HITCH_GPU_WAIT],
                 present_us: h_us[HITCH_PRESENT],
                 paced_us: h_us[HITCH_FRAME_WAIT],
