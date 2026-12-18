@@ -2265,11 +2265,11 @@ pub(crate) fn fail(what: std::fmt::Arguments) -> ! {
 pub(crate) fn fail_hr(code: windows::core::HRESULT, what: std::fmt::Arguments) -> ! {
     // Never start or wait for device initialization from a failure handler.
     let Some(host) = HOST.get().and_then(|h| h.as_ref().ok()) else {
-        finish_failure(None, (what.to_string(), false));
+        finish_failure(None, Failure { text: what.to_string(), runs: None });
     };
     // SAFETY: a plain query on the published device.
     let status = unsafe { host.device.GetDeviceRemovedReason() };
-    let details = generic_failure_details(what, status, code, |runs| host.removal_report(runs));
+    let details = generic_failure_details(what, status, code);
     finish_failure(Some(host), details)
 }
 
@@ -2277,10 +2277,9 @@ fn generic_failure_details(
     what: std::fmt::Arguments,
     status: windows::core::Result<()>,
     code: windows::core::HRESULT,
-    report: impl FnOnce(&[&HostList]) -> String,
-) -> (String, bool) {
+) -> Failure<'static> {
     // No submission is pinned here. DRED can still name its own lists.
-    failure_details(what.to_string(), removal_reason(status, code), || report(&[]))
+    failure_details(what.to_string(), removal_reason(status, code), &[])
 }
 
 fn removal_reason(status: windows::core::Result<()>, code: windows::core::HRESULT) -> Option<windows::core::Error> {
@@ -2291,45 +2290,103 @@ fn removal_reason(status: windows::core::Result<()>, code: windows::core::HRESUL
     })
 }
 
-// One process-wide host. A concurrent or recursive reporter must never
-// wait for the DRED walk, even while holding submission or presenter locks.
-fn dred_once(started: &AtomicBool, collect: impl FnOnce() -> String) -> String {
-    if started.swap(true, Ordering::Relaxed) {
-        return String::new();
-    }
-    collect()
+// One process-wide host. Only the writer touches DRED. Keep ownership
+// through the crash callback: it writes the crash log and terminates the
+// process without returning. Unwinding must also release other reporters.
+struct DredGate {
+    owner: AtomicU32,
+    finished: AtomicBool,
 }
 
-fn failure_details(
-    mut text: String, reason: Option<impl std::fmt::Display>, context: impl FnOnce() -> String,
-) -> (String, bool) {
-    let Some(reason) = reason else { return (text, false) };
-    text.push_str(&format!("; device removed: {reason}"));
-    text.push_str(&context());
-    (text, true)
+const DRED_WAIT: std::time::Duration = std::time::Duration::from_millis(2500);
+
+impl DredGate {
+    const fn new() -> Self {
+        Self { owner: AtomicU32::new(0), finished: AtomicBool::new(false) }
+    }
+
+    fn report<T>(
+        &self, timeout: std::time::Duration, collect: impl FnOnce() -> String, finish: impl FnOnce(String) -> T,
+    ) -> T {
+        let thread = thread_id();
+        // Claim with a single atomic operation, without taking a lock on the failure path.
+        let Err(owner) = self.owner.compare_exchange(0, thread, Ordering::Relaxed, Ordering::Relaxed) else {
+            struct Writer<'a>(&'a AtomicBool);
+            impl Drop for Writer<'_> {
+                fn drop(&mut self) {
+                    self.0.store(true, Ordering::Release);
+                }
+            }
+            let _writer = Writer(&self.finished);
+            let data = collect();
+            // Publish before walking other diagnostics or waiting for driver dumps.
+            tracing::error!("device removal: DRED{data}");
+            return finish(data);
+        };
+        // A failing thread may hold a lock needed by the driver's query
+        // (#2752). Never wait indefinitely or wait on our own report.
+        let start = std::time::Instant::now();
+        while !self.finished.load(Ordering::Acquire) {
+            if owner == thread {
+                return finish("; DRED already in progress on this thread".into());
+            }
+            if start.elapsed() >= timeout {
+                return finish("; timed out waiting for DRED on another thread".into());
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        finish("; another thread handled DRED".into())
+    }
+}
+
+struct Failure<'a> {
+    text: String,
+    // None for ordinary failures, an empty slice for removal without a pinned submission.
+    runs: Option<&'a [&'a HostList]>,
+}
+
+fn failure_details<'a>(
+    mut text: String, reason: Option<impl std::fmt::Display>, runs: &'a [&'a HostList],
+) -> Failure<'a> {
+    let runs = reason.map(|reason| {
+        text.push_str(&format!("; device removed: {reason}"));
+        runs
+    });
+    Failure { text, runs }
 }
 
 /// Query the device only on a failed signal. Keep the original runs alive
 /// for DRED even though the submission scratch vectors have been reused.
-fn signal_result<T, E: std::fmt::Display, D: std::fmt::Display>(
+fn signal_result<'a, T, E: std::fmt::Display, D: std::fmt::Display>(
     result: Result<T, E>,
     status: impl FnOnce(&E) -> Option<D>,
-    context: impl FnOnce() -> String,
-    fatal: impl FnOnce((String, bool)) -> T,
+    runs: &'a [&'a HostList],
+    fatal: impl FnOnce(Failure<'a>) -> T,
 ) -> T {
     match result {
         Ok(sent) => sent,
         Err(e) => {
             let text = format!("a submission sent ahead could not be followed by a signal ({e})");
-            fatal(failure_details(text, status(&e), context))
+            fatal(failure_details(text, status(&e), runs))
         }
     }
 }
 
-fn finish_failure(host: Option<&Host>, (mut text, removed): (String, bool)) -> ! {
-    if removed {
-        log_removal_context();
+fn finish_failure(host: Option<&Host>, Failure { mut text, runs }: Failure<'_>) -> ! {
+    static DRED: DredGate = DredGate::new();
+    if let (Some(host), Some(runs)) = (host, runs) {
+        DRED.report(DRED_WAIT, || host.removal_data(runs), |data| {
+            text.push_str(&data);
+            text.push_str(&last_notes(runs));
+            log_removal_context();
+            report_failure(Some(host), text, true)
+        })
+    } else {
+        report_failure(host, text, false)
     }
+}
+
+fn report_failure(host: Option<&Host>, mut text: String, removed: bool) -> ! {
     if let Some(host) = host {
         match host.log_messages() {
             Some(first) => text.push_str(&format!("; debug layer: {first}")),
@@ -9428,8 +9485,19 @@ fn relay_worker() {
                 // SAFETY: plain queries.
                 let completed = host.fences.each_ref().map(|f| unsafe { f.GetCompletedValue() });
                 let Some(n) = landable(&fences, completed) else {
+                    // Keep all detached lists alive, but never hold LINE during
+                    // a driver query, a wait for another reporter, or logging.
+                    line.settling = true;
+                    let items = std::mem::take(&mut line.line);
                     drop(line);
-                    fail_hr(DXGI_ERROR_DEVICE_REMOVED, format_args!("device removed while checking relay fences ({completed:?})"));
+                    let flights = flights_of(&items);
+                    let runs = flight_runs(&flights);
+                    // SAFETY: a plain query. MAX alone already proves removal.
+                    let status = unsafe { host.device.GetDeviceRemovedReason() };
+                    let reason = removal_reason(status, DXGI_ERROR_DEVICE_REMOVED);
+                    let text = format!("device removed while checking relay fences ({completed:?})");
+                    say_flights(&flight_snapshot(&flights, 3), "checking relay fences at the removal", true);
+                    finish_failure(Some(host), failure_details(text, reason, &runs));
                 };
                 if n == 0 {
                     // The first thing is a flight the card has not run.
@@ -12679,13 +12747,7 @@ impl Host {
         let landing = std::time::Instant::now();
         let _phase = crate::vmcalls::enter(crate::vmcalls::Phase::RelayLand);
         {
-            let flights: Vec<&Flight> = items
-                .iter()
-                .filter_map(|l| match l {
-                    Late::Run(flight) => Some(flight),
-                    _ => None,
-                })
-                .collect();
+            let flights = flights_of(&items);
             if !flights.is_empty() {
                 // SAFETY: a plain query.
                 if let Err(reason) = unsafe { self.device.GetDeviceRemovedReason() } {
@@ -12697,12 +12759,12 @@ impl Host {
                     // report on, fences stay blocked and the wait for the
                     // first unfinished flight names it, [`wait_card`].)
                     say_flights(&flight_snapshot(&flights, 3), "landing at the removal", true);
-                    let runs: Vec<&HostList> = flights.iter().flat_map(|f| f.order.iter().map(|&i| f.lists[i].host())).collect();
+                    let runs = flight_runs(&flights);
                     let text = format!(
                         "host GPU device removed after {} submissions sent ahead of {} lists",
                         flights.len(), runs.len()
                     );
-                    finish_failure(Some(self), failure_details(text, Some(reason), || self.removal_report(&runs)));
+                    finish_failure(Some(self), failure_details(text, Some(reason), &runs));
                 }
                 let plans: Vec<&CardPlan> = flights.iter().filter_map(|f| f.card.as_ref()).collect();
                 self.relay_card_back(&plans, fetch);
@@ -14197,7 +14259,7 @@ impl Host {
                 signalled,
                 // SAFETY: a plain query on the device that submitted these runs.
                 |e| removal_reason(unsafe { self.device.GetDeviceRemovedReason() }, e.code()),
-                || self.removal_report(runs),
+                runs,
                 |details| finish_failure(Some(self), details),
             );
             self.card_sent_at(queue, fence);
@@ -14406,7 +14468,7 @@ impl Host {
                 tracing::error!("the submission at the removal, list {n} of {}: pipelines {pipelines}", runs.len());
             }
             let text = format!("host GPU device removed after a submission of {} lists", runs.len());
-            finish_failure(Some(self), failure_details(text, Some(reason), || self.removal_report(runs)));
+            finish_failure(Some(self), failure_details(text, Some(reason), runs));
         }
         submitting(3, runs.len());
         crate::vmcalls::set(crate::vmcalls::Phase::Back);
@@ -14472,14 +14534,6 @@ impl Host {
         None
     }
 
-    fn removal_report(&self, runs: &[&HostList]) -> String {
-        static STARTED: AtomicBool = AtomicBool::new(false);
-        let mut text = dred_once(&STARTED, || self.removal_data(runs));
-        // Preserve each submission's notes even if another reporter won.
-        text.push_str(&last_notes(runs));
-        text
-    }
-
     /// With `LARP_D3D12_DRED`: the faulting address and the allocations
     /// it lies in (by the names we give them) or the title memory copy just
     /// below it; for each list that did not finish, the command it stopped
@@ -14499,7 +14553,19 @@ impl Host {
         // SAFETY: the outputs are the runtime's, valid while the device
         // lives; nodes are walked as linked, histories have their counts.
         unsafe {
-            match dred.GetPageFaultAllocationOutput1() {
+            // A failed operation or MAX fence can precede both the removal
+            // reason and the runtime's DRED outputs. Retry an empty pair once.
+            let mut fault = dred.GetPageFaultAllocationOutput1();
+            let mut crumbs = dred.GetAutoBreadcrumbsOutput();
+            let has_fault = fault.as_ref().is_ok_and(|f| f.PageFaultVA != 0);
+            let has_lists = crumbs.as_ref().is_ok_and(|c| !c.pHeadAutoBreadcrumbNode.is_null());
+            if !has_fault && !has_lists {
+                std::thread::sleep(std::time::Duration::from_millis(25));
+                fault = dred.GetPageFaultAllocationOutput1();
+                crumbs = dred.GetAutoBreadcrumbsOutput();
+                text.push_str("; DRED retried after empty initial results");
+            }
+            match fault {
                 Ok(fault) if fault.PageFaultVA != 0 => {
                     let va = fault.PageFaultVA;
                     fault_va = Some(va);
@@ -14536,7 +14602,7 @@ impl Host {
             }
             // The plain output: the extended one (with marker texts) came
             // back without stopped lists on this host.
-            let crumbs = match dred.GetAutoBreadcrumbsOutput() {
+            let crumbs = match crumbs {
                 Ok(crumbs) => crumbs,
                 Err(_) if !dred_hw_on() => {
                     text.push_str(DRED_OFF);
@@ -17350,9 +17416,13 @@ fn read_pieces(src: *const u8, dst: *mut u8, len: usize, in_place: bool) {
     });
 }
 
-/// The flights in `line`, oldest first.
-fn flights_of(line: &Line) -> Vec<&Flight> {
-    line.line
+fn flight_runs<'a>(flights: &[&'a Flight]) -> Vec<&'a HostList> {
+    flights.iter().flat_map(|f| f.order.iter().map(|&i| f.lists[i].host())).collect()
+}
+
+/// The flights in `items`, oldest first.
+fn flights_of(items: &[Late]) -> Vec<&Flight> {
+    items
         .iter()
         .filter_map(|l| match l {
             Late::Run(flight) => Some(flight),
@@ -17382,7 +17452,7 @@ fn describe_pipelines(pipelines: Option<&[std::sync::Arc<str>]>) -> String {
 }
 
 fn line_snapshot(noted: usize) -> Option<Vec<FlightReport>> {
-    try_snapshot(&LINE, |line| flight_snapshot(&flights_of(line), noted))
+    try_snapshot(&LINE, |line| flight_snapshot(&flights_of(&line.line), noted))
 }
 
 /// The line pins detached lists only while locked. Take owned metadata
@@ -19994,11 +20064,13 @@ impl Host {
 mod removal_tests {
     use super::*;
 
+    use std::sync::mpsc;
+    use std::time::{Duration, Instant};
+
     #[test]
     fn successful_signal_never_queries_or_reports() {
         let sent = signal_result(
-            Ok::<_, &str>(42), |_| -> Option<&str> { panic!("queried") },
-            || panic!("collected"), |_| panic!("failed"),
+            Ok::<_, &str>(42), |_| -> Option<&str> { panic!("queried") }, &[], |_| panic!("failed"),
         );
         assert_eq!(sent, 42);
     }
@@ -20006,24 +20078,22 @@ mod removal_tests {
     #[test]
     fn failed_signal_queries_once_and_only_collects_for_removal() {
         for reason in [None, Some("lost")] {
-            let (mut queries, mut collections, mut failures) = (0, 0, 0);
-            let (text, removed) = signal_result(
+            let (mut queries, mut failures) = (0, 0);
+            let failure = signal_result(
                 Err("signal error"),
                 |_| { queries += 1; reason },
-                || { collections += 1; "; page fault; last note".into() },
+                &[],
                 |report| { failures += 1; report },
             );
             let prefix = "a submission sent ahead could not be followed by a signal (signal error)";
-            assert_eq!((queries, collections, failures), (1, i32::from(reason.is_some()), 1));
-            assert_eq!(removed, reason.is_some());
-            if removed {
-                assert_eq!(text, format!("{prefix}; device removed: lost; page fault; last note"));
+            assert_eq!((queries, failures), (1, 1));
+            assert_eq!(failure.runs.is_some(), reason.is_some());
+            if reason.is_some() {
+                assert_eq!(failure.text, format!("{prefix}; device removed: lost"));
             } else {
-                assert_eq!(text, prefix);
+                assert_eq!(failure.text, prefix);
             }
         }
-        let absent = failure_details("unavailable host".into(), None::<&str>, || panic!("collected"));
-        assert_eq!(absent, ("unavailable host".into(), false));
     }
 
     #[test]
@@ -20031,41 +20101,96 @@ mod removal_tests {
         use windows::Win32::Foundation::S_OK;
         use windows::core::Error;
 
-        let ordinary = generic_failure_details(
-            format_args!("record failed"), Ok(()), DXGI_ERROR_INVALID_CALL, |_| panic!("collected"),
-        );
-        assert_eq!(ordinary, ("record failed".into(), false));
+        let ordinary = generic_failure_details(format_args!("record failed"), Ok(()), DXGI_ERROR_INVALID_CALL);
+        assert_eq!(ordinary.text, "record failed");
+        assert!(ordinary.runs.is_none());
 
         for (code, status, expected) in [
             (DXGI_ERROR_DEVICE_REMOVED, Ok(()), DXGI_ERROR_DEVICE_REMOVED),
             (S_OK, Err(Error::from_hresult(DXGI_ERROR_DEVICE_HUNG)), DXGI_ERROR_DEVICE_HUNG),
             (DXGI_ERROR_DEVICE_REMOVED, Err(Error::from_hresult(DXGI_ERROR_DEVICE_RESET)), DXGI_ERROR_DEVICE_RESET),
         ] {
-            let (text, removed) = generic_failure_details(
-                format_args!("FSR reap: sent 7, observed {}", u64::MAX), status, code, |runs| {
-                    assert!(runs.is_empty());
-                    "; page fault; breadcrumbs".into()
-                },
+            let failure = generic_failure_details(
+                format_args!("FSR reap: sent 7, observed {}", u64::MAX), status, code,
             );
-            assert!(removed);
-            assert_eq!(text, format!(
-                "FSR reap: sent 7, observed {}; device removed: {}; page fault; breadcrumbs",
+            assert!(failure.runs.unwrap().is_empty());
+            assert_eq!(failure.text, format!(
+                "FSR reap: sent 7, observed {}; device removed: {}",
                 u64::MAX, Error::from_hresult(expected)
             ));
         }
     }
 
     #[test]
-    fn dred_collection_skips_recursive_concurrent_and_later_reports() {
-        let started = AtomicBool::new(false);
-        let duplicate = || dred_once(&started, || panic!("collected twice"));
-        let report = dred_once(&started, || {
-            assert!(duplicate().is_empty());
-            std::thread::scope(|scope| assert!(scope.spawn(duplicate).join().unwrap().is_empty()));
-            "; breadcrumbs".into()
+    fn dred_loser_waits_through_crash_log_write() {
+        let gate = DredGate::new();
+        let written = AtomicBool::new(false);
+        let (started, entering) = mpsc::sync_channel(0);
+        let (exit, exiting) = mpsc::channel();
+        std::thread::scope(|scope| {
+            gate.report(DRED_WAIT, || "; breadcrumbs".into(), |data| {
+                assert_eq!(data, "; breadcrumbs");
+                scope.spawn(|| {
+                    started.send(()).unwrap();
+                    gate.report(DRED_WAIT, || panic!("collected twice"), |note| {
+                        exit.send((written.load(Ordering::Relaxed), note)).unwrap();
+                    });
+                });
+                entering.recv().unwrap();
+                // The DRED walk is over, but the crash callback is still writing.
+                assert_eq!(exiting.recv_timeout(Duration::from_millis(50)), Err(mpsc::RecvTimeoutError::Timeout));
+                written.store(true, Ordering::Relaxed);
+            });
+            let (logged, note) = exiting.recv_timeout(DRED_WAIT).unwrap();
+            assert!(logged);
+            assert!(note.contains("another thread"));
         });
-        assert_eq!(report, "; breadcrumbs");
-        assert!(duplicate().is_empty());
+    }
+
+    #[test]
+    fn dred_loser_can_exit_while_the_driver_is_stalled() {
+        let gate = DredGate::new();
+        let (exit, exiting) = mpsc::channel();
+        std::thread::scope(|scope| {
+            gate.report(DRED_WAIT, || {
+                scope.spawn(|| {
+                    let timeout = Duration::from_millis(50);
+                    let start = Instant::now();
+                    gate.report(timeout, || panic!("collected twice"), |note| {
+                        assert!(start.elapsed() >= timeout);
+                        exit.send(note).unwrap();
+                    });
+                });
+                // Model a driver call waiting for a lock held by the loser.
+                assert!(exiting.recv_timeout(Duration::from_secs(2)).unwrap().contains("timed out"));
+                "; breadcrumbs".into()
+            }, |_| {});
+        });
+    }
+
+    #[test]
+    fn dred_recursive_report_never_waits_on_itself() {
+        let gate = DredGate::new();
+        gate.report(DRED_WAIT, || {
+            let start = Instant::now();
+            let note = gate.report(DRED_WAIT, || panic!("collected twice"), |note| note);
+            assert!(note.contains("this thread"));
+            assert!(start.elapsed() < DRED_WAIT);
+            "; breadcrumbs".into()
+        }, |_| {});
+    }
+
+    #[test]
+    fn dred_unwind_releases_other_reporters() {
+        let gate = DredGate::new();
+        let result = std::panic::catch_unwind(|| {
+            gate.report(DRED_WAIT, String::new, |_| panic!("crash logger failed"));
+        });
+        assert!(result.is_err());
+        std::thread::scope(|scope| {
+            let note = scope.spawn(|| gate.report(Duration::ZERO, || panic!("collected twice"), |note| note));
+            assert!(note.join().unwrap().contains("another thread"));
+        });
     }
 
     #[test]
