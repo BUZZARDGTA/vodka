@@ -417,8 +417,24 @@ pub(crate) fn separate_source(source: &Path, data_dir: &Path) -> Result<PathBuf>
 
 #[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
 struct FileRevision {
-    modified: SystemTime,
+    secs: i64,
+    nanos: u32,
     size: u64,
+}
+
+impl FileRevision {
+    fn new(modified: SystemTime, size: u64) -> Self {
+        // Normalize negative fractions too, so nanos is always in 0..1_000_000_000.
+        let total = match modified.duration_since(SystemTime::UNIX_EPOCH) {
+            Ok(elapsed) => elapsed.as_nanos() as i128,
+            Err(before) => -(before.duration().as_nanos() as i128),
+        };
+        Self {
+            secs: total.div_euclid(1_000_000_000) as i64,
+            nanos: total.rem_euclid(1_000_000_000) as u32,
+            size,
+        }
+    }
 }
 
 #[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -440,13 +456,7 @@ fn revisions(inventory: &Inventory) -> Result<Vec<SlotRevision>> {
             let metadata = entry.metadata()?;
             if metadata.is_file() && !linked(&metadata) {
                 let name = entry.path().strip_prefix(&storage.root)?.to_owned();
-                files.insert(
-                    name,
-                    FileRevision {
-                        modified: metadata.modified()?,
-                        size: metadata.len(),
-                    },
-                );
+                files.insert(name, FileRevision::new(metadata.modified()?, metadata.len()));
             }
         }
         revisions.push(SlotRevision {
@@ -678,6 +688,15 @@ mod tests {
             write(&dir.join(i.to_string()), blob.as_bytes());
         }
         dir
+    }
+
+    #[test]
+    fn pre_epoch_file_revisions_round_trip_through_json() {
+        let modified = SystemTime::UNIX_EPOCH - std::time::Duration::new(1, 250_000_000);
+        let revision = FileRevision::new(modified, 123);
+        assert_eq!((revision.secs, revision.nanos), (-2, 750_000_000));
+        let json = serde_json::to_string(&revision).unwrap();
+        assert_eq!(serde_json::from_str::<FileRevision>(&json).unwrap(), revision);
     }
 
     #[test]

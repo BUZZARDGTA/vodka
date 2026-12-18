@@ -162,7 +162,8 @@ export function createRuntimeAuto() {
       if (warning && state.notice === warning && !candidates(state, selectedRuntimes().pending).length) setNotice()
     } catch (error) {
       if (canceled || selection !== signature()) return
-      if (typeof error === 'object' && error && 'kind' in error && error.kind === 'busy') {
+      if (typeof error === 'object' && error && 'kind' in error &&
+          (error.kind === 'busy' || error.kind === 'cancelled')) {
         if (state.process?.active) deferred = true
         else retryWhenIdle()
         return

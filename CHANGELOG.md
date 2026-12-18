@@ -5,10 +5,12 @@
 **Upgrade from v0.7.7.** Keep your shader cache. Across all 25,904 verified programs, only 190 NVIDIA shader outputs (99.3% unchanged) and 9 AMD shader outputs (99.97% unchanged) differ from v0.7.7, so compatible cached translations and driver pipelines stay reusable. Allow a brief first-launch pass to prepare the changed shaders.
 
 ### Launcher and controls
-- On **Play**, choose a **Console profile** (Series S, Series X or PS5 Pro) independently of the **Graphics preset** (Max FPS, Performance, Balanced or Quality). **Undo** reverts the last change during the current session. Simplify the wording across all 13 locales.
+- The redesigned single-window launcher opens with H5 branding and the Dawn startup splash. Find resolution and HDR in **Settings → Display** and game, save and cache paths in **Settings → Launcher → Folders**. Simplify the wording across all 13 locales.
+- In **Settings → Graphics**, choose **Console quality** (Series S, Series X or PS5 Pro) independently of the **Quality preset** (Max FPS, Performance, Balanced or Quality). **Undo** restores only the settings affected by the last console profile or preset change in the current session.
+- Automatically install missing runtimes recommended for your GPU. Review optional downloads and repair existing files under **System → Runtimes**.
 - On Windows, **Auto** resolution accounts for the primary monitor and console profile. When reducing draw distance, keep object LOD at or above 0.5 unless the game already uses a lower value. Add a **120 FPS** cap.
 - Pass `--console` to offline shader preparation so Series S prepares the same pipelines it uses in game. Clear stale frame generation overrides on Linux. At startup, rotate `launcher.log` to `launcher.log.1` when it exceeds 5 MiB.
-- Add Windows PC Setup checks for DXR and the page file, with an undoable NVAPI repair. Fix a false shader warning ([#3733](https://github.com/skuza-oss/vodka/issues/3733)) and show the exact `shader-replace` folder next to the selected executable when files are missing (@HombaGay420 [#3806](https://github.com/skuza-oss/vodka/pull/3806)).
+- Add Windows checks for DXR and the page file under **System → Health → PC recommendations**, with an undoable NVAPI repair. Fix a false shader warning ([#3733](https://github.com/skuza-oss/vodka/issues/3733)) and show the exact `shader-replace` folder next to the selected executable when files are missing (@HombaGay420 [#3806](https://github.com/skuza-oss/vodka/pull/3806)).
 - Accept verified mirror redirects to `lucia.st` ([#2490](https://github.com/skuza-oss/vodka/issues/2490)) and prerelease tags. Handle UTF-8 byte order marks in launcher files.
 - Map the exact center value of 128 to zero on both DualSense and DualShock 4 sticks over USB and Bluetooth.
 

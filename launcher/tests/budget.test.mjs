@@ -75,6 +75,25 @@ test('trim and undo contain only affected controls and skip inactive features an
   assert.ok(!disabled.segments.some(s => s.id === 'frame_warp'))
 })
 
+test('Radeon estimates imported DLSS multi-frame settings as FSR 2x and preserves the observation signature', () => {
+  const cfg = config()
+  for (const [gpu, arch, gb] of [['RX 6600', 'rdna2', 8], ['RX 9070 XT', 'rdna4', 16]]) {
+    const hw = { gpu, arch, vendorId: 0x1002, vramBytes: gb * 2 ** 30, driverVersion: '1.0' }
+    const fsr = evaluateConfigFit(hw, cfg, { frame_generator: 'fsr', frame_generation: '2x' })
+    for (const multiplier of ['3x', '4x']) {
+      const saved = Object.freeze({ frame_generator: 'dlss', frame_generation: multiplier })
+      const fields = JSON.parse(fitSignature(hw, cfg, saved)).at(-1)
+      assert.equal(fields.frameGenerator, 'dlss')
+      assert.equal(fields.frameGeneration, multiplier)
+      const observed = { ...fields, schema: 1, gpu, driverVersion: hw.driverVersion, windows: 3 }
+      const fit = evaluateConfigFit(hw, cfg, saved, observed)
+      assert.equal(fit.observed, observed)
+      assert.equal(fit.estimated_gb, fsr.estimated_gb)
+      assert.deepEqual(fit.segments, fsr.segments)
+    }
+  }
+})
+
 test('the pool split, override rounding and render scales use integer MiB', () => {
   const card = { ...ampere, vramBytes: 12 * 2 ** 30 }
   const cost = (options, settings) => evaluateConfigFit(card, config(options), settings).estimated_gb * 1024

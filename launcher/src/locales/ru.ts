@@ -256,7 +256,7 @@ export default {
   "{0} experimental overrides active": "Активных экспериментальных переопределений: {0}",
   "All graphics settings": "Все настройки графики",
   "Creates a shortcut that launches straight into the game.": "Создаёт ярлык для запуска сразу в игру.",
-  "With MFG Unlocker, openNR (DLSS 5) pauses automatically to prevent a known GPU hang. On RTX 40, use native 2×. On RTX 20/30, use DLSS INT8 or FSR Frame Generation.": "При использовании MFG Unlocker работа openNR (DLSS 5) автоматически приостанавливается во избежание известного зависания видеокарты. На RTX 40 используйте штатный режим 2×, а на RTX 20/30 — DLSS INT8 или генерацию кадров FSR.",
+  "With MFG Unlocker, openNR (DLSS 5) pauses automatically to prevent a known GPU hang. On RTX 40, use native 2×. On RTX 20/30, use DLSS INT8 or FSR Frame Generation.": "При использовании MFG Unlocker работа openNR (DLSS 5) автоматически приостанавливается во избежание известного зависания видеокарты. На RTX 40 используйте штатный режим 2×. На RTX 20/30 выберите DLSS INT8 или генерацию кадров FSR.",
   "Object distance is pinned in Experimental.": "Дальность отрисовки объектов закреплена в разделе «Экспериментально».",
   "SDL mode disables adaptive triggers and light bar. USB haptics still work.": "Режим SDL отключает адаптивные курки и подсветку. Тактильная отдача по USB сохраняется.",
   "Locks settings at launch. Choose Inherit to use in-game choices.": "Фиксирует настройки при запуске. Выберите «Наследовать», чтобы использовать настройки из игры.",

@@ -514,9 +514,6 @@ fn runtime_operation(
 ) -> Result<Vec<runtimes::Status>> {
     // Background transfers only need the installation lock. Reserving all
     // launcher operations over network I/O would block profiles and saves.
-    // Declare `_auto_guard` before `_installation` so LIFO drop releases the
-    // install-folder lock before notifying waiters in `guarded_start`.
-    let _auto_guard = automatic.then(|| AutoRuntimeGuard::enter(&state.auto_runtime));
     let _operation = if automatic {
         None
     } else {
@@ -560,6 +557,7 @@ fn cancel_runtime_batch(state: State<'_, Launcher>, batch: u64) {
 #[serde(tag = "kind", rename_all = "camelCase")]
 enum RuntimeFailure {
     Busy,
+    Cancelled,
     // Preserve localized string errors for explicit repairs and download failures.
     #[serde(untagged)]
     Message(String),
@@ -568,13 +566,15 @@ enum RuntimeFailure {
 fn runtime_failure(error: anyhow::Error, automatic: bool) -> RuntimeFailure {
     if automatic && error.is::<instance::InstallBusy>() {
         RuntimeFailure::Busy
+    } else if automatic && error.is::<runtimes::InstallCancelled>() {
+        RuntimeFailure::Cancelled
     } else {
         RuntimeFailure::Message(format!("{error:#}"))
     }
 }
 
 #[test]
-fn only_automatic_contention_is_a_retryable_runtime_failure() {
+fn runtime_contention_is_retryable_only_for_automatic_installs() {
     let dir = tempfile::tempdir().unwrap();
     let _held = instance::lock_install(dir.path()).unwrap();
     let error = || instance::lock_install(dir.path()).unwrap_err();
@@ -586,6 +586,24 @@ fn only_automatic_contention_is_a_retryable_runtime_failure() {
     assert!(matches!(permanent, RuntimeFailure::Message(_)));
 }
 
+fn claim_runtime_batch(
+    state: &Launcher,
+    automatic: bool,
+    batch: Option<u64>,
+) -> Result<(runtimes::InstallBatch, Option<AutoRuntimeGuard>), RuntimeFailure> {
+    if !automatic && batch.is_none() {
+        return Ok((runtimes::InstallBatch::new(false), None));
+    }
+    let current = state.runtime_batch.lock().unwrap();
+    let lease = current.1.as_ref()
+        .filter(|lease| Some(current.0) == batch && lease.automatic == automatic)
+        .ok_or_else(|| runtime_failure(runtimes::InstallCancelled.into(), automatic))?;
+    // Register before releasing runtime_batch so quick-play cannot cancel
+    // this lease and observe zero active installs between the two steps.
+    let guard = automatic.then(|| AutoRuntimeGuard::enter(&state.auto_runtime));
+    Ok((lease.clone(), guard))
+}
+
 #[test]
 fn cancel_and_wait_automatic_runtimes_cancels_auto_batch_and_waits_for_release() {
     let state = Launcher::new(PathBuf::from("."));
@@ -593,7 +611,8 @@ fn cancel_and_wait_automatic_runtimes_cancels_auto_batch_and_waits_for_release()
     let auto_clone = auto_batch.clone();
     state.runtime_batch.lock().unwrap().1 = Some(auto_batch);
 
-    let guard = AutoRuntimeGuard::enter(&state.auto_runtime);
+    let (lease, guard) = claim_runtime_batch(&state, true, Some(0)).unwrap();
+    assert_eq!(*state.auto_runtime.0.lock().unwrap(), 1);
     let waiter = std::thread::spawn(move || {
         std::thread::sleep(Duration::from_millis(25));
         drop(guard);
@@ -601,6 +620,10 @@ fn cancel_and_wait_automatic_runtimes_cancels_auto_batch_and_waits_for_release()
     assert!(cancel_and_wait_automatic_runtimes(&state, Duration::from_secs(2)).is_ok());
     waiter.join().unwrap();
     assert!(auto_clone.remaining().is_err(), "automatic batch should be canceled");
+    let cancelled = runtime_failure(lease.remaining().unwrap_err(), true);
+    assert_eq!(serde_json::to_value(cancelled).unwrap(), serde_json::json!({"kind":"cancelled"}));
+    assert!(matches!(claim_runtime_batch(&state, true, Some(0)), Err(RuntimeFailure::Cancelled)));
+    assert!(matches!(claim_runtime_batch(&state, false, Some(0)), Err(RuntimeFailure::Message(_))));
 
     // Manual batches are not canceled by automatic quick-play cleanup.
     let manual_batch = runtimes::InstallBatch::new(false);
@@ -627,15 +650,8 @@ async fn install_runtimes(
     let state = state.inner().clone();
     async_runtime::spawn_blocking(move || {
         let automatic = automatic.unwrap_or(false);
-        let lease = if automatic || batch.is_some() {
-            let current = state.runtime_batch.lock().unwrap();
-            current.1.as_ref()
-                .filter(|lease| Some(current.0) == batch && lease.automatic == automatic)
-                .cloned()
-                .ok_or_else(|| RuntimeFailure::Message("Runtime installation canceled".into()))?
-        } else {
-            runtimes::InstallBatch::new(false)
-        };
+        // Keep the guard until runtime_operation has released the installation lock.
+        let (lease, _auto_guard) = claim_runtime_batch(&state, automatic, batch)?;
         runtime_operation(&state, &larp_exe, automatic, |root| {
             platform::validate_runtime(&larp_exe)?;
             runtimes::install(&app, root, id.as_deref(), &lease)

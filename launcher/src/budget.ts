@@ -121,8 +121,11 @@ function measure(hw: Hardware | undefined, launch: LaunchOptions, values: Values
     add('neural_rendering', 'Neural rendering',
       m.neural_base + round(m.neural_rate * (out / (m.output_pixels / 1e6)) * nr * nr), 'experimental')
   }
-  const fg = enabled ? m.fg[['2x', '3x', '4x'].indexOf(s.frameGeneration)] : 0
-  const alternate = ['fsr', 'xess'].includes(s.frameGenerator)
+  // An imported DLSS preference falls back to FSR without changing the saved signature.
+  const fallback = !nvidia && s.frameGenerator === 'dlss'
+  const multiplier = fallback && ['3x', '4x'].includes(s.frameGeneration) ? '2x' : s.frameGeneration
+  const fg = enabled ? m.fg[['2x', '3x', '4x'].indexOf(multiplier)] : 0
+  const alternate = fallback || ['fsr', 'xess'].includes(s.frameGenerator)
   if (fg) add('frame_generation', 'Frame generation', fg + (alternate ? m.alternate_generator : 0) + extra, 'feature')
   if (nvidia && enabled && s.frameWarp === 'on' && (!fg || !alternate)) {
     add('frame_warp', 'Reflex 2 Frame Warp',

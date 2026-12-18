@@ -396,6 +396,25 @@ test('busy installs stay automatic and retry after contention clears without war
   assert.deepEqual(s.ids('change'), [])
 })
 
+test('external Play cancellation silently defers automatic packages until the game exits', async () => {
+  const s = fixture()
+  s.download = () => {
+    s.process = { active: true, kind: 'play' }
+    throw { kind: 'cancelled' }
+  }
+  await s.start()
+  assert.deepEqual(s.calls, ['streamline'])
+  assert.equal(s.runtimeAuto.manages('streamline'), true)
+  assert.deepEqual(s.warnings, [])
+  s.process.active = false
+  s.download = undefined
+  s.runtimeAuto.settled()
+  await tick()
+  assert.deepEqual(s.calls, ['streamline', 'streamline'])
+  assert.notEqual(s.batches[0], s.batches[1])
+  assert.deepEqual(s.ids('change'), [])
+})
+
 test('an automatic batch exposes the queued selection until the download finishes', async () => {
   const s = fixture(['dlss', 'streamline', 'dlss-nr'])
   let release

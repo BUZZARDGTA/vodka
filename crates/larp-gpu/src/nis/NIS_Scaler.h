@@ -105,7 +105,7 @@
 //
 // Default NVSharpen shader constants:
 // [NIS_BLOCK_WIDTH, NIS_BLOCK_HEIGHT, NIS_THREAD_GROUP_SIZE] = [32, 32, 256]
-// 
+//
 // NIS_UNROLL: default [unroll]
 // NIS_UNROLL_INNER: default NIS_UNROLL, define in case of a compiler error for inner nested loops
 //---------------------------------------------------------------------------------

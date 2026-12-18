@@ -180,8 +180,28 @@ impl Model {
         let tier = usize::from(budget >= self.split);
         let x = s.console == "series-x";
         let enabled = s.upscaler != "off";
+        let dlss = nvidia && matches!(s.upscaler.as_str(), "default" | "dlss");
+        // Match dlss::native_allowed and the launcher's allowsNative without
+        // changing the saved settings used to identify observations.
+        let native_allowed = s.console != "series-s"
+            || (dlss
+                && matches!(
+                    s.resolution.as_str(),
+                    "1280x720"
+                        | "1280x800"
+                        | "1664x936"
+                        | "1680x1050"
+                        | "1920x1080"
+                        | "1920x1200"
+                        | "2560x1440"
+                ));
         let scale = if enabled {
-            self.scales.get(&s.upscaler_mode).copied()
+            let mode = if s.upscaler_mode == "native" && !native_allowed {
+                "quality"
+            } else {
+                &s.upscaler_mode
+            };
+            self.scales.get(mode).copied()
         } else {
             s.scaling_mode.split_once('/').and_then(|(a, b)| {
                 let a = a.parse::<f64>().ok()?;
@@ -245,10 +265,7 @@ impl Model {
             ..Costs::default()
         };
         let extra = (delta * self.feature_rate).round().max(0.0) as i64;
-        if nvidia
-            && matches!(s.upscaler.as_str(), "default" | "dlss")
-            && s.ray_reconstruction == "on"
-        {
+        if dlss && s.ray_reconstruction == "on" {
             c.rr = self.rr[tier] + extra
                 - if s.dlss_int8 != "off" {
                     self.int8_discount
@@ -266,13 +283,15 @@ impl Model {
             c.neural = self.neural_base
                 + (self.neural_rate * (out / (self.output_pixels / 1e6)) * nr * nr).round() as i64;
         }
-        let alternate = matches!(s.frame_generator.as_str(), "fsr" | "xess");
+        // An imported DLSS preference resolves to Auto (FSR) at most 2x.
+        let imported_dlss = !nvidia && s.frame_generator == "dlss";
+        let alternate = imported_dlss || matches!(s.frame_generator.as_str(), "fsr" | "xess");
         if enabled
             && let Some(i) = ["2x", "3x", "4x"]
                 .iter()
                 .position(|&mode| mode == s.frame_generation)
         {
-            c.fg = self.fg[i]
+            c.fg = self.fg[if imported_dlss { 0 } else { i }]
                 + extra
                 + if alternate {
                     self.alternate_generator
@@ -289,5 +308,62 @@ impl Model {
             c.warp += (delta * self.warp_rate).round().max(0.0) as i64;
         }
         c
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn series_s_native_uses_quality_unless_dlaa_is_available() {
+        for (console, upscaler, resolution, nvidia, native) in [
+            ("series-s", "fsr", "1920x1080", false, false),
+            ("series-s", "fsr", "1920x1080", true, false),
+            ("series-s", "default", "1920x1080", false, false),
+            ("series-s", "default", "1920x1080", true, true),
+            ("series-s", "dlss", "2560x1440", true, true),
+            ("series-s", "dlss", "3840x2160", true, false),
+            ("series-x", "fsr", "1920x1080", false, true),
+        ] {
+            let settings = Settings {
+                console: console.into(),
+                upscaler: upscaler.into(),
+                upscaler_mode: "native".into(),
+                resolution: resolution.into(),
+                ..Settings::default()
+            };
+            let quality = Settings {
+                upscaler_mode: "quality".into(),
+                ..settings.clone()
+            };
+            let cost = |s| model().costs(s, 8192, nvidia, !nvidia).internal;
+            if native {
+                assert!(cost(&settings) > cost(&quality), "{settings:?}");
+            } else {
+                assert_eq!(cost(&settings), cost(&quality), "{settings:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn imported_dlss_frame_generation_costs_fsr_2x_on_amd() {
+        let settings = Settings {
+            upscaler: "fsr".into(),
+            resolution: "1920x1080".into(),
+            frame_generator: "dlss".into(),
+            frame_generation: "4x".into(),
+            ..Settings::default()
+        };
+        let fsr = Settings {
+            frame_generator: "fsr".into(),
+            frame_generation: "2x".into(),
+            ..settings.clone()
+        };
+        let m = model();
+        let cost = m.costs(&settings, 8192, false, true).fg;
+        assert_eq!(cost, m.costs(&fsr, 8192, false, true).fg);
+        assert_eq!(cost, m.fg[0] + m.alternate_generator);
+        assert_eq!(m.costs(&settings, 8192, true, false).fg, m.fg[2]);
     }
 }

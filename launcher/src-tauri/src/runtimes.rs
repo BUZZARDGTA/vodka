@@ -547,6 +547,17 @@ fn transfer_problem(error: &(dyn std::error::Error + 'static)) -> String {
     if connection { "Connection failed." } else { "Network request failed." }.into()
 }
 
+#[derive(Debug)]
+pub(crate) struct InstallCancelled;
+
+impl std::fmt::Display for InstallCancelled {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Runtime installation canceled")
+    }
+}
+
+impl std::error::Error for InstallCancelled {}
+
 // One lease spans the webview's per-package IPC calls, including verification
 // between downloads. A new batch invalidates any outstanding older lease.
 #[derive(Clone)]
@@ -570,7 +581,7 @@ impl InstallBatch {
     }
 
     pub(crate) fn remaining(&self) -> Result<Duration> {
-        ensure!(!self.cancel.is_cancelled(), "Runtime installation canceled");
+        ensure!(!self.cancel.is_cancelled(), InstallCancelled);
         let left = self.deadline.saturating_duration_since(Instant::now());
         ensure!(!left.is_zero(), "Connection timed out.");
         Ok(left)
@@ -618,7 +629,7 @@ fn download(
         Ok(file)
     };
     tauri::async_runtime::block_on(batch.cancel.run_until_cancelled(transfer))
-        .context("Runtime installation canceled")?
+        .context(InstallCancelled)?
 }
 
 fn stage(mut source: impl Read, parent: &Path, member: &Member) -> Result<NamedTempFile> {
@@ -723,6 +734,12 @@ fn install_member(
         backup,
     });
     Ok(())
+}
+
+fn guarded_commit(dir: &Path, staged: Staged<'_>, batch: Option<&InstallBatch>) -> Result<()> {
+    // Block shutdown only while replacing files and restoring or retiring backups.
+    let _transaction = crate::updater::begin_file_transaction()?;
+    commit(dir, staged, batch)
 }
 
 fn commit(dir: &Path, staged: Staged<'_>, batch: Option<&InstallBatch>) -> Result<()> {
@@ -866,7 +883,7 @@ fn install_one(
         }
     };
     progress(app, package, "Installing verified files", 0, None);
-    commit(&dir, staged, Some(batch))
+    guarded_commit(&dir, staged, Some(batch))
 }
 
 fn bulk_packages() -> impl Iterator<Item = &'static Package> {
@@ -905,6 +922,9 @@ pub fn install(app: &AppHandle, root: &Path, id: Option<&str>, batch: &InstallBa
         if current.status.needs_bulk_install()
             && let Err(error) = install_one(app, &client, root, package, &current, batch)
         {
+            if error.is::<InstallCancelled>() {
+                return Err(error);
+            }
             errors.push(format!("{}: {error:#}", package.title));
         }
     }
@@ -946,7 +966,7 @@ pub fn import(app: &AppHandle, root: &Path, id: &str, files: &[PathBuf]) -> Resu
             );
         }
     }
-    commit(&dir, staged, None)
+    guarded_commit(&dir, staged, None)
 }
 
 #[cfg(test)]
@@ -960,6 +980,20 @@ mod tests {
         Member::new("player.dll", "custom", "unmatched"),
         Member::new("missing.dll", "stock", "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"),
     ];
+
+    #[test]
+    fn transaction_contention_rejects_downloads_and_imports_before_replacement() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path();
+        let _held = crate::updater::begin_file_transaction().unwrap();
+        for batch in [Some(InstallBatch::new(true)), Some(InstallBatch::new(false)), None] {
+            let member = &TEST_MEMBERS[1];
+            let file = stage(&b"abc"[..], dir, member).unwrap();
+            let error = guarded_commit(dir, vec![(member, file)], batch.as_ref()).unwrap_err();
+            assert!(error.to_string().contains("in progress"));
+            assert_eq!(fs::read_dir(dir).unwrap().count(), 0);
+        }
+    }
 
     #[test]
     fn mixed_package_only_stages_missing_members_automatically() {
@@ -1113,7 +1147,9 @@ mod tests {
         let client = Client::builder().no_proxy().build().unwrap();
         let result = download(|_, _, _| batch.cancel(), &client, lookup("sdl").unwrap(),
             temp.path(), &url, "fixture", &batch);
-        assert!(result.unwrap_err().to_string().contains("canceled"));
+        let error = result.unwrap_err();
+        assert!(error.is::<InstallCancelled>());
+        assert!(error.to_string().contains("canceled"));
         server.join().unwrap();
         assert_eq!(fs::read_dir(temp.path()).unwrap().count(), 0);
     }
