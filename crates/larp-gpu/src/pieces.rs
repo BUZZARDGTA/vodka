@@ -741,13 +741,17 @@ fn upload(len: u64) -> Option<Cut> {
 
 /// Remove a possibly interior range, retaining both free remainders.
 fn take_range(free: &mut BTreeMap<u32, u32>, at: u32, n: u32) {
-    let (&start, &len) = free.range(..=at).next_back().expect("placement in a free run");
-    let end = start + len;
+    // First-fit takes the head of a run. Only an interior placement
+    // needs a predecessor search and leaves a prefix behind.
+    let end = if let Some(len) = free.remove(&at) {
+        at + len
+    } else {
+        let (&start, len) = free.range_mut(..at).next_back().expect("placement in a free run");
+        let end = start + *len;
+        *len = at - start;
+        end
+    };
     debug_assert!(at + n <= end);
-    free.remove(&start);
-    if at > start {
-        free.insert(start, at - start);
-    }
     if at + n < end {
         free.insert(at + n, end - (at + n));
     }
@@ -863,19 +867,18 @@ fn pick_place<'a>(
 }
 
 /// Units `[first, first + n)` free again, joined with their neighbours.
-fn give(free: &mut BTreeMap<u32, u32>, mut first: u32, mut n: u32) {
-    if let Some((&a, &len)) = free.range(..first).next_back()
-        && a + len == first
+fn give(free: &mut BTreeMap<u32, u32>, first: u32, mut n: u32) {
+    // Remove the right neighbour once, then extend the left one in place.
+    if let Some(right) = free.remove(&(first + n)) {
+        n += right;
+    }
+    if let Some((&left, width)) = free.range_mut(..first).next_back()
+        && left + *width == first
     {
-        free.remove(&a);
-        first = a;
-        n += len;
+        *width += n;
+    } else {
+        free.insert(first, n);
     }
-    if let Some(&len) = free.get(&(first + n)) {
-        free.remove(&(first + n));
-        n += len;
-    }
-    free.insert(first, n);
 }
 
 static SAID_SLOTS: std::sync::Once = std::sync::Once::new();
@@ -1513,6 +1516,20 @@ mod tests {
         // One unit later would touch three chunks with the same two new maps.
         s.take(start, 1);
         assert_eq!(pick(&s, n, 100), Some(u));
+    }
+
+    #[test]
+    fn run_edges_and_bridges_preserve_free_units() {
+        let mut free = BTreeMap::from([(2, 8), (14, 4)]);
+        take_range(&mut free, 2, 3);
+        assert_eq!(free, BTreeMap::from([(5, 5), (14, 4)]));
+        take_range(&mut free, 14, 4);
+        take_range(&mut free, 8, 2);
+        assert_eq!(free, BTreeMap::from([(5, 3)]));
+        give(&mut free, 2, 3);
+        give(&mut free, 14, 4);
+        give(&mut free, 8, 6);
+        assert_eq!(free, BTreeMap::from([(2, 16)]));
     }
 
     #[test]

@@ -1235,20 +1235,9 @@ pub fn destination(at: usize, len: usize) -> Destination {
     if BUFFERS.load(Relaxed) == 0 {
         return Destination::Title;
     }
-    let end = at.saturating_add(len);
-    let found = with_mips_read(|m| {
-        let Some(m) = m else {
-            return Some(Destination::Title);
-        };
-        let before = m.buffers.range(..=at).next_back().filter(|&(&a, b)| a + b.memory.len > at);
-        let after = m.buffers.range(at..end).next().filter(|&(&a, _)| a > at);
-        match (before, after) {
-            (Some((&a, b)), None) if end <= a + b.memory.len => {
-                Some(Destination::Buffer(Hold { memory: b.memory.clone(), from: at - a, len }))
-            }
-            (None, None) => Some(Destination::Title),
-            _ => None,
-        }
+    let found = with_mips_read(|m| match m {
+        Some(m) => destination_in(&m.buffers, at, len),
+        None => Some(Destination::Title),
     });
     found.unwrap_or_else(|| {
         premise(OUTSIDE, || format!("a read into {at:#x}+{len:#x} runs past a mip handle's buffer"));
@@ -1256,10 +1245,77 @@ pub fn destination(at: usize, len: usize) -> Destination {
     })
 }
 
+// Live allocations are disjoint. The last one starting within or before
+// the request either contains it, crosses it, or ends before it. A zero
+// length request still asks which allocation holds its starting address.
+fn destination_in(buffers: &BTreeMap<usize, Buffer>, at: usize, len: usize) -> Option<Destination> {
+    let end = at.saturating_add(len);
+    let last = end.saturating_sub(1).max(at);
+    let Some((&base, b)) = buffers.range(..=last).next_back() else {
+        return Some(Destination::Title);
+    };
+    if base > at {
+        return None;
+    }
+    let limit = base + b.memory.len;
+    if at >= limit {
+        return Some(Destination::Title);
+    }
+    (end <= limit).then(|| Destination::Buffer(Hold { memory: b.memory.clone(), from: at - base, len }))
+}
+
+#[test]
+fn destination_checks_both_edges_and_holds_only_the_containing_allocation() {
+    let buffer = || Buffer {
+        handle: 0, change: None, offset: 0, memory: Memory::zeroed(32),
+        landed: BTreeMap::new(), covered: 0, failed: false, check: None,
+    };
+    let buffers = BTreeMap::from([(32, buffer()), (96, buffer())]);
+    for (at, len) in [(0, 32), (64, 32), (128, 1), (usize::MAX, 4)] {
+        assert!(matches!(destination_in(&buffers, at, len), Some(Destination::Title)));
+    }
+    for (at, len) in [(31, 2), (63, 2), (32, 65), (0, 128), (95, 1 + 32)] {
+        assert!(destination_in(&buffers, at, len).is_none());
+    }
+    for (at, len) in [(96, 32), (105, 0), (127, 1)] {
+        let Some(Destination::Buffer(hold)) = destination_in(&buffers, at, len) else { panic!("expected buffer") };
+        assert!(Arc::ptr_eq(&hold.memory, &buffers[&96].memory));
+        assert_eq!((hold.from, hold.len), (at - 96, len));
+    }
+}
+
+/// An entire read completes the buffer immediately. It needs no range
+/// node, even if an earlier partial read must be reported as an overlap.
+fn cover_read(landed: &mut BTreeMap<usize, usize>, covered: usize, size: usize, from: usize, to: usize) -> (usize, bool) {
+    if from == 0 && to == size {
+        return (size - covered, covered != 0);
+    }
+    cover(landed, from, to)
+}
+
+#[test]
+fn read_coverage_counts_whole_sequential_and_overlapping_requests_once() {
+    let mut ranges = BTreeMap::new();
+    assert_eq!(cover_read(&mut ranges, 0, 256, 0, 256), (256, false));
+    assert!(ranges.is_empty());
+    assert_eq!(cover_read(&mut ranges, 0, 256, 64, 96), (32, false));
+    assert_eq!(cover_read(&mut ranges, 32, 256, 96, 128), (32, false));
+    assert_eq!(ranges, BTreeMap::from([(64, 128)]));
+    assert_eq!(cover_read(&mut ranges, 64, 256, 32, 96), (32, true));
+    assert_eq!(cover_read(&mut ranges, 96, 256, 0, 256), (160, true));
+}
+
 /// Adds `[from, to)` to `landed` (a buffer's pieces landed: disjoint ranges,
 /// start to end), joined with those it meets or touches: the bytes it adds
 /// to those covered, and whether it meets bytes already landed.
 fn cover(landed: &mut BTreeMap<usize, usize>, from: usize, to: usize) -> (usize, bool) {
+    // Sequential requests usually extend the last run in place.
+    if let Some(mut last) = landed.last_entry()
+        && *last.get() == from
+    {
+        *last.get_mut() = to;
+        return (to - from, false);
+    }
     let joined: Vec<(usize, usize)> =
         landed.range(..=to).rev().take_while(|&(_, &end)| end >= from).map(|(&s, &e)| (s, e)).collect();
     let (mut start, mut end, mut before, mut twice) = (from, to, 0, false);
@@ -1299,12 +1355,13 @@ pub fn landed(into: Destination, ok: bool) {
         // byte of it had landed before, all this request's among them.
         let start = hold.memory.at as usize;
         let (from, len) = (hold.from, hold.len);
-        let Some(b) = m.buffers.get_mut(&start) else {
+        let std::collections::btree_map::Entry::Occupied(mut entry) = m.buffers.entry(start) else {
             premise(OUTSIDE, || {
                 format!("a request of {len:#x} bytes at {from:#x} of a buffer at {start:#x} landed after all its bytes had")
             });
             return None;
         };
+        let b = entry.get_mut();
         let size = b.memory.len;
         if from + len > size {
             // (Not by `destination`, which refuses it: its bytes are not
@@ -1315,7 +1372,7 @@ pub fn landed(into: Destination, ok: bool) {
             });
             return None;
         }
-        let (added, twice) = cover(&mut b.landed, from, from + len);
+        let (added, twice) = cover_read(&mut b.landed, b.covered, size, from, from + len);
         b.covered += added;
         b.failed |= !ok;
         if twice {
@@ -1330,7 +1387,7 @@ pub fn landed(into: Destination, ok: bool) {
         if b.covered < size {
             return None;
         }
-        let mut b = m.buffers.remove(&start)?;
+        let mut b = entry.remove();
         BUFFERS.fetch_sub(1, Relaxed);
         let handle = b.handle;
         if b.failed {

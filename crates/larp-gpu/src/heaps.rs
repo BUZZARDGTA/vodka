@@ -242,25 +242,45 @@ impl<H> Heap<H> {
         self.empty_since = None;
     }
 
-    fn give_back(&mut self, mut at: u64, mut len: u64) {
+    fn give_back(&mut self, at: u64, mut len: u64) {
         self.free_bytes += len;
-        if let Some((&before, &n)) = self.free.range(..at).next_back()
-            && before + n == at
+        // Remove the right neighbour once, then extend the left one in place.
+        if let Some(right) = self.free.remove(&(at + len)) {
+            len += right;
+        }
+        if let Some((&left, width)) = self.free.range_mut(..at).next_back()
+            && left + *width == at
         {
-            self.free.remove(&before);
-            at = before;
-            len += n;
+            *width += len;
+        } else {
+            self.free.insert(at, len);
         }
-        if let Some(&n) = self.free.get(&(at + len)) {
-            self.free.remove(&(at + len));
-            len += n;
-        }
-        self.free.insert(at, len);
     }
 
     fn empty(&self) -> bool {
         self.free_bytes == self.size
     }
+}
+
+// Prefer the fullest heap that fits, retaining the first on ties. Once
+// a candidate fits, skip free-list scans that cannot improve on it.
+fn fullest_fit<H>(heaps: &[Option<Heap<H>>], len: u64) -> Option<(usize, u64, u64)> {
+    let mut best = None;
+    let mut least_free = u64::MAX;
+    for (i, heap) in heaps.iter().enumerate() {
+        let Some(h) = heap else { continue };
+        if best.is_some() && h.free_bytes >= least_free {
+            continue;
+        }
+        if let Some((at, n)) = h.first_fit(len) {
+            best = Some((i, at, n));
+            least_free = h.free_bytes;
+            if least_free == len {
+                break;
+            }
+        }
+    }
+    best
 }
 
 #[derive(Default)]
@@ -541,17 +561,7 @@ fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
     // Some(None) is a refusal, not a request for more space.
     let available = || {
         let mut pool = pool(kind);
-        let fullest = pool
-            .heaps
-            .iter()
-            .enumerate()
-            .filter_map(|(i, h)| {
-                let h = h.as_ref()?;
-                let (at, n) = h.first_fit(len)?;
-                Some((h.free_bytes, i, at, n))
-            })
-            .min_by_key(|&(free, ..)| free);
-        if let Some((_, i, at, n)) = fullest
+        if let Some((i, at, n)) = fullest_fit(&pool.heaps, len)
             && let Some(h) = pool.heaps[i].as_mut()
         {
             h.cut(at, n, len);
@@ -775,6 +785,21 @@ mod tests {
     const ALL_KINDS: [Kind; KINDS] = [
         Kind::Card, Kind::Upload, Kind::ReadBack, Kind::Shared, Kind::CardTilesFixed, Kind::CardGeometryTiles,
     ];
+
+    #[test]
+    fn fullest_fit_skips_fragmented_heaps_and_keeps_first_tie() {
+        let heap = |free: &[(u64, u64)]| Some(Heap {
+            heap: (), size: 64, free: free.iter().copied().collect(),
+            free_bytes: free.iter().map(|entry| entry.1).sum(), empty_since: None,
+        });
+        let heaps = [
+            None, heap(&[(0, 48)]), heap(&[(0, 8), (16, 8)]),
+            heap(&[(0, 8), (24, 16)]), heap(&[(0, 24)]), heap(&[(32, 16)]),
+        ];
+        assert_eq!(fullest_fit(&heaps[..5], 16), Some((3, 24, 16)));
+        assert_eq!(fullest_fit(&heaps, 16), Some((5, 32, 16)));
+        assert_eq!(fullest_fit(&heaps, 49), None);
+    }
 
     #[test]
     fn kinds_lock_independently_and_pieces_coalesce_on_return() {
