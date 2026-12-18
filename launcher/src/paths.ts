@@ -5,11 +5,12 @@ import { refreshBindings } from './pages/keybinds'
 import { updateFactsBar } from './pages/play'
 import { refreshSaveSources } from './pages/saves'
 import { drawSettingsTabContent, flushPendingWrites } from './pages/settings'
-import { refreshRuntimes } from './pages/system'
+import { refreshPcChecks, refreshRuntimes } from './pages/system'
 import { refreshSettings, saveConfig } from './persistence'
 import { el, pathIndicator } from './render'
 import { state, type CacheEdit } from './state'
-import { type Paths } from './types'
+import { type Paths, type RuntimeStatus } from './types'
+import { drawCoreMismatch, keepSelectedCore, updateCoreMismatch } from './core-pairing'
 import { views } from './views'
 import { invoke } from '@tauri-apps/api/core'
 import { open } from '@tauri-apps/plugin-dialog'
@@ -195,11 +196,13 @@ async function savePath(key: keyof Paths | 'mfgUnlocker', value: string, edit?: 
     if (reloadBindings) await refreshBindings()
     if (key === 'larpExe') {
       if (state.runtimeAuto?.active) void state.runtimeAuto.stop()
+      if (state.coreMismatch) updateCoreMismatch(null)
       state.packages = []
       state.runtimeAuto?.changed()
       state.runtimesChecked = false
       state.runtimeRequest++
       void refreshRuntimes(state.tab === 'System')
+      void refreshPcChecks(true)
     }
     if (state.tab === 'Settings' && !edit) drawSettingsTabContent()
     await refreshReady()
@@ -235,6 +238,32 @@ async function pickPath(key: keyof Paths | 'mfgUnlocker'): Promise<boolean | und
     return state.pathStates[key].state === 'ok'
   }
   return changePath(key, chosen)
+}
+
+export async function resolveCoreMismatch(action: string): Promise<void> {
+  const pair = state.coreMismatch
+  if (!pair || state.pairingBusy || state.updateInstalling || state.editingProfile || state.pendingPaths?.size) return
+  if (action === 'keep') return keepSelectedCore(pair)
+  state.pairingBusy = true
+  drawCoreMismatch()
+  try {
+    if (action === 'pick') {
+      await pickPath('larpExe')
+    } else if (action === 'switch' && pair.bundled) {
+      // The ZIP may have been moved or replaced while the notice was open.
+      const { mismatch } = await invoke<RuntimeStatus>('runtime_status', { larpExe: pair.selected })
+      if (state.coreMismatch !== pair || state.config.paths.larpExe !== pair.selected) return
+      if (mismatch?.bundled !== pair.bundled || mismatch.selectedBuild !== pair.selectedBuild ||
+          mismatch.launcherBuild !== pair.launcherBuild) {
+        await refreshRuntimes()
+        return
+      }
+      await changePath('larpExe', pair.bundled)
+    }
+  } finally {
+    state.pairingBusy = false
+    drawCoreMismatch()
+  }
 }
 
 export { changePath, pickPath, refreshReady }

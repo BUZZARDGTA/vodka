@@ -32,6 +32,10 @@ pub(super) fn append_action_args(
     }
 }
 
+pub(super) fn rejected_console(lower: &str) -> bool {
+    lower.contains("unexpected argument '--console'")
+}
+
 pub(super) fn unsupported_preparation(lower: &str) -> bool {
     (lower.contains("--prepare-mode") && lower.contains("unexpected argument"))
         || (lower.contains("prepare-shaders")

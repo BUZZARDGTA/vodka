@@ -156,7 +156,7 @@ pub(crate) fn check_shader_replace(config: &Config, root: &Path) -> Check {
             Status::Warn,
             format!(
                 "Incomplete bundled shader pack ({missing} missing) in {}. This is the shader-replace folder next to the selected vodka.exe: \
-                 restore it from the matching VODKA release, or select the vodka.exe of the new release in Game & Paths. Missing files: {names}",
+                 restore it from the matching VODKA release, or select the vodka.exe of the new release in Settings → Launcher → Folders → VODKA core. Missing files: {names}",
                 dir.display()
             ),
         );

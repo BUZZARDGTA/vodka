@@ -491,7 +491,7 @@ pub fn writable_dir(path: &Path) -> Result<PathBuf> {
 pub fn data_dir(path: &Path) -> Result<PathBuf> {
     ensure!(
         !path.as_os_str().is_empty(),
-        "Choose the data directory in Settings → Folders first."
+        "Choose the data directory in Settings → Launcher → Folders first."
     );
     let dir = writable_dir(path)?;
     writable_dir(&dir.join("7952987A"))?;
@@ -507,12 +507,12 @@ pub fn validate_runner_target(path: &Path) -> Result<()> {
 
 fn check_runner_names(path: &Path, resolved: Option<&Path>) -> Result<()> {
     const LAUNCHER: &str =
-        "That is the launcher itself. Check the VODKA core in Settings → Folders.";
+        "That is the launcher itself. Check the VODKA core in Settings → Launcher → Folders.";
     for candidate in std::iter::once(path).chain(resolved) {
         if let Some(name) = candidate.file_name() {
             ensure!(
                 !name.eq_ignore_ascii_case(GAME_EXE),
-                "Check the VODKA core in Settings → Folders."
+                "Check the VODKA core in Settings → Launcher → Folders."
             );
             ensure!(
                 !name.eq_ignore_ascii_case("vodka-launcher.exe")
@@ -543,7 +543,7 @@ pub fn validate_path(key: &str, path: &Path) -> Result<()> {
                     && path
                         .extension()
                         .is_some_and(|ext| ext.eq_ignore_ascii_case("exe")),
-                "Check the VODKA core in Settings → Folders."
+                "Check the VODKA core in Settings → Launcher → Folders."
             );
             validate_runner_target(path)?;
         }
@@ -583,6 +583,17 @@ pub fn validate_path(key: &str, path: &Path) -> Result<()> {
 
 #[cfg(any(windows,test))]
 pub fn migrate_core_exe(paths: &mut Paths, beside: Option<&Path>) -> bool {
+    migrate_core_for_build(paths, beside, env!("VODKA_BUILD_ID"))
+}
+
+#[cfg(any(windows,test))]
+fn migrate_core_for_build(paths: &mut Paths, beside: Option<&Path>, build: &str) -> bool {
+    // A release must not persist an unverified replacement before the UI can
+    // present the choice. Local dev builds have no comparable release stamp.
+    let replacement = |path: &Path| {
+        validate_path("larpExe", path).is_ok()
+            && (build == "dev" || crate::updater::installed_build_id(path).as_deref() == Some(build))
+    };
     let is_legacy_name = paths
         .larp_exe
         .file_name()
@@ -592,7 +603,7 @@ pub fn migrate_core_exe(paths: &mut Paths, beside: Option<&Path>) -> bool {
         && let Some(parent) = paths.larp_exe.parent()
     {
         let sibling = parent.join("vodka.exe");
-        if sibling.is_file() {
+        if replacement(&sibling) {
             paths.larp_exe = sibling;
             return true;
         }
@@ -601,7 +612,7 @@ pub fn migrate_core_exe(paths: &mut Paths, beside: Option<&Path>) -> bool {
         && let Some(dir) = beside
     {
         let beside_vodka = dir.join("vodka.exe");
-        if beside_vodka.is_file() {
+        if replacement(&beside_vodka) {
             paths.larp_exe = beside_vodka;
             return true;
         }
@@ -795,12 +806,31 @@ mod tests {
     }
 
     #[test]
+    fn release_migration_never_persists_an_unverified_replacement() {
+        let dir = tempfile::tempdir().unwrap();
+        let bundled = dir.path().join("vodka.exe");
+        let current = "926b76cb0a93-20261215054955";
+        for name in ["missing.exe", "larp.exe"] {
+            let original = dir.path().join(name);
+            let mut paths = Paths { larp_exe: original.clone(), ..Paths::default() };
+            for bytes in ["unstamped", "MZ\0VODKA-BUILD-ID:88d765f72692-20261211220843;"] {
+                fs::write(&bundled, bytes).unwrap();
+                assert!(!migrate_core_for_build(&mut paths, Some(dir.path()), current));
+                assert_eq!(paths.larp_exe, original);
+            }
+            fs::write(&bundled, format!("MZ\0VODKA-BUILD-ID:{current};")).unwrap();
+            assert!(migrate_core_for_build(&mut paths, Some(dir.path()), current));
+            assert_eq!(paths.larp_exe, bundled);
+        }
+    }
+
+    #[test]
     fn migrates_legacy_larp_exe_to_vodka_exe() {
         let dir = tempfile::tempdir().unwrap();
         let legacy = dir.path().join("larp.exe");
         let vodka = dir.path().join("vodka.exe");
         fs::write(&legacy, b"old").unwrap();
-        fs::write(&vodka, b"new").unwrap();
+        fs::write(&vodka, format!("MZ\0VODKA-BUILD-ID:{};", env!("VODKA_BUILD_ID"))).unwrap();
         let mut paths = Paths {
             larp_exe: legacy,
             ..Paths::default()

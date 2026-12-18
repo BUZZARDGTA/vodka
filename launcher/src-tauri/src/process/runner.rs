@@ -33,7 +33,7 @@ pub(super) fn warn_foreign_shaders(config: &Config, root: &Path, output: &mut Ou
         ""
     };
     output.note(format!(
-        "Warning: found {} foreign file(s) in shader-replace{marker} — foreign shader packs can cause missing pipelines or a black 3D world. Open System → Remove foreign shaders to clean it.",
+        "Warning: found {} foreign file(s) in shader-replace{marker}. Foreign shader packs can cause missing pipelines or a black 3D world. Open System → Health → Remove foreign shaders to clean it.",
         audit.foreign_files.len(),
     ));
 }
@@ -127,6 +127,7 @@ impl Runner {
         config: Config,
         kind: Kind,
         changes: Values,
+        quick_play: bool,
     ) -> Result<()> {
         let operation = self.reserve(kind)?;
         config.validate()?;
@@ -162,6 +163,11 @@ impl Runner {
                 kind.label(),
                 config.paths.larp_exe.display()
             ));
+            if quick_play
+                && let Some(warning) = crate::quick_play::pairing_warning(&config.paths.larp_exe)
+            {
+                output.note(warning);
+            }
             for line in crate::diagnostics::startup_gpu_lines(&hardware) {
                 output.note(line);
             }
@@ -338,17 +344,21 @@ impl Runner {
         report: &RunReport,
         mode: &str,
     ) -> Result<bool> {
-        let fallback = kind == Kind::Shaders
-            && !report.exit.success()
-            && report.unknown_prepare
-            && !self.active.lock().unwrap().cancelled;
-        if fallback {
+        if kind != Kind::Shaders || report.exit.success() || self.active.lock().unwrap().cancelled {
+            return Ok(false);
+        }
+        if report.diagnostics.preparation.console_rejected {
+            anyhow::bail!(
+                "The selected vodka.exe is from an older release that does not support --console. Choose the bundled vodka.exe in Settings → Launcher → Folders → VODKA core."
+            );
+        }
+        if report.unknown_prepare {
             ensure!(
                 mode != "balanced",
                 "Balanced requires a newer VODKA core. Update or choose Fast or Full."
             );
         }
-        Ok(fallback)
+        Ok(report.unknown_prepare)
     }
 
     fn execute(

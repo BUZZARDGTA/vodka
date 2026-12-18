@@ -53,7 +53,7 @@ import {
   isValidHex,
   resolveEffectiveTokens,
 } from './palette'
-import { changePath, pickPath, refreshReady } from './paths'
+import { changePath, pickPath, refreshReady, resolveCoreMismatch } from './paths'
 import { applyConsoleProfile, applyPreset, smartFrameGeneration } from './graphics-presets'
 import { clearTrimUndo } from './vram-fit'
 import { refreshSettings, saveConfig, saveTitleSetting } from './persistence'
@@ -173,6 +173,8 @@ function wireEvents(): void {
       } else if (button.dataset.action) {
         await runAction(button.dataset.action, button)
         if (button.dataset.action.startsWith('setup-') && state.firstRunPending && state.tab === 'Play') renderPane()
+      } else if (button.dataset.core) {
+        await resolveCoreMismatch(button.dataset.core)
       } else if (button.dataset.pick) {
         await pickPath(button.dataset.pick as keyof Paths | 'mfgUnlocker')
       } else if (button.dataset.clearPath) {
@@ -617,7 +619,8 @@ async function main(): Promise<void> {
   void refreshSetup()
 
   const hardware = detectHardware().catch(error => setNotice(error, true))
-  // Runtime selection depends on both settings.ini and the detected adapter.
+  // runtime_status includes the build comparison. Publish the choice before
+  // auto-install can target the old installation (including on a Play request).
   state.runtimeAuto?.start(Promise.all([settings, runtimes, hardware]))
 }
 

@@ -57,7 +57,7 @@ function fixture(missing = ['streamline']) {
         return
       }
       s.calls.push(command === 'install_runtimes' ? args.id : command)
-      if (command === 'runtime_status') return s.packages
+      if (command === 'runtime_status') return { packages: s.packages, mismatch: null }
       if (command === 'install_runtimes') {
         assert.equal(s.runtimeBusy, !args.automatic)
         if (args.automatic) {
@@ -80,6 +80,18 @@ function fixture(missing = ['streamline']) {
   s.ids = trigger => Array.from(s.automaticRuntimeIds(trigger, s, s.selectedRuntimes().pending))
   return s
 }
+
+test('a pending build choice blocks startup and Play installs until the selection is confirmed', async () => {
+  const s = fixture()
+  s.coreMismatch = { launcherBuild: 'current', selectedBuild: 'older' }
+  await s.start()
+  await s.runtimeAuto.beforePlay()
+  assert.deepEqual(s.calls, [])
+  s.coreMismatch = undefined
+  s.runtimeAuto.changed()
+  await s.fire()
+  assert.deepEqual(s.calls, ['streamline'])
+})
 
 test('all triggers use the recommended vendor stack and exclude optional and experimental packages', () => {
   const s = fixture()

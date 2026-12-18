@@ -29,6 +29,20 @@ const read = file => readFileSync(new URL(file, import.meta.url), 'utf8')
 const languages = LAUNCHER_LANGUAGES.map(([code]) => code).filter(code => !['en', 'auto'].includes(code))
 globalThis.document = { documentElement: {} }
 
+test('native shader warnings keep the affected paths and point to the localized controls', async () => {
+  const missing = 'Incomplete bundled shader pack (16 missing) in F:/old (backup)/shader-replace. This is the shader-replace folder next to the selected vodka.exe: restore it from the matching VODKA release, or select the vodka.exe of the new release in Settings → Launcher → Folders → VODKA core. Missing files: test.dxil'
+  const foreign = 'Warning: found 2 foreign file(s) in shader-replace. Foreign shader packs can cause missing pipelines or a black 3D world. Open System → Health → Remove foreign shaders to clean it.'
+  for (const lang of languages) {
+    await setLanguage(lang, null)
+    const message = backendText(missing)
+    for (const detail of ['16', 'F:/old (backup)/shader-replace', 'test.dxil', t('Folders'), t('VODKA core')]) {
+      assert.ok(message.includes(detail), lang + ' ' + detail)
+    }
+    assert.ok(backendText(foreign).includes(t('Health')), lang)
+  }
+  await setLanguage('en', null)
+})
+
 test('Windows display language, regional aliases and manual overrides', async () => {
   for (const [tag, expected] of [
     ['ar-SA', 'ar'], ['es_MX', 'es'], ['pt-PT', 'pt-BR'], ['zh-SG', 'zh-CN'],
@@ -677,7 +691,7 @@ test('startup recovery renders localized notices and opens only the relevant des
       if (id === 'package-agility') return { scrollIntoView: () => calls.push(id) }
       if (id.startsWith('tab-')) return { focus: () => calls.push(id) }
     },
-    async invoke(command) { calls.push(command); return [] },
+    async invoke(command) { calls.push(command); return { packages: [], mismatch: null } },
     async open(options) {
       assert.equal(options.directory, true)
       assert.equal(options.defaultPath, 'F:/old')

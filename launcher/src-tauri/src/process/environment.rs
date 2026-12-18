@@ -255,7 +255,7 @@ fn build_for_adapter(
     let Some(dir) = shader_replace else {
         #[cfg(target_os = "linux")]
         anyhow::bail!(
-            "Missing shader-replace folder. Extract the complete Linux archive or fix Shader Replacements in Settings."
+            "Missing shader-replace folder. Extract the complete Linux archive or fix Settings → Advanced → Overrides → Shader replacements folder."
         );
         #[cfg(windows)]
         anyhow::bail!(
@@ -284,10 +284,10 @@ fn build_for_adapter(
             && paths
                 .bindings
                 .try_exists()
-                .context("Checking the key bindings file (Settings -> Keybinds)")?;
+                .context("Checking the key bindings file (Settings → Launcher → Folders → Key bindings file)")?;
         if saved_bindings {
             config::validate_path("bindings", &paths.bindings)
-                .context("Key bindings file (Settings -> Keybinds)")?;
+                .context("Key bindings file (Settings → Launcher → Folders → Key bindings file)")?;
         }
         let data = config::data_dir(&paths.data_dir)?;
         child.env("LARP_DATA_DIR", data);

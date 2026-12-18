@@ -45,6 +45,9 @@ class LauncherState {
   stopping = false
   editingProfile = false
   runtimeAuto?: ReturnType<typeof import('./runtime-auto').createRuntimeAuto>
+  coreMismatch?: import('./types').CoreMismatch
+  keptCorePair = ''
+  pairingBusy = false
   runtimeBusy = false
   runtimeLoading = false
   runtimeProgress: RuntimeProgress | undefined
@@ -108,6 +111,7 @@ class LauncherState {
   modsBusy = false
   modsRequest = 0
   setupChecks: SetupCheck[] = []
+  recheckCore = false
   setupLoading = false
   setupRevision = 0
   passedChecksOpen = false

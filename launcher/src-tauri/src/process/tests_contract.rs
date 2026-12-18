@@ -372,17 +372,29 @@ fn only_an_unsupported_failed_preparation_can_fall_back_and_never_balanced() {
     use std::os::windows::process::ExitStatusExt;
 
     let runner = Runner::default();
-    let decide = |kind, mode, code, line| {
+    let decide = |kind, mode, code, line: &str| {
+        let mut diagnostics = Diagnostics::default();
+        diagnostics.observe(kind, &Line { source: "stderr", text: String::from(line) }, line);
         let report = RunReport {
             exit: ExitStatus::from_raw(code),
             pid: 0,
             started: 0,
             unknown_prepare: unsupported_preparation(line),
             compatibility_mode: false,
-            diagnostics: Diagnostics::default(),
+            diagnostics,
         };
         runner.should_translate(kind, &report, mode)
     };
+    let console = "error: unexpected argument '--console' found";
+    for mode in ["fast", "balanced", "full"] {
+        let message = decide(Kind::Shaders, mode, 2, console).unwrap_err().to_string();
+        assert!(message.contains("older release") && message.contains("bundled vodka.exe"));
+        assert!(message.contains("Settings → Launcher → Folders → VODKA core"));
+        assert!(decide(Kind::Shaders, mode, 2, &format!("prepare-shaders: {console}")).is_err());
+    }
+    assert!(!decide(Kind::Play, "fast", 2, console).unwrap());
+    assert!(!decide(Kind::Shaders, "fast", 0, console).unwrap());
+    assert!(!decide(Kind::Shaders, "fast", 2, "unexpected argument '--console-mode'").unwrap());
     let unknown = "error: unrecognized subcommand 'prepare-shaders'";
     for mode in ["fast", "full"] {
         assert!(decide(Kind::Shaders, mode, 1, unknown).unwrap());

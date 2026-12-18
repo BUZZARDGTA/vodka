@@ -1357,7 +1357,7 @@ html[dir="rtl"] .console-empty {
   flex-wrap: wrap;
 }
 
-/* Built-in MFG-Unlocker Inline Status Bar */
+/* Frame generation unlocker inline status bar */
 .mfg-inline-bar {
   display: flex;
   align-items: center;

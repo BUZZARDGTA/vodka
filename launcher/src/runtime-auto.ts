@@ -13,7 +13,7 @@ export type RuntimeTrigger = 'startup' | 'change' | 'play'
 // Packages this setup may install automatically, whatever their status.
 function eligible(snapshot: typeof state, packages: Package[]) {
   const { config, boot } = snapshot
-  if (!config.launch.autoRuntimes || !config.paths.larpExe) return []
+  if (snapshot.coreMismatch || !config.launch.autoRuntimes || !config.paths.larpExe) return []
   if (config.linux && (!boot.platform.runtimeDir || boot.platform.core !== config.paths.larpExe)) return []
   // The runner uses the custom FSR directory instead of the bundled copy.
   return packages.filter(pkg => !(pkg.id === 'fsr' && config.linux?.fsr))

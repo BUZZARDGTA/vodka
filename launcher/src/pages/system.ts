@@ -18,7 +18,8 @@ import {
   tx,
 } from '../render'
 import { state } from '../state'
-import { type Package, type SetupCheck, type SetupOutcome, type SetupPreview } from '../types'
+import { updateCoreMismatch } from '../core-pairing'
+import { type Package, type RuntimeStatus, type SetupCheck, type SetupOutcome, type SetupPreview } from '../types'
 import { esc } from '../ui'
 import { type Page, views } from '../views'
 import { clearTrimUndo } from '../vram-fit'
@@ -193,13 +194,15 @@ function drawRuntimeProgress(): void {
 
 async function refreshRuntimes(rerender = true): Promise<void> {
   const firstCheck = !state.runtimesChecked
+  const previousMismatch = state.coreMismatch
   const request = ++state.runtimeRequest
   state.runtimeLoading = true
   if (rerender && state.tab === 'System') views.renderPane()
   try {
-    const next = await invoke<Package[]>('runtime_status', { larpExe: state.config.paths.larpExe })
+    const next = await invoke<RuntimeStatus>('runtime_status', { larpExe: state.config.paths.larpExe })
     if (request === state.runtimeRequest) {
-      state.packages = next
+      state.packages = next.packages
+      if (next.mismatch || state.coreMismatch) updateCoreMismatch(next.mismatch)
       state.runtimesChecked = true
     }
   } catch (error) {
@@ -207,7 +210,7 @@ async function refreshRuntimes(rerender = true): Promise<void> {
   } finally {
     if (request === state.runtimeRequest) {
       state.runtimeLoading = false
-      if (firstCheck && state.runtimesChecked) state.runtimeAuto?.changed()
+      if ((firstCheck || previousMismatch !== state.coreMismatch) && state.runtimesChecked) state.runtimeAuto?.changed()
       else state.runtimeAuto?.settled()
       if (state.tab === 'System') views.renderPane()
       else if (state.tab === 'Play') {
@@ -331,8 +334,16 @@ function recommendedPreset(): { console: string; texture: string } | null {
   return null
 }
 
-async function refreshPcChecks(): Promise<void> {
-  if (state.setupLoading) return
+async function refreshPcChecks(coreChanged = false): Promise<void> {
+  if (coreChanged) {
+    state.setupRevision++
+    state.setupChecks = []
+    state.setupResults = {}
+  }
+  if (state.setupLoading) {
+    if (coreChanged) state.recheckCore = true
+    return
+  }
   state.setupLoading = true
   if (state.tab === 'System') views.renderPane()
   try {
@@ -351,6 +362,10 @@ async function refreshPcChecks(): Promise<void> {
     setNotice(error, true)
   } finally {
     state.setupLoading = false
+    if (state.recheckCore) {
+      state.recheckCore = false
+      await refreshPcChecks()
+    }
     if (state.tab === 'System') views.renderPane()
     else if (state.boot?.platform?.runnerChoices.length) views.updateChrome()
     updateSetupBadge()

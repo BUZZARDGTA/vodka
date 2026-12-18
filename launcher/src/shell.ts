@@ -60,6 +60,7 @@ import {
 } from './render'
 import { profileEditBlocked, refreshProfileControls, runProfileAction } from './profiles'
 import { state } from './state'
+import { drawCoreMismatch } from './core-pairing'
 import { type ProcessKind, type Tab } from './types'
 import { esc } from './ui'
 import { connectViews, type Page } from './views'
@@ -1011,6 +1012,7 @@ function mountShell(): void {
       <div id="section-tabs" class="tabs" hidden></div>
       <main class="canvas" id="canvas">
         <div class="canvas-inner">
+          <div class="notice error" id="core-mismatch" role="alert" hidden></div>
           <div class="notice" id="notice" role="status" hidden></div>
           <div class="launch-notices">${launchNotices()}</div>
           ${renderLogActions()}
@@ -1035,6 +1037,7 @@ function mountShell(): void {
       </div>
     </aside>`
 
+  if (state.coreMismatch) drawCoreMismatch()
   el<HTMLInputElement>('play-after')!.onchange = event => {
     setPlayWhenDone((event.target as HTMLInputElement).checked)
     updateChrome()

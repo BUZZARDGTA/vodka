@@ -124,6 +124,43 @@ fn unlinked_metadata(path: &Path) -> Option<fs::Metadata> {
     (!meta.is_symlink()).then_some(meta)
 }
 
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct CoreMismatch {
+    pub launcher_build: &'static str,
+    pub selected_build: String,
+    pub selected: PathBuf,
+    pub bundled: Option<PathBuf>,
+}
+
+pub(crate) fn core_mismatch(selected: &Path) -> Option<CoreMismatch> {
+    if !cfg!(windows) || env!("VODKA_BUILD_ID") == "dev" {
+        return None;
+    }
+    let launcher = std::env::current_exe().ok()?;
+    compare_cores(selected, &launcher.with_file_name("vodka.exe"), env!("VODKA_BUILD_ID"))
+}
+
+fn compare_cores(selected: &Path, sibling: &Path, launcher_build: &'static str) -> Option<CoreMismatch> {
+    use crate::updater::installed_build_id;
+
+    // An unstamped custom runner isn't evidence of a different release.
+    let resolved = selected.canonicalize().ok()?;
+    let SelectedRuntime::Unpaired(Some(selected_build)) =
+        SelectedRuntime::of(installed_build_id(&resolved), launcher_build)
+    else {
+        return None;
+    };
+    // A mixed installation can even have the old core beside the launcher.
+    // Offer the picker in that case, never the same file as a replacement.
+    let bundled = sibling.canonicalize().ok().filter(|candidate| {
+        candidate != &resolved
+            && crate::config::validate_path("larpExe", sibling).is_ok()
+            && installed_build_id(candidate).as_deref() == Some(launcher_build)
+    }).map(|_| sibling.to_owned());
+    Some(CoreMismatch { launcher_build, selected_build, selected: selected.to_owned(), bundled })
+}
+
 /// Runtimes whose release is known, to name them when they are selected
 /// with a newer launcher. v0.6.0 rejects the four newer declaration types.
 const KNOWN_OLD_RUNTIMES: &[(&str, &str)] = &[("88d765f72692-20261211220843", "v0.6.0")];
@@ -503,7 +540,7 @@ pub(crate) fn check_game_files(game_dir: &Path) -> Check {
             "gamefiles",
             title,
             Status::Info,
-            "Choose the game folder in Settings → Folders first.",
+            "Choose the game folder in Settings → Launcher → Folders first.",
         );
     }
     check_game_executable(&game_dir.join(GAME_EXE))
@@ -947,6 +984,36 @@ mod shared_tests {
             check.detail
         );
         assert_eq!(listing(&bundled), before);
+    }
+
+    #[test]
+    fn portable_core_offer_requires_a_different_selected_build_and_a_verified_sibling() {
+        const CURRENT: &str = "926b76cb0a93-20261215054955";
+        let temp = tempfile::tempdir().unwrap();
+        let selected = temp.path().join("custom.exe");
+        let sibling = temp.path().join("vodka.exe");
+        let stamp = |file: &Path, id: &str| {
+            fs::write(file, format!("MZ\0VODKA-BUILD-ID:{id};")).unwrap();
+        };
+        let check = || compare_cores(&selected, &sibling, CURRENT);
+        assert!(check().is_none());
+        fs::write(&selected, b"custom").unwrap();
+        assert!(check().is_none());
+        stamp(&selected, OLD_RUNTIME);
+        assert!(check().unwrap().bundled.is_none());
+        fs::write(&sibling, b"unreadable stamp").unwrap();
+        assert!(check().unwrap().bundled.is_none());
+        stamp(&sibling, OLD_RUNTIME);
+        assert!(check().unwrap().bundled.is_none());
+        assert!(compare_cores(&sibling, &temp.path().join("./vodka.exe"), CURRENT).unwrap().bundled.is_none());
+        stamp(&sibling, CURRENT);
+        let offer = check().unwrap();
+        assert_eq!(offer.selected, selected);
+        assert_eq!(offer.selected_build, OLD_RUNTIME);
+        assert_eq!(offer.launcher_build, CURRENT);
+        assert_eq!(offer.bundled.as_ref(), Some(&sibling));
+        stamp(&selected, CURRENT);
+        assert!(check().is_none());
     }
 
     #[test]

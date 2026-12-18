@@ -135,6 +135,18 @@ export interface Definition {
   launchOnly: boolean
 }
 
+export interface CoreMismatch {
+  launcherBuild: string
+  selectedBuild: string
+  selected: string
+  bundled: string | null
+}
+
+export interface RuntimeStatus {
+  packages: Package[]
+  mismatch: CoreMismatch | null
+}
+
 export interface Bootstrap {
   platform: PlatformFacts
   startupStatus: import('./api/diagnostics').DiagnosticStatus | null

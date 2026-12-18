@@ -463,8 +463,9 @@ fn launch_process(
     kind: process::Kind,
     changes: Values,
 ) -> Reply<()> {
+    let quick_play = config.is_none();
     guarded_start(state, config, |config| {
-        reply(state.runner.start(app, &state.base, config, kind, changes))
+        reply(state.runner.start(app, &state.base, config, kind, changes, quick_play))
     })
 }
 
@@ -496,11 +497,20 @@ fn stop_process(state: State<'_, Launcher>) -> Reply<()> {
     reply(state.runner.stop())
 }
 
+#[derive(Serialize)]
+struct RuntimeStatus {
+    packages: Vec<runtimes::Status>,
+    mismatch: Option<pcsetup::CoreMismatch>,
+}
+
 #[tauri::command]
-async fn runtime_status(larp_exe: PathBuf) -> Reply<Vec<runtimes::Status>> {
+async fn runtime_status(larp_exe: PathBuf) -> Reply<RuntimeStatus> {
     async_runtime::spawn_blocking(move || {
         let root = platform::validate_runtime(&larp_exe).and_then(|_| process::runtime_dir(&larp_exe)).ok();
-        runtimes::list(root.as_deref())
+        RuntimeStatus {
+            packages: runtimes::list(root.as_deref()),
+            mismatch: pcsetup::core_mismatch(&larp_exe),
+        }
     })
     .await
     .map_err(|error| error.to_string())
