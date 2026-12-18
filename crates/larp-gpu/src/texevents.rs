@@ -100,6 +100,7 @@ use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use windows::Win32::Graphics::Direct3D12::*;
 
 use crate::descriptor::View;
+use crate::vendor::{ViewAge, view_age_mode};
 
 const BUFFER: u32 = 1;
 /// The most upload bytes that wait for a submission; past it an event's
@@ -1074,55 +1075,12 @@ fn view_young_at(note: Option<ViewNote>, finished: u64) -> bool {
 /// shows, until every submission started before the view was made has
 /// finished ([`Hosted::views_old`]).
 fn view_age() -> bool {
-    view_age_mode() == VIEW_AGE_HELD
-}
-
-/// [`view_age_mode`]: nothing is noted or held (native Windows, whose
-/// descriptors carry the whole view).
-const VIEW_AGE_UNWATCHED: u8 = 0;
-/// [`view_age_mode`]: view ages are counted, nothing is held
-/// (`LARP_VIEW_AGE=0`, for an A/B).
-const VIEW_AGE_COUNTED: u8 = 1;
-/// [`view_age_mode`]: views are made ahead and slots wait for them.
-const VIEW_AGE_HELD: u8 = 2;
-
-/// What [`view_age`] does in this run ([`view_age_mode_of`]).
-fn view_age_mode() -> u8 {
-    static MODE: OnceLock<u8> = OnceLock::new();
-    if let Some(mode) = MODE.get() {
-        return *mode;
-    }
-    // Never latch a pre-device probe as the permanent policy.
-    let Some(wine) = crate::host::cached_wine() else { return VIEW_AGE_UNWATCHED };
-    *MODE.get_or_init(|| view_age_mode_of(std::env::var_os("LARP_VIEW_AGE").as_deref(), wine))
-}
-
-/// The mode for `LARP_VIEW_AGE`'s value and whether we run under Wine:
-/// held under Wine, unwatched on Windows. An off word (`larp_core::switch`:
-/// `0`, `off`, `false`, `no`) counts only, an on word holds; unset, empty
-/// or any other value (warned of) leaves the platform's default.
-fn view_age_mode_of(var: Option<&std::ffi::OsStr>, wine: bool) -> u8 {
-    const WORDS: [&str; 8] = ["0", "off", "false", "no", "1", "on", "true", "yes"];
-    // VODKA's larp-gpu has no larp_core: the same reading of a switch word, inline.
-    let word = var.map(|v| v.to_string_lossy().trim().to_ascii_lowercase());
-    let word = word.as_deref().filter(|w| !w.is_empty()).and_then(|w| {
-        let found = WORDS.iter().copied().find(|&k| k == w);
-        if found.is_none() {
-            tracing::warn!(value = w, "LARP_VIEW_AGE: not a switch word; the platform's default is used");
-        }
-        found
-    });
-    match word {
-        Some("0" | "off" | "false" | "no") => VIEW_AGE_COUNTED,
-        Some(_) => VIEW_AGE_HELD,
-        None if wine => VIEW_AGE_HELD,
-        None => VIEW_AGE_UNWATCHED,
-    }
+    view_age_mode() == ViewAge::Held
 }
 
 /// Whether view ages are noted at all ([`view_age_mode`]).
 pub(crate) fn view_age_watched() -> bool {
-    view_age_mode() != VIEW_AGE_UNWATCHED
+    view_age_mode() != ViewAge::Unwatched
 }
 
 /// Title slots made of a registry texture by its view's age then: older
@@ -3164,8 +3122,8 @@ pub(crate) fn hold(handle: u64, key: u64, view: &View, reason: HoldFor) -> Hold 
         // above, or that making failed) waits too ([`view_young_at`]), and
         // the drain's making of the due slot makes it ahead again.
         let note = match &texture.texture {
-            Ok((hosted, words)) if watch => Some(hosted.view_note(words)),
-            // (Made null, or not watched: no view to wait for.)
+            Ok((hosted, words)) if watch && hosted.views.is_some() => Some(hosted.view_note(words)),
+            // A texture created without history can never acquire a note.
             _ => None,
         };
         let young = note.is_some_and(|n| view_young_at(n, crate::host::finished()));
@@ -7092,8 +7050,7 @@ mod registry_tests {
 #[cfg(test)]
 mod view_age_tests {
     use super::ViewNote::{Made, NoView};
-    use super::{VIEW_AGE_COUNTED, VIEW_AGE_HELD, VIEW_AGE_UNWATCHED, note_view, view_age_mode_of, view_young_at, views_old_at};
-    use std::ffi::OsStr;
+    use super::{note_view, view_young_at, views_old_at};
 
     #[test]
     fn busy_notes_defer_publication_without_waiting_and_preview_can_retry() {
@@ -7224,30 +7181,6 @@ mod view_age_tests {
         note_view(&mut viewed, &b, NoView);
         note_view(&mut viewed, &b, NoView);
         assert_eq!(viewed.len(), 2);
-    }
-
-    #[test]
-    fn held_under_wine_unwatched_on_windows_and_the_switch_decides_either_way() {
-        let mode = |v: Option<&str>, wine| view_age_mode_of(v.map(OsStr::new), wine);
-        assert_eq!(mode(None, true), VIEW_AGE_HELD);
-        assert_eq!(mode(None, false), VIEW_AGE_UNWATCHED);
-        for wine in [false, true] {
-            for off in ["0", "off", "false", "no"] {
-                assert_eq!(mode(Some(off), wine), VIEW_AGE_COUNTED);
-            }
-            for on in ["1", "on", "true", "yes"] {
-                assert_eq!(mode(Some(on), wine), VIEW_AGE_HELD);
-            }
-        }
-        // The switch words, as cmd leaves them (`set LARP_VIEW_AGE=0 && ...`).
-        assert_eq!(mode(Some("0 "), true), VIEW_AGE_COUNTED);
-        assert_eq!(mode(Some("OFF"), true), VIEW_AGE_COUNTED);
-        assert_eq!(mode(Some(" on"), false), VIEW_AGE_HELD);
-        // Empty or no switch word: the platform's default.
-        assert_eq!(mode(Some(""), true), VIEW_AGE_HELD);
-        assert_eq!(mode(Some(""), false), VIEW_AGE_UNWATCHED);
-        assert_eq!(mode(Some("maybe"), true), VIEW_AGE_HELD);
-        assert_eq!(mode(Some("maybe"), false), VIEW_AGE_UNWATCHED);
     }
 }
 

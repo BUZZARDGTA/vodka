@@ -461,6 +461,56 @@ fn probe_large_heap(wine: bool, amd: bool, uncapped: Option<&str>) -> bool {
     !wine && (!amd || uncapped.is_some_and(|v| v.trim() == "1"))
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ViewAge {
+    Unwatched,
+    /// Explicitly disabling LARP_VIEW_AGE counts young views without holding slots.
+    Counted,
+    /// Prepare views ahead of time and hold slots until older submissions finish.
+    Held,
+}
+
+fn recording_switch(name: &str, value: Option<&str>) -> Option<bool> {
+    match value?.trim().to_ascii_lowercase().as_str() {
+        "0" | "off" | "false" | "no" => Some(false),
+        "1" | "on" | "true" | "yes" => Some(true),
+        "" => None,
+        word => {
+            tracing::warn!(name, value = word, "unknown switch word, using the platform default");
+            None
+        }
+    }
+}
+
+fn view_age_mode_of(value: Option<&str>, wine: bool) -> ViewAge {
+    match recording_switch("LARP_VIEW_AGE", value) {
+        Some(false) => ViewAge::Counted,
+        Some(true) => ViewAge::Held,
+        None if wine => ViewAge::Held,
+        None => ViewAge::Unwatched,
+    }
+}
+
+// Recording must neither initiate a Wine probe nor cache a pre-device fallback.
+pub(crate) fn view_age_mode() -> ViewAge {
+    static MODE: OnceLock<ViewAge> = OnceLock::new();
+    if let Some(mode) = MODE.get() {
+        return *mode;
+    }
+    let Some(wine) = crate::host::cached_wine() else { return ViewAge::Unwatched };
+    *MODE.get_or_init(|| view_age_mode_of(std::env::var("LARP_VIEW_AGE").ok().as_deref(), wine))
+}
+
+fn rtas_copy_barrier_for(wine: bool, value: Option<&str>) -> bool {
+    recording_switch("LARP_RTAS_COPY_BARRIER", value).unwrap_or(wine)
+}
+
+pub(crate) fn rtas_copy_barrier() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    let Some(wine) = crate::host::cached_wine() else { return false };
+    *ENABLED.get_or_init(|| rtas_copy_barrier_for(wine, std::env::var("LARP_RTAS_COPY_BARRIER").ok().as_deref()))
+}
+
 fn compiler_guard(amd: bool, wine: bool, value: Option<&str>) -> bool {
     amd && !wine && !value.is_some_and(|v| ["0", "off", "false"].iter().any(|s| v.trim().eq_ignore_ascii_case(s)))
 }
@@ -533,6 +583,24 @@ mod tests {
         assert!(!drop_unbuilt_for(true, Some(" OFF ")));
         assert!(drop_unbuilt_for(false, Some("1")));
         assert!(!drop_unbuilt_for(false, Some("invalid")));
+    }
+
+    #[test]
+    fn recording_switches_default_to_wine_and_accept_overrides_on_both_platforms() {
+        for wine in [false, true] {
+            for value in [None, Some(""), Some("unknown")] {
+                assert_eq!(rtas_copy_barrier_for(wine, value), wine);
+                assert_eq!(view_age_mode_of(value, wine), if wine { ViewAge::Held } else { ViewAge::Unwatched });
+            }
+            for off in ["0", "off", "false", "no", " OFF ", "0 "] {
+                assert!(!rtas_copy_barrier_for(wine, Some(off)));
+                assert_eq!(view_age_mode_of(Some(off), wine), ViewAge::Counted);
+            }
+            for on in ["1", "on", "true", "yes", " Yes ", " on"] {
+                assert!(rtas_copy_barrier_for(wine, Some(on)));
+                assert_eq!(view_age_mode_of(Some(on), wine), ViewAge::Held);
+            }
+        }
     }
 
     #[test]
@@ -1050,6 +1118,7 @@ mod tests {
                         | "set_view_heap_limit"
                         | "set_view_title_limit"
                         | "on_wine"
+                        | "cached_wine"
                         | "wine_get_version"
                         | "GpuFamily"
                         | "amd_switch"
@@ -1097,6 +1166,7 @@ mod tests {
             "use crate::vendor::GpuFamily as Family;",
             "set_translator_facts(facts)",
             "host::on_wine()",
+            "host::cached_wine()",
             "policy().translator.join_edges",
             "0x10de",
             "0X10DE",
@@ -1164,6 +1234,7 @@ mod tests {
             ),
             ("host.rs", "rdna2 = policy.family == crate::vendor::GpuFamily::Rdna2,"),
             ("host.rs", "&& !on_wine()"),
+            ("host.rs", "pub(crate) fn cached_wine() -> Option<bool> {"),
             ("host.rs", "pub(crate) fn on_wine() -> bool {"),
             (
                 "host.rs",

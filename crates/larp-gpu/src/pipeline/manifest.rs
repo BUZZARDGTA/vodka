@@ -65,6 +65,8 @@ const RUNTIME_ONLY: &[&str] = &[
     // is read at record time and reaches no pipeline's description, so an
     // A/B of it keeps the manifest.
     "LARP_VIEW_AGE",
+    // These waits affect command recording only, never the pipeline description.
+    "LARP_RTAS_COPY_BARRIER",
     // Profile storage is independent of pipeline descriptions. The actual
     // post-processing settings are hashed separately in identity_now.
     "LARP_DATA_DIR",
@@ -1185,9 +1187,11 @@ mod tests {
     }
 
     #[test]
-    fn view_age_preserves_the_warm_manifest() {
-        assert!(RUNTIME_ONLY.contains(&"LARP_VIEW_AGE"));
-        assert!(!affects_blobs(OsStr::new("LARP_VIEW_AGE")));
+    fn view_age_and_rtas_copy_barrier_preserve_the_warm_manifest() {
+        for name in ["LARP_VIEW_AGE", "LARP_RTAS_COPY_BARRIER"] {
+            assert!(RUNTIME_ONLY.contains(&name));
+            assert!(!affects_blobs(OsStr::new(name)));
+        }
     }
 
     #[test]

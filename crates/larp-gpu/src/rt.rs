@@ -4221,12 +4221,12 @@ fn claim_compactions(
 /// copy stage. Name it explicitly around each independent batch, inside the
 /// legacy barriers and before any postbuild query. No resource changes state.
 #[inline]
-fn structure_copies(wine: bool, mut emit: impl FnMut(crate::barriers::Wait), copies: impl FnOnce()) {
-    if wine {
+fn structure_copies(enabled: bool, mut emit: impl FnMut(crate::barriers::Wait), copies: impl FnOnce()) {
+    if enabled {
         emit(crate::barriers::Wait::StructureCopyBefore);
     }
     copies();
-    if wine {
+    if enabled {
         emit(crate::barriers::Wait::StructureCopyAfter);
     }
 }
@@ -4274,7 +4274,7 @@ fn compact_prebuilt(l: &HostList, l4: &ID3D12GraphicsCommandList4) {
     // The writer and compaction claims keep each source immutable.
     unsafe {
         l4.ResourceBarrier(&before);
-        structure_copies(crate::host::cached_wine() == Some(true), |wait| crate::barriers::wait(l, wait), || {
+        structure_copies(crate::vendor::rtas_copy_barrier(), |wait| crate::barriers::wait(l, wait), || {
             for c in &copies {
                 l4.CopyRaytracingAccelerationStructure(
                     c.new.gpu, c.old.gpu, D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE_COMPACT,
@@ -4474,7 +4474,7 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
         l.note_rt_write();
         unsafe {
             l4.ResourceBarrier(&pre_barriers[..pre_len]);
-            structure_copies(crate::host::cached_wine() == Some(true), |wait| crate::barriers::wait(l, wait), || {
+            structure_copies(crate::vendor::rtas_copy_barrier(), |wait| crate::barriers::wait(l, wait), || {
                 l4.CopyRaytracingAccelerationStructure(gpu, from_gpu, how);
             });
         }
@@ -6878,13 +6878,13 @@ fn pre_copy_uav_targets<T: Copy + Eq>(from: T, dest: T, pool: Option<T>) -> ([T;
 #[cfg(test)]
 mod pre_copy_uav_targets_tests {
     #[test]
-    fn only_wine_brackets_structure_copies_with_enhanced_waits() {
+    fn switch_brackets_structure_copies_with_enhanced_waits() {
         use crate::barriers::Wait::{StructureCopyAfter, StructureCopyBefore};
-        for wine in [false, true] {
+        for enabled in [false, true] {
             let events = std::cell::RefCell::new(Vec::new());
-            super::structure_copies(wine, |w| events.borrow_mut().push(Some(w)), || events.borrow_mut().push(None));
+            super::structure_copies(enabled, |w| events.borrow_mut().push(Some(w)), || events.borrow_mut().push(None));
             let events = events.into_inner();
-            if wine {
+            if enabled {
                 assert!(events == [Some(StructureCopyBefore), None, Some(StructureCopyAfter)]);
             } else {
                 assert!(events == [None]);
