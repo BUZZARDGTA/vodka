@@ -290,6 +290,7 @@ export default {
   "Invalid value {0} for {1}. Expected {2}.": "{1} 的值 {0} 無效。允許的值為 {2}。",
   "Invalid value {0} for {1}. Use a JSON string.": "{1} 的值 {0} 無效。請使用 JSON 字串。",
   "Invalid value {0} for {1}. Use a JSON object.": "{1} 的值 {0} 無效。請使用 JSON 物件。",
+  "The profile must be a JSON object.": "設定檔必須是 JSON 物件。",
   "Remove the unknown field {0} with value {1}.": "請移除值為 {1} 的未知欄位 {0}。",
   "Duplicate field {0} with value {1}. Keep only one entry.": "值為 {1} 的欄位 {0} 重複。請只保留一筆。",
   "Add the missing field {0}.": "請新增缺少的欄位 {0}。",

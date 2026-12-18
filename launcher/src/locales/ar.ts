@@ -288,6 +288,7 @@ export default {
   "Invalid value {0} for {1}. Expected {2}.": "القيمة {0} غير صالحة للحقل {1}. القيم المتوقعة هي {2}.",
   "Invalid value {0} for {1}. Use a JSON string.": "القيمة {0} غير صالحة للحقل {1}. استخدم سلسلة نصية بتنسيق JSON.",
   "Invalid value {0} for {1}. Use a JSON object.": "القيمة {0} غير صالحة للحقل {1}. استخدم كائن JSON.",
+  "The profile must be a JSON object.": "يجب أن يكون الملف الشخصي كائن JSON.",
   "Remove the unknown field {0} with value {1}.": "أزل الحقل غير المعروف {0} الذي يحمل القيمة {1}.",
   "Duplicate field {0} with value {1}. Keep only one entry.": "الحقل {0} مكرر بالقيمة {1}. احتفظ بإدخال واحد فقط.",
   "Add the missing field {0}.": "أضف الحقل المفقود {0}.",

@@ -288,6 +288,7 @@ export default {
   "Invalid value {0} for {1}. Expected {2}.": "{1} için {0} değeri geçersiz. Beklenen değerler: {2}.",
   "Invalid value {0} for {1}. Use a JSON string.": "{1} için {0} değeri geçersiz. JSON dizesi kullanın.",
   "Invalid value {0} for {1}. Use a JSON object.": "{1} için {0} değeri geçersiz. JSON nesnesi kullanın.",
+  "The profile must be a JSON object.": "Profil bir JSON nesnesi olmalıdır.",
   "Remove the unknown field {0} with value {1}.": "{1} değerine sahip bilinmeyen {0} alanını kaldırın.",
   "Duplicate field {0} with value {1}. Keep only one entry.": "{1} değerine sahip {0} alanı yineleniyor. Yalnızca bir kayıt bırakın.",
   "Add the missing field {0}.": "Eksik olan {0} alanını ekleyin.",

@@ -289,6 +289,7 @@ export default {
   "Invalid value {0} for {1}. Expected {2}.": "Недопустимое значение {0} для поля {1}. Допустимые значения: {2}.",
   "Invalid value {0} for {1}. Use a JSON string.": "Недопустимое значение {0} для поля {1}. Используйте строку JSON.",
   "Invalid value {0} for {1}. Use a JSON object.": "Недопустимое значение {0} для поля {1}. Используйте объект JSON.",
+  "The profile must be a JSON object.": "Профиль должен быть объектом JSON.",
   "Remove the unknown field {0} with value {1}.": "Удалите неизвестное поле {0} со значением {1}.",
   "Duplicate field {0} with value {1}. Keep only one entry.": "Поле {0} со значением {1} повторяется. Оставьте только одну запись.",
   "Add the missing field {0}.": "Добавьте недостающее поле {0}.",

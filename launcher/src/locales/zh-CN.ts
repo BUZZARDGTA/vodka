@@ -289,6 +289,7 @@ export default {
   "Invalid value {0} for {1}. Expected {2}.": "{1} 的值 {0} 无效。允许的值为 {2}。",
   "Invalid value {0} for {1}. Use a JSON string.": "{1} 的值 {0} 无效。请使用 JSON 字符串。",
   "Invalid value {0} for {1}. Use a JSON object.": "{1} 的值 {0} 无效。请使用 JSON 对象。",
+  "The profile must be a JSON object.": "设置方案必须是 JSON 对象。",
   "Remove the unknown field {0} with value {1}.": "请移除值为 {1} 的未知字段 {0}。",
   "Duplicate field {0} with value {1}. Keep only one entry.": "值为 {1} 的字段 {0} 重复。请只保留一项。",
   "Add the missing field {0}.": "请添加缺少的字段 {0}。",

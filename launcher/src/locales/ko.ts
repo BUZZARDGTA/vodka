@@ -289,6 +289,7 @@ export default {
   "Invalid value {0} for {1}. Expected {2}.": "{1}에 지정한 값 {0}이(가) 잘못되었습니다. 허용되는 값은 {2}입니다.",
   "Invalid value {0} for {1}. Use a JSON string.": "{1}에 지정한 값 {0}이(가) 잘못되었습니다. JSON 문자열을 사용하세요.",
   "Invalid value {0} for {1}. Use a JSON object.": "{1}에 지정한 값 {0}이(가) 잘못되었습니다. JSON 객체를 사용하세요.",
+  "The profile must be a JSON object.": "프로필은 JSON 객체여야 합니다.",
   "Remove the unknown field {0} with value {1}.": "값이 {1}인 알 수 없는 필드 {0}을(를) 삭제하세요.",
   "Duplicate field {0} with value {1}. Keep only one entry.": "값이 {1}인 필드 {0}이(가) 중복되었습니다. 하나만 남기세요.",
   "Add the missing field {0}.": "누락된 필드 {0}을(를) 추가하세요.",

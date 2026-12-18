@@ -6,9 +6,11 @@ use std::{
     fs,
     io::Read,
     path::{Path, PathBuf},
+    sync::LazyLock,
 };
 
 use anyhow::{Context, Result, bail, ensure};
+use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, value::RawValue};
 
@@ -203,7 +205,8 @@ fn read_profile(path: &Path) -> Result<ProfileFile> {
         .context("invalid-profile")?
         .trim_start_matches('\u{feff}');
     // Check syntax first, even for non-object roots and trailing input.
-    serde_json::from_str::<&RawValue>(json).context("invalid-profile")?;
+    let raw = serde_json::from_str::<&RawValue>(json).context("invalid-profile")?;
+    ensure!(raw.get().starts_with('{'), "profile-root");
     let mut root = fields(json, "$")?;
     let name = match root.remove("name") {
         Some(raw) => serde_json::from_str::<String>(raw)
@@ -266,9 +269,17 @@ fn validate_selection(config: &Config) -> Result<()> {
     Ok(())
 }
 
+// Test for visible content without removing shaping characters from real names.
+fn has_visible_name(name: &str) -> bool {
+    static VISIBLE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"[^\s\p{Cc}\p{Cf}\p{Default_Ignorable_Code_Point}\u2800]").unwrap()
+    });
+    VISIBLE.is_match(name)
+}
+
 fn valid_name(name: &str) -> Result<()> {
     ensure!(
-        !name.is_empty() && name.chars().count() <= 40 && !name.contains(char::is_control),
+        has_visible_name(name) && name.chars().count() <= 40 && !name.contains(char::is_control),
         "profile-name"
     );
     Ok(())
@@ -322,14 +333,15 @@ pub(crate) fn edit(base: &Path, mut config: Config, action: Action) -> Result<(C
         Action::Import(path) => {
             let imported = read_profile(&path)?;
             let cleaned: String = imported.name.chars().filter(|c| !c.is_control()).collect();
-            let source = if cleaned.trim().is_empty() {
-                path.file_stem()
-                    .and_then(|stem| stem.to_str())
-                    .unwrap_or_default()
-            } else {
-                &cleaned
-            };
-            let name: String = source.trim().chars().take(40).collect();
+            let shorten = |s: &str| s.trim().chars().take(40).collect::<String>();
+            let mut name = shorten(&cleaned);
+            if !has_visible_name(&name) {
+                let stem = path
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or_default();
+                name = shorten(stem);
+            }
             let name = name.trim_end().to_owned();
             valid_name(&name)?;
             let name = if available_name(&config, &name).is_ok() {
@@ -726,6 +738,8 @@ mod tests {
             (Some("myprofile"), "myprofile (2)"),
             (None, "Filename"),
             (Some(" \t "), "Filename (2)"),
+            (Some("\u{200b}"), "Filename (3)"),
+            (Some("👩\u{200d}💻"), "👩\u{200d}💻"),
             (Some("Default"), "Default (2)"),
             (Some(long.as_str()), truncated.as_str()),
             (Some(long.as_str()), suffixed.as_str()),
@@ -737,6 +751,48 @@ mod tests {
             fs::write(&path, json.to_string()).unwrap();
             (config, _) = edit(root.path(), config, Action::Import(path.clone())).unwrap();
             assert_eq!(config.active_profile, expected);
+        }
+    }
+
+    #[test]
+    fn non_object_roots_get_a_profile_error_only_for_valid_json() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("test.json");
+        for json in ["[]", r#""hi""#, "42", "null", " true "] {
+            fs::write(&path, json).unwrap();
+            let error =
+                edit(root.path(), Config::default(), Action::Import(path.clone())).unwrap_err();
+            assert_eq!(error.to_string(), "profile-root", "{json}");
+        }
+        fs::write(&path, "[] trailing").unwrap();
+        let error = edit(root.path(), Config::default(), Action::Import(path)).unwrap_err();
+        assert_eq!(error.to_string(), "invalid-profile");
+        assert!(!root.path().join("launcher-config.json").exists());
+    }
+
+    #[test]
+    fn invisible_names_fall_back_on_import_and_fail_on_create_and_rename() {
+        let root = tempfile::tempdir().unwrap();
+        let base = root.path();
+        let path = base.join("Filename.json");
+        let shaped = "می\u{200c}خواهم";
+        let (config, _) = edit(base, Config::default(), Action::Create(shaped.into())).unwrap();
+        assert_eq!(config.active_profile, shaped);
+        for name in [
+            "\u{200b}",
+            "\u{feff}",
+            " \u{202e}\u{2066}\u{2069} ",
+            "\u{200c}\u{200d}\u{fe0f}",
+            "\u{00ad}\u{034f}\u{3164}\u{2800}",
+        ] {
+            for action in [Action::Create(name.into()), Action::Rename(name.into())] {
+                let error = edit(base, config.clone(), action).unwrap_err();
+                assert_eq!(error.to_string(), "profile-name");
+            }
+            let json = serde_json::json!({"name":name, "launch":{}, "settings":{}});
+            fs::write(&path, json.to_string()).unwrap();
+            let (imported, _) = edit(base, config.clone(), Action::Import(path.clone())).unwrap();
+            assert_eq!(imported.active_profile, "Filename");
         }
     }
 

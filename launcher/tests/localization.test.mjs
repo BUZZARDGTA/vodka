@@ -1256,6 +1256,8 @@ test('profile labels, dialogs and errors use all 13 catalogs and keep stable opt
     assert.match(settings, /data-action="profile-delete"[^>]* disabled>/)
     assert.match(settings, /data-action="profile-rename"[^>]* disabled>/)
     assert.equal(state.profileError('invalid-profile'), t('Choose a valid profile JSON file up to 256 KiB.'))
+    assert.equal(state.profileError('profile-root'), t('The profile must be a JSON object.'))
+    assert.equal(state.profileError('profile-name'), t('Use a profile name of 1 to 40 characters.'))
     for (const message of [
       'Choose a folder outside the VODKA source tree',
       'Stop the current VODKA operation before installing runtimes',

@@ -289,6 +289,7 @@ export default {
   "Invalid value {0} for {1}. Expected {2}.": "Valeur {0} incorrecte pour {1}. Valeurs attendues : {2}.",
   "Invalid value {0} for {1}. Use a JSON string.": "Valeur {0} incorrecte pour {1}. Utilisez une chaîne JSON.",
   "Invalid value {0} for {1}. Use a JSON object.": "Valeur {0} incorrecte pour {1}. Utilisez un objet JSON.",
+  "The profile must be a JSON object.": "Le profil doit être un objet JSON.",
   "Remove the unknown field {0} with value {1}.": "Supprimez le champ inconnu {0} dont la valeur est {1}.",
   "Duplicate field {0} with value {1}. Keep only one entry.": "Le champ {0} est en double avec la valeur {1}. Ne gardez qu’une entrée.",
   "Add the missing field {0}.": "Ajoutez le champ manquant {0}.",

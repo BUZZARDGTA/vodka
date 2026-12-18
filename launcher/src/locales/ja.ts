@@ -288,6 +288,7 @@ export default {
   "Invalid value {0} for {1}. Expected {2}.": "{1} の値 {0} は無効です。指定できる値は {2} です。",
   "Invalid value {0} for {1}. Use a JSON string.": "{1} の値 {0} は無効です。JSON 文字列を使用してください。",
   "Invalid value {0} for {1}. Use a JSON object.": "{1} の値 {0} は無効です。JSON オブジェクトを使用してください。",
+  "The profile must be a JSON object.": "プロファイルは JSON オブジェクトである必要があります。",
   "Remove the unknown field {0} with value {1}.": "値が {1} の不明なフィールド {0} を削除してください。",
   "Duplicate field {0} with value {1}. Keep only one entry.": "値が {1} のフィールド {0} が重複しています。1 つだけ残してください。",
   "Add the missing field {0}.": "不足しているフィールド {0} を追加してください。",

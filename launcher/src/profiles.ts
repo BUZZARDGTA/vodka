@@ -93,6 +93,7 @@ function profileError(error: unknown): string {
   switch (error) {
     case 'profile-name': return t('Use a profile name of 1 to 40 characters.')
     case 'profile-duplicate': return t('A profile with that name already exists.')
+    case 'profile-root': return t('The profile must be a JSON object.')
     case 'invalid-profile': return t('Choose a valid profile JSON file up to 256 KiB.')
     case 'profile-data': return t('Set the data folder in Settings → Launcher → Folders to save settings.ini.')
     case 'profile-busy': return t('Wait for the current task to finish before changing profiles.')
@@ -108,6 +109,13 @@ async function editProfile(action: ProfileOperation): Promise<void> {
     for (const select of document.querySelectorAll<HTMLSelectElement>('[data-profile-select]')) {
       select.value = state.config.activeProfile
     }
+    return
+  }
+  // Match the native name check without stripping joiners from visible names.
+  if ((action.kind === 'create' || action.kind === 'rename') &&
+      !/[^\s\p{Cc}\p{Cf}\p{Default_Ignorable_Code_Point}\u2800]/u.test(action.name)) {
+    setNotice(profileError('profile-name'), true)
+    el('profile-name')?.focus()
     return
   }
   state.editingProfile = true
