@@ -2265,7 +2265,7 @@ pub(crate) fn fail(what: std::fmt::Arguments) -> ! {
 pub(crate) fn fail_hr(code: windows::core::HRESULT, what: std::fmt::Arguments) -> ! {
     // Never start or wait for device initialization from a failure handler.
     let Some(host) = HOST.get().and_then(|h| h.as_ref().ok()) else {
-        finish_failure(None, Failure { text: what.to_string(), runs: None });
+        finish_failure(None, Failure { text: what.to_string(), reason: None, runs: &[] });
     };
     // SAFETY: a plain query on the published device.
     let status = unsafe { host.device.GetDeviceRemovedReason() };
@@ -2341,18 +2341,15 @@ impl DredGate {
 
 struct Failure<'a> {
     text: String,
-    // None for ordinary failures, an empty slice for removal without a pinned submission.
-    runs: Option<&'a [&'a HostList]>,
+    reason: Option<String>,
+    // Empty when no submission is pinned.
+    runs: &'a [&'a HostList],
 }
 
 fn failure_details<'a>(
-    mut text: String, reason: Option<impl std::fmt::Display>, runs: &'a [&'a HostList],
+    text: String, reason: Option<impl std::fmt::Display>, runs: &'a [&'a HostList],
 ) -> Failure<'a> {
-    let runs = reason.map(|reason| {
-        text.push_str(&format!("; device removed: {reason}"));
-        runs
-    });
-    Failure { text, runs }
+    Failure { text, reason: reason.map(|r| r.to_string()), runs }
 }
 
 /// Query the device only on a failed signal. Keep the original runs alive
@@ -2372,12 +2369,19 @@ fn signal_result<'a, T, E: std::fmt::Display, D: std::fmt::Display>(
     }
 }
 
-fn finish_failure(host: Option<&Host>, Failure { mut text, runs }: Failure<'_>) -> ! {
+fn removal_text(mut text: String, data: &str, notes: &str, reason: &str) -> String {
+    text.push_str(data);
+    text.push_str(notes);
+    // The launcher requires the reason to be the last field before debug-layer messages.
+    text.push_str(&format!("; device removed: {reason}"));
+    text
+}
+
+fn finish_failure(host: Option<&Host>, Failure { text, reason, runs }: Failure<'_>) -> ! {
     static DRED: DredGate = DredGate::new();
-    if let (Some(host), Some(runs)) = (host, runs) {
+    if let (Some(host), Some(reason)) = (host, reason) {
         DRED.report(DRED_WAIT, || host.removal_data(runs), |data| {
-            text.push_str(&data);
-            text.push_str(&last_notes(runs));
+            let text = removal_text(text, &data, &last_notes(runs), &reason);
             log_removal_context();
             report_failure(Some(host), text, true)
         })
@@ -14559,7 +14563,7 @@ impl Host {
             let mut crumbs = dred.GetAutoBreadcrumbsOutput();
             let has_fault = fault.as_ref().is_ok_and(|f| f.PageFaultVA != 0);
             let has_lists = crumbs.as_ref().is_ok_and(|c| !c.pHeadAutoBreadcrumbNode.is_null());
-            if !has_fault && !has_lists {
+            if dred_hw_on() && !has_fault && !has_lists {
                 std::thread::sleep(std::time::Duration::from_millis(25));
                 fault = dred.GetPageFaultAllocationOutput1();
                 crumbs = dred.GetAutoBreadcrumbsOutput();
@@ -20087,12 +20091,8 @@ mod removal_tests {
             );
             let prefix = "a submission sent ahead could not be followed by a signal (signal error)";
             assert_eq!((queries, failures), (1, 1));
-            assert_eq!(failure.runs.is_some(), reason.is_some());
-            if reason.is_some() {
-                assert_eq!(failure.text, format!("{prefix}; device removed: lost"));
-            } else {
-                assert_eq!(failure.text, prefix);
-            }
+            assert_eq!(failure.text, prefix);
+            assert_eq!(failure.reason.as_deref(), reason);
         }
     }
 
@@ -20103,7 +20103,7 @@ mod removal_tests {
 
         let ordinary = generic_failure_details(format_args!("record failed"), Ok(()), DXGI_ERROR_INVALID_CALL);
         assert_eq!(ordinary.text, "record failed");
-        assert!(ordinary.runs.is_none());
+        assert!(ordinary.reason.is_none());
 
         for (code, status, expected) in [
             (DXGI_ERROR_DEVICE_REMOVED, Ok(()), DXGI_ERROR_DEVICE_REMOVED),
@@ -20113,12 +20113,25 @@ mod removal_tests {
             let failure = generic_failure_details(
                 format_args!("FSR reap: sent 7, observed {}", u64::MAX), status, code,
             );
-            assert!(failure.runs.unwrap().is_empty());
-            assert_eq!(failure.text, format!(
-                "FSR reap: sent 7, observed {}; device removed: {}",
-                u64::MAX, Error::from_hresult(expected)
-            ));
+            assert!(failure.runs.is_empty());
+            assert_eq!(failure.text, format!("FSR reap: sent 7, observed {}", u64::MAX));
+            assert_eq!(failure.reason.unwrap(), Error::from_hresult(expected).to_string());
         }
+    }
+
+    #[test]
+    fn launcher_removal_reason_follows_dred_and_notes_for_winner_and_loser() {
+        let gate = DredGate::new();
+        let report = |reason: &str, collect: fn() -> String| {
+            let failure = failure_details("signal failed".into(), Some(reason), &[]);
+            gate.report(DRED_WAIT, collect, |data| {
+                removal_text(failure.text, &data, "; list 0 notes unavailable", &failure.reason.unwrap())
+            })
+        };
+        let winner = report("Hung (0x887A0006)", || "; breadcrumbs".into());
+        assert_eq!(winner, "signal failed; breadcrumbs; list 0 notes unavailable; device removed: Hung (0x887A0006)");
+        let loser = report("Reset (0x887A0007)", || panic!("collected twice"));
+        assert_eq!(loser, "signal failed; another thread handled DRED; list 0 notes unavailable; device removed: Reset (0x887A0007)");
     }
 
     #[test]
