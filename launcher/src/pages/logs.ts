@@ -177,7 +177,7 @@ let pendingFrame: number | undefined
 
 function renderLogActions(): string {
   return `<div class="console-actions log-header-actions">
-    <button type="button" class="btn sm primary" data-action="copy-diagnostics">${icons.copy}<span>${tx('Copy diagnostics')}</span></button>
+    <button type="button" class="btn sm" data-action="copy-diagnostics">${icons.copy}<span>${tx('Copy diagnostics')}</span></button>
     <button type="button" class="btn sm" data-action="open-logs">${icons.folder}<span>${tx('Open Logs Folder')}</span></button>
   </div>`
 }

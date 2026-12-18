@@ -5,7 +5,7 @@ import { settingCopy } from './settings/copy'
 import { pinKeys } from '../runner-settings'
 import { presetAdvice } from '../budget'
 import { fitBadges, icons, launchFields, settingsTabs } from '../controls'
-import { currentFit, renderFitBar, renderFitHint } from '../vram-fit'
+import { currentFit, renderFitBar } from '../vram-fit'
 import { setNotice, updateSyncPill } from '../feedback'
 import { t } from '../i18n'
 import { saveConfig, saveTitleSetting } from '../persistence'
@@ -17,6 +17,7 @@ import { state } from '../state'
 import type { LaunchOptions, SettingsTab } from '../types'
 import { esc } from '../ui'
 import { type Page, views } from '../views'
+import { drawGraphicsTop, showPreset } from './settings/graphics-top'
 import { renderDlssRuntimeCallouts } from './settings/presets'
 import { renderSection } from './settings/rows'
 import { filterRow, highlighted, searchTerms } from './settings/search'
@@ -110,46 +111,46 @@ function handleLaunchInput(target: HTMLInputElement | HTMLSelectElement, key: ke
 function renderSettings(): string {
   return `<div class="settings-shell">
     <div class="tabs">
-      <kbd>Q</kbd><div class="tab-track" role="tablist" aria-label="${tx('Settings categories')}">
+      <div class="tab-track" role="tablist" aria-label="${tx('Settings categories')}">
         <span class="ul"></span>
         ${settingsTabs.map(({ id, label }) => `<button type="button" role="tab" class="tab" id="category-${id}"
           aria-controls="settings-content" data-settings-tab="${id}">${tx(label)}</button>`).join('')}
-      </div><kbd>E</kbd>
+      </div>
       <div class="grow"></div>
-      <button class="pf" popovertarget="settings-profile-bar" aria-label="${tx('Manage profiles')}">
-        <bdi id="profile-caption">${esc(profileLabel(state.config.activeProfile))}</bdi> ${icons.chevron}
-      </button>
-      <div popover id="settings-profile-bar">${renderProfileControls()}</div>
       <div class="search-wrap">
         <span class="search-icon">${icons.search}</span>
         <input type="text" class="input" id="setting-search" value="${esc(state.search)}"
-          placeholder="${tx('Search settings…')}" autocomplete="off" spellcheck="false"
+          placeholder="${tx('Find a setting')}" autocomplete="off" spellcheck="false"
           aria-label="${tx('Search settings')}" aria-keyshortcuts="/ Control+k Control+f">
-        <kbd aria-hidden="true">/</kbd>
         <button type="button" class="search-clear" id="search-clear" data-action="clear-search" aria-label="${tx('Clear search')}">${icons.close}</button>
       </div>
+      <button class="pf" popovertarget="settings-profile-bar" aria-label="${tx('Manage profiles')}" title="${tx('Settings profile')}">
+        <bdi id="profile-caption">${esc(profileLabel(state.config.activeProfile))}</bdi>${icons.chevron}
+      </button>
+      <div popover id="settings-profile-bar">${renderProfileControls()}</div>
     </div>
+    <div class="settings-scroll" id="settings-scroll">
     <div id="breadcrumb"></div>
     <div id="topbar-meta" class="settings-note"></div>
+    <div id="graphics-top" hidden></div>
     <div class="settings-layout">
       <div class="settings-content" id="settings-content"></div>
       <aside class="inspector">
+        <div id="vram-card" hidden></div>
         <div id="row-info"></div>
         <div id="inspector-notes"></div>
         <span id="row-announcement" class="spoken-value" aria-live="polite" aria-atomic="true"></span>
         <p id="next-launch" hidden>${tx('Applies on next launch')}</p>
         <div class="settings-tools">
-      <button type="button" class="btn sm" id="changed-filter" data-action="changed-filter" aria-pressed="${state.changedOnly}">
-        ${tx('Show changed')} <b id="changed-count"></b>
-      </button>
-      <button type="button" class="btn sm ghost" id="reset-tab-btn" data-action="reset-tab"
-        title="${tx('Reset section')}" aria-label="${tx('Reset section')}">
-        ${icons.revert}<span>${tx('Reset section')}</span>
-      </button>
-      <span class="sync-pill" id="settings-sync-pill" role="status"></span>
-          <button class="btn sm ghost" id="reload-ini" data-action="reload-settings" hidden>${tx('Reload INI')}</button>
+          <button type="button" class="btn sm" id="changed-filter" data-action="changed-filter" aria-pressed="${state.changedOnly}">
+            ${tx('Show changed')} <b id="changed-count"></b>
+          </button>
+          <button type="button" class="btn sm ghost" id="reset-tab-btn" data-action="reset-tab">${tx('Reset section')}</button>
+          <button type="button" class="btn sm ghost" id="reload-ini" data-action="reload-settings" hidden>${tx('Reload INI')}</button>
+          <span class="sync-pill" id="settings-sync-pill" role="status"></span>
         </div>
       </aside>
+    </div>
     </div>
   </div>`
 }
@@ -187,6 +188,43 @@ export function syncSettingsCounts(): void {
     row.classList.toggle('is-modified', changed.has(row.dataset.rowKey!))
     syncPicker(row)
   }
+  const rowReset = el('row-reset')
+  if (rowReset) rowReset.hidden = !document.querySelector('#settings-content .setting-row.focused.is-modified')
+}
+
+let vramOpen = false
+
+function drawVramCard(): void {
+  const host = el('vram-card')
+  if (!host) return
+  const filtering = !!state.search.trim() || state.changedOnly
+  const tab = parents[state.settingsTab] ?? state.settingsTab
+  const html = filtering || ['graphics', 'display', 'advanced'].includes(tab) ? renderFitBar(currentFit(), vramOpen) : ''
+  host.hidden = !html
+  replaceContent(host, html)
+  host.closest('.inspector')?.classList.toggle('vram-open', !!html && vramOpen)
+}
+
+export function toggleVramDetails(): void {
+  vramOpen = !vramOpen
+  drawVramCard()
+}
+
+/** Open the setting behind a VRAM contributor, even from another tab or a filtered list. */
+export function revealSetting(key: string): void {
+  if (!el('row-' + key)) {
+    const section = settingsSections(state.definitions.values(), state.config?.linux ? pinKeys : []).find(item => item.keys.includes(key))
+    if (!section) return
+    state.search = ''
+    state.changedOnly = false
+    state.settingsTab = section.id
+    drawSettingsTabContent()
+  }
+  const row = el('row-' + key)
+  if (!row) return
+  showRow(row)
+  row.scrollIntoView({ block: 'center' })
+  row.focus({ preventScroll: true })
 }
 
 function decorateRow(row: HTMLElement, key: string): void {
@@ -205,7 +243,14 @@ function decorateRow(row: HTMLElement, key: string): void {
 }
 
 function focusRow(event: Event): void {
-  const row = (event.target as Element).closest<HTMLElement>('.setting-row')
+  const target = event.target as Element
+  const use = target.closest<HTMLElement>('[data-use]')?.dataset.use
+  for (const part of document.querySelectorAll<HTMLElement>('.fit-track [data-segment]')) {
+    part.classList.toggle('hot', part.dataset.segment === use)
+  }
+  const look = target.closest<HTMLElement>('.look')?.dataset.profile
+  if (look && el('row-info')?.dataset.preset !== look) showPreset(look)
+  const row = target.closest<HTMLElement>('.setting-row')
   if (row && !row.classList.contains('focused')) showRow(row)
 }
 
@@ -244,20 +289,17 @@ function renderInspectorNotes(filtering: boolean, host: HTMLElement): string {
 function drawSettingsTabContent(): void {
   const host = el('settings-content')
   if (!host) return
+  const scroller = host.closest?.<HTMLElement>('.settings-scroll') ?? host
   const viewKey = `${state.settingsTab}|${state.changedOnly ? '1' : '0'}|${state.search.trim()}`
   const sameView = host.dataset.viewKey === viewKey
-  const prevScrollTop = host.scrollTop
-  const prevHadMeter = sameView && !!host.querySelector('.fit-meter')
+  const prevScrollTop = scroller.scrollTop
   const prevRow = sameView ? host.querySelector<HTMLElement>('.setting-row.focused') : null
   const prevRowKey = prevRow?.dataset.rowKey
-  const prevHostRect = sameView && typeof host.getBoundingClientRect === 'function' ? host.getBoundingClientRect() : null
+  const prevHostRect = sameView && typeof scroller.getBoundingClientRect === 'function' ? scroller.getBoundingClientRect() : null
   const prevRowRect = prevRow && prevHostRect && prevHostRect.height > 0 && typeof prevRow.getBoundingClientRect === 'function'
     ? prevRow.getBoundingClientRect()
     : null
   const prevRowOffset = prevRowRect && prevHostRect ? prevRowRect.top - prevHostRect.top : null
-  const prevRowVisible = prevRowRect && prevHostRect
-    ? prevRowRect.bottom > prevHostRect.top && prevRowRect.top < prevHostRect.bottom
-    : false
   host.dataset.viewKey = viewKey
   const input = el<HTMLInputElement>('setting-search')
   if (input && input.value !== state.search) input.value = state.search
@@ -278,8 +320,7 @@ function drawSettingsTabContent(): void {
     if (changed && !section.keys.some(key => changed.has(key))) continue
     const block = document.createElement('section')
     block.className = 'settings-group'
-    const meter = !filtering && section.id === 'graphics' ? renderFitBar(fit) + renderFitHint(fit) : ''
-    block.innerHTML = meter + renderSection(section, filtering)
+    block.innerHTML = renderSection(section, filtering)
     for (const row of block.querySelectorAll<HTMLElement>('.setting-row')) {
       const key = row.dataset.rowKey ?? row.dataset.pathRow!
       row.dataset.rowKey = key
@@ -293,9 +334,10 @@ function drawSettingsTabContent(): void {
         continue
       }
       const flagged = fit.flagged_controls.includes(key)
-      for (const badge of fitBadges(key, state.config.launch, state.hardware)) {
-        row.querySelector('.setting-label-row')?.insertAdjacentHTML('beforeend',
-          `<span class="fit-badge${flagged ? ' flagged' : ''}">${tx(badge)}</span>`)
+      // Name the settings to lower first, and only while the total is too high.
+      const badges = flagged ? fitBadges(key, state.config.launch, state.hardware) : []
+      for (const badge of badges.includes('Heavy VRAM') ? ['Heavy VRAM'] : badges) {
+        row.querySelector('.setting-label-row')?.insertAdjacentHTML('beforeend', `<span class="fit-badge">${tx(badge)}</span>`)
       }
       if ((key === 'dlssPreset' || key === 'dlssInt8') && flagged) {
         const advice = fit.reasons.find(reason => reason.key === presetAdvice)
@@ -330,33 +372,30 @@ function drawSettingsTabContent(): void {
     if (pins) pins.open = true
   }
   const fallback = terms.length ? 'setting-search' : filtering ? 'changed-filter' : 'category-' + state.settingsTab
+  const top = !filtering && state.settingsTab === 'graphics'
+  // Graphics opens on the current preset. Keep it, or the selected row, through redraws.
+  const preset = top && !prevRow ? (sameView && el('row-info')?.dataset.preset) || 'current' : undefined
+  drawGraphicsTop(fit, top)
   const selected = replaceSettingsRows(host, fragment, fallback)
   syncSettingsCounts()
-  showRow(selected)
+  if (preset) showPreset(preset === 'custom' ? undefined : preset)
+  else showRow(selected)
+  drawVramCard()
   const notes = el('inspector-notes')
   if (notes) notes.innerHTML = renderInspectorNotes(filtering, host)
   if (sameView) {
-    if ((prevScrollTop > 0 || (prevHadMeter && prevRowVisible)) && selected && prevRowKey && selected.dataset.rowKey === prevRowKey && prevRowOffset !== null
-        && typeof selected.getBoundingClientRect === 'function' && typeof host.getBoundingClientRect === 'function') {
-      const nextHostRect = host.getBoundingClientRect()
-      if (nextHostRect.height > 0) {
-        const rect = selected.getBoundingClientRect()
-        // Keep the meter visible on first mount. If it later grows at the top,
-        // move only as far as required to keep the selected control in view.
-        const delta = prevScrollTop > 0 ? rect.top - nextHostRect.top - prevRowOffset
-          : rect.bottom > nextHostRect.bottom ? rect.bottom - nextHostRect.bottom
-          : Math.min(0, rect.top - nextHostRect.top)
-        const targetScroll = Math.max(0, host.scrollTop + delta)
-        if (Math.abs(host.scrollTop - targetScroll) > 0.5) host.scrollTop = targetScroll
-      } else if (host.scrollTop !== prevScrollTop) {
-        host.scrollTop = prevScrollTop
-      }
-    } else if (host.scrollTop !== prevScrollTop) {
-      host.scrollTop = prevScrollTop
+    if (prevScrollTop > 0 && selected && prevRowKey && selected.dataset.rowKey === prevRowKey && prevRowOffset !== null
+        && typeof selected.getBoundingClientRect === 'function' && typeof scroller.getBoundingClientRect === 'function'
+        && scroller.getBoundingClientRect().height > 0) {
+      const delta = selected.getBoundingClientRect().top - scroller.getBoundingClientRect().top - prevRowOffset
+      const targetScroll = Math.max(0, scroller.scrollTop + delta)
+      if (Math.abs(scroller.scrollTop - targetScroll) > 0.5) scroller.scrollTop = targetScroll
+    } else if (scroller.scrollTop !== prevScrollTop) {
+      scroller.scrollTop = prevScrollTop
     }
   }
-  host.onpointermove = focusRow
-  host.addEventListener('focusin', focusRow)
+  scroller.onpointermove = focusRow
+  scroller.addEventListener('focusin', focusRow)
   updateSyncPill()
   views.updateChrome()
 }
@@ -371,9 +410,9 @@ export function selectSettingsSection(section: SettingsTab, selectTab: (tab: 'Se
   else selectTab('Settings')
   const canvas = el('canvas')
   if (canvas) canvas.scrollTop = 0
-  el('settings-content')?.scrollTo(0, 0)
+  el('settings-scroll')?.scrollTo(0, 0)
   if (path) focusPath(path)
-  else document.querySelector<HTMLElement>('.setting-row.focused, .version-view button')?.focus({ preventScroll: true })
+  else document.querySelector<HTMLElement>('.setting-row.focused, .version-view button, .look[tabindex="0"]')?.focus({ preventScroll: true })
 }
 
 export function handleSettingsShortcut(event: KeyboardEvent): boolean {

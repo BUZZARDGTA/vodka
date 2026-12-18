@@ -7,20 +7,22 @@ import ts from 'typescript'
 import { launcherScript, modules, statements } from './launcher-source.mjs'
 import {
   upscalingTabFields, titleSwitchOff, decorationResolution,
-  launchFields, dualsenseFields, advancedEngineFields, graphicsTabFields, friendlyDescriptions, allowsNative, defaultUpscalerMode, renderDimensions, segmentedTitleControls,
+  launchFields, dualsenseFields, advancedEngineFields, friendlyDescriptions, allowsNative, defaultUpscalerMode, renderDimensions, segmentedTitleControls,
   advancedGroups, runtimeHighlights, keybindGroups, sprintModeOptions, promptStyleOptions, autoCenterOptions, hdrSliderFields, autoPadLayoutControl, pathsReady,
 } from '../src/controls.ts'
 import { getLanguage, LAUNCHER_LANGUAGES, setLanguage, systemLocale, t } from '../src/i18n.ts'
 import { PALETTE_PRESETS } from '../src/palette.ts'
 import { bindingConflicts } from '../src/pages/settings/bindings.ts'
+import { settingCopy } from '../src/pages/settings/copy.ts'
 import { ShaderStats } from '../src/shaderStats.ts'
 
 // Resolve the extensionless imports that Vite normally handles.
 registerHooks({
   resolve(specifier, context, next) {
-    return next(specifier.startsWith('./locales/') || specifier === './i18n' ? specifier + '.ts' : specifier, context)
+    return next(specifier.startsWith('.') && !specifier.endsWith('.ts') ? specifier + '.ts' : specifier, context)
   },
 })
+const { groups } = await import('../src/pages/settings/sections.ts')
 const { backendText } = await import('../src/backend-text.ts')
 const { esc, renderChoices, renderSwitch } = await import('../src/ui.ts')
 const read = file => readFileSync(new URL(file, import.meta.url), 'utf8')
@@ -335,22 +337,21 @@ test('PlayStation input uses one localized select and preserves effects while SD
   }
 })
 
-test('Graphics groups the F9 size with its switch and translates both the label and hint', async () => {
-  assert.equal(graphicsTabFields.filter(key => key === 'panel_scale').length, 1)
-  assert.equal(graphicsTabFields[graphicsTabFields.indexOf('perfOverlay') + 1], 'panel_scale')
+test('Display groups the F9 size with its switch and translates both the label and hint', async () => {
+  const overlay = groups.display.find(([, keys]) => keys.includes('perfOverlay'))[1]
+  assert.deepEqual(overlay.slice(0, 3), ['perfOverlay', 'panel_scale', 'perf_alerts'])
   for (const code of languages) {
     const catalog = (await import('../src/locales/' + code + '.ts')).default
-    assert.ok(catalog['Performance overlay size'], code)
+    assert.ok(catalog[settingCopy.panel_scale.label], code)
+    assert.ok(catalog[launchFields.find(field => field.key === 'perfOverlay').description]?.includes('F9'), code)
     assert.ok(catalog[friendlyDescriptions.panel_scale]?.includes('F9'), code)
   }
 })
 
-test('Perf Alerts follows overlay size and localizes the native F11 hint and all three modes', async () => {
+test('All three performance alert modes and the F11 hint are localized', async () => {
   const key = 'perf_alerts'
-  assert.equal(graphicsTabFields[graphicsTabFields.indexOf('panel_scale') + 1], key)
-  const settings = read('../../crates/larp-game/src/settings.rs')
   const about = friendlyDescriptions[key]
-  const [, label] = settings.match(/key: "perf_alerts",\s*page: Page::Picture,\s*label: "([^"]+)",\s*about: "([^"]+)"/)
+  const label = settingCopy[key].label
   const options = segmentedTitleControls[key]
   assert.deepEqual(options.map(o => o.value), ['auto', 'always', 'off'])
   for (const code of languages) {
@@ -412,7 +413,7 @@ test('Frame Warp and reach show localized requirements and preserve degree choic
 
 test('the shared shell keeps preparation results and cancellation available during setup', () => {
   const render = statements.find(node => ts.isFunctionDeclaration(node) && node.name?.text === 'launchNotices')
-  const state = { tx: esc, icons: {} }
+  const state = { tx: esc, icons: {}, updateMenu: () => '' }
   const bar = statements.find(node => ts.isFunctionDeclaration(node) && node.name?.text === 'actionbar')
   runInNewContext(launcherScript(render.getText().replace(/^export /, '') + '\n' + bar.getText()), state)
   const ok = { state: 'ok' }
@@ -552,6 +553,7 @@ function titleChoiceLabels(settings) {
 
 function requiredMessages() {
   const required = new Set([...advancedGroups, ...Object.values(runtimeHighlights)])
+  for (const section of Object.values(groups)) for (const [label] of section) required.add(label)
   const stats = new ShaderStats()
   required.add(stats.label)
   stats.compatibility = true
@@ -970,7 +972,7 @@ test('conflict buttons name the binding they remove and distinguish multiple key
 
 test('aircraft bindings match F10 defaults and have translated controls', async () => {
   const runtime = read('../../crates/larp-hle/src/modules/gameinput/mnk.rs').replaceAll('\r\n', '\n')
-  const aircraft = keybindGroups.find(group => group.title === 'Vehicles & Aircraft').actions
+  const aircraft = keybindGroups.find(group => group.title === 'Vehicles and aircraft').actions
   for (const [key, pad, binding] of [
     ['AircraftPitchForward', 'LS Up', 'Shift'],
     ['AircraftPitchBack', 'LS Down', 'Ctrl'],
@@ -1032,7 +1034,7 @@ test('catalogs cover launcher controls, messages and runtime descriptions', asyn
     }
     await setLanguage(code, null)
     assert.equal(t('Play'), catalog.Play)
-    for (const key of ['Dynamic weather fix', 'Rain fix', 'Neural rendering']) {
+    for (const key of ['Dynamic weather fix', 'Rain fix', 'Neural Rendering']) {
       assert.doesNotMatch(catalog[key], /[(（]/, code + ' duplicates a row tag for ' + key)
     }
     assert.equal(backendText('containers   scanning for shaders (files scanned: 9, unique shaders: 7, processed: 4)'),

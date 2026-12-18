@@ -11,7 +11,7 @@ const names = ['runtimeInstallStatus', 'runtimePercent', 'selectedFrameGenProvid
   'showFirstRun', 'requiredSetupFailure', 'firstRunReady', 'firstRunPlayHint', 'firstRunSubtitle',
   'settingValue', 'formatChoiceLabel', 'beginPreparation', 'finishPreparation',
   'setPlayWhenDone', 'playWhenDone', 'preparationInputs', 'preparationPaths', 'shadersReady', 'isPlaying',
-  'playHeading', 'statusText', 'updateTopbarLiveChip', 'updateActionbar', 'updateShaderDrawer', 'runtimeNote', 'dlssFgStackState',
+  'playHeading', 'statusText', 'activityText', 'updateTopbarLiveChip', 'updateActionbar', 'updateShaderDrawer', 'runtimeNote', 'dlssFgStackState',
   'requestPlayAfterFocus', 'renderFactsBarInner']
 const variables = ['TITLE_CASE', 'activeInputs', 'preparedInputs', 'launchAfter', 'focusAfterStart']
 const parts = statements.filter(node =>
@@ -24,14 +24,15 @@ function fixture(nvidia = true) {
   const elements = {}
   const writes = []
   const state = {
-    profileLabel: () => 'Default', graphicsSummary: () => 'Series S · DLSS Quality · 1920×1080',
+    graphicsSummary: () => 'Series S, DLSS Quality, 1920×1080', listSeparator: () => ', ',
+    graphicsPresets: () => [{ label: 'Balanced' }], matchesPreset: () => state.preset ?? true,
     hdrSliderFields, elements, writes, hardware: { arch: 'ada' },
     ready: true, hardwarePending: false, values: { frame_rate: '40' }, pendingSettingWrites: {},
     config: { launch: { console: 'series-s', resolution: '1920x1080' }, paths: { cacheDir: 'cache' } },
     shaderStats: new ShaderStats(), telemetry: { startedAt: 1000 }, Date: { now: () => 11000 },
     setupChecks: [], selectedRuntimes: () => ({ pending: [], recommended: [] }),
     isNvidiaGpu: () => nvidia, compactGpuName: () => 'GPU', refreshSettingsViewPreservingFocus() {},
-    el: id => elements[id], icons: { play: 'play', stop: 'stop' }, esc: String, tx: (...args) => state.t(...args),
+    el: id => elements[id], icons: { play: 'play', stop: 'stop', check: 'check', warn: 'warn', clock: 'clock' }, esc: String, tx: (...args) => state.t(...args),
     t: (key, ...values) => key.replace(/\{(\d+)\}/g, (_, index) => values[index]),
     pathsReady: () => true, getLanguage: () => 'en', formatDuration: ms => String(ms),
     saveConfig: async () => { writes.push('config') },
@@ -44,8 +45,8 @@ function fixture(nvidia = true) {
 test('Play when done is consumed once and only a successful current run establishes readiness', () => {
   const s = fixture()
   assert.equal(s.shadersReady(), false)
-  assert.equal(s.playHeading()[0], 'Play')
-  assert.match(s.renderFactsBarInner(), /Shaders · Not checked/)
+  assert.equal(s.playHeading()[0], 'Ready to play')
+  assert.match(s.renderFactsBarInner(), /id="fact-shaders"[^]*Not checked[^]*data-process="shaders"[^]*id="fact-game"/)
   s.beginPreparation()
   s.setPlayWhenDone(true)
   s.process = { kind: 'shaders', active: false }
@@ -117,14 +118,18 @@ test('shader drawer distinguishes preparation, compatibility translation and fin
 
 test('footer shows the current setup, can cancel with missing data, and estimates remaining time off Play', () => {
   const s = fixture()
-  assert.equal(s.statusText(), 'Ready · Default · Series S · DLSS Quality · 1920×1080')
-  assert.equal(s.playHeading()[0], 'Play')
+  const ready = ['Ready to play', 'Balanced, Series S, DLSS Quality, 1920×1080']
+  assert.deepEqual([...s.statusText()], ready)
+  s.preset = false
+  assert.equal(s.statusText()[1], 'Custom, Series S, DLSS Quality, 1920×1080')
+  s.preset = true
+  assert.equal(s.playHeading()[0], 'Ready to play')
   s.firstRunPending = true
   assert.deepEqual([...s.playHeading()], ['Set up VODKA', 'VODKA finds most things on its own.'])
-  assert.equal(s.statusText(), 'Ready · Default · Series S · DLSS Quality · 1920×1080')
+  assert.deepEqual([...s.statusText()], ready)
   s.firstRunPending = false
   s.ready = false
-  assert.equal(s.statusText(), 'Finish setup to play')
+  assert.deepEqual([...s.statusText()], ['Finish setup to play', ''])
   s.process = { kind: 'shaders', active: true }
   for (const id of ['topbar-launch', 'launch-more', 'prepare-play', 'shader-progress', 'play-after-label', 'play-after', 'shader-pct', 'shader-eta']) {
     s.elements[id] = { classList: { toggle() {} } }
@@ -141,11 +146,11 @@ test('footer shows the current setup, can cancel with missing data, and estimate
   s.ready = true
   s.process = { kind: 'play', active: true }
   assert.equal(s.playHeading()[1], 'Changes here apply the next time you start the game. Press F10 in game to change settings now.')
-  assert.equal(s.statusText(), 'Running · 10000')
+  assert.deepEqual([...s.statusText()], ['Running · 10000', ''])
   s.process = { kind: 'play', active: false, failed: true, crash: {} }
   assert.deepEqual([...s.playHeading()], ['The game closed unexpectedly', ''])
   s.process.crash = null
-  assert.equal(s.playHeading()[0], 'Play')
+  assert.equal(s.playHeading()[0], 'Ready to play')
 })
 
 test('first run keeps a secondary menu and keyboard preparation focuses the checkbox only once', () => {
@@ -184,7 +189,7 @@ test('busy footer identifies the package and percentage regardless of prior fail
   s.starting = true
   s.packages = [{ id: 'fsr', title: 'AMD FidelityFX FSR' }]
   s.runtimeProgress = { id: 'fsr', message: 'Downloading', bytes: 6, total: 10 }
-  assert.equal(s.statusText(), 'Installing AMD FidelityFX FSR… · 60%')
+  assert.equal(s.statusText()[0], 'Installing AMD FidelityFX FSR… · 60%')
 })
 
 test('inline downloads require a known missing runtime and never offer DLSS on another GPU', () => {
@@ -271,7 +276,7 @@ test('Play can join an automatic runtime download while manual installation and 
     s.updateActionbar()
     assert.equal(s.elements['topbar-launch'].disabled, false)
     assert.match(s.elements['topbar-launch'].innerHTML, s.starting ? /Play now/ : /Play</)
-    assert.equal(s.statusText(), s.starting ? 'Installing… then starting · 44%' : 'Installing DLSS… · 44%')
+    assert.equal(s.statusText()[0], s.starting ? 'Installing… then starting · 44%' : 'Installing DLSS… · 44%')
     assert.equal(s.elements['prepare-play'].disabled, true)
   }
   s.runtimeAuto.canceling = true

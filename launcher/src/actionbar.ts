@@ -1,19 +1,21 @@
-import { profileLabel } from './profiles'
+import { graphicsPresets, matchesPreset } from './graphics-presets'
 import { graphicsSummary } from './pages/play'
 import { icons, pathsReady } from './controls'
 import { firstRunPlayHint, firstRunReady } from './pages/first-run'
-import { t } from './i18n'
+import { listSeparator, t } from './i18n'
 import { updateShaderDrawer } from './pages/play'
 import { playWhenDone, shadersReady } from './preparation'
-import { el, formatDuration, isBusyProcess, tx } from './render'
+import { el, formatDuration, tx } from './render'
 import { state } from './state'
 import { esc } from './ui'
+import { updateMenu } from './updates'
 
 function actionbar(): string {
   return `<footer class="actionbar">
+    ${updateMenu()}
     <button type="button" class="foot-status" id="foot-status" data-action="rail-status" title="${tx('Show details')}" hidden>
-      <span class="dot" id="rail-status-dot"></span>
-      <span class="rail-status-text" id="rail-status-text"></span>
+      <strong id="rail-status-text"></strong>
+      <span id="rail-status-detail"></span>
     </button>
     <div class="shader-progress" id="shader-progress" hidden>
       <div><span id="shader-pct" class="shader-pct">…</span><span id="shader-eta"></span></div>
@@ -41,7 +43,16 @@ function actionbar(): string {
   </footer>`
 }
 
-function statusText(): string {
+/** What the launcher is doing, then the setup a Play click would use. */
+function statusText(): [string, string] {
+  const activity = activityText()
+  if (activity) return [activity, '']
+  if (!firstRunReady()) return [firstRunPlayHint(), '']
+  const preset = graphicsPresets().find(matchesPreset)
+  return [t('Ready to play'), [preset ? t(preset.label) : t('Custom'), graphicsSummary()].join(listSeparator())]
+}
+
+function activityText(): string {
   if (state.stopping) return t('Stopping…')
   if (state.process?.active) {
     if (state.process.kind === 'profile') return t('NV Profile…')
@@ -61,19 +72,17 @@ function statusText(): string {
       ? label + ' · ' + Math.min(100, Math.round(progress.bytes * 100 / progress.total)) + '%'
       : label
   }
-  if (state.starting) return t('Starting…')
-  if (!firstRunReady()) return firstRunPlayHint()
-  return [t('Ready'), profileLabel(state.config.activeProfile), graphicsSummary()].join(' · ')
+  return state.starting ? t('Starting…') : ''
 }
 
 function updateTopbarLiveChip(): void {
   const status = el('foot-status')
   if (!status) return
-  const text = statusText()
-  status.hidden = !text
-  status.title = text
-  el('rail-status-text')!.textContent = text.replace(/\d+×\d+/g, size => '⁦' + size + '⁩')
-  el('rail-status-dot')!.className = state.stopping || (!state.ready && !isBusyProcess()) ? 'dot warn' : 'dot live'
+  const [title, detail] = statusText()
+  status.hidden = false
+  status.title = detail || title
+  el('rail-status-text')!.textContent = title
+  el('rail-status-detail')!.textContent = detail.replace(/\d+×\d+/g, size => '⁦' + size + '⁩')
 }
 
 let focusAfterStart = false

@@ -47,7 +47,7 @@ test('trim and undo contain only affected controls and skip inactive features an
   const values = Object.freeze({ ...stacked })
   const fit = evaluateConfigFit(ampere, cfg, values)
   assert.equal(fit.estimated_gb * 1024, 11076)
-  assert.equal(fit.segments.find(s => s.id === 'neural_rendering').labelKey, 'Neural rendering')
+  assert.equal(fit.segments.find(s => s.id === 'neural_rendering').labelKey, 'Neural Rendering')
   assert.deepEqual(fit.trim_actions.map(a => a.key), [
     'neural_rendering', 'ray_reconstruction', 'frame_warp', 'dlssPreset', 'texture_detail', 'texture_detail', 'frame_generation', 'upscaler_mode',
   ])
@@ -151,7 +151,7 @@ const profileHandlers = statements.filter(node => ts.isFunctionDeclaration(node)
 const script = launcherScript([...view.statements.filter(node => !ts.isImportDeclaration(node)), ...graphics, ...profileHandlers]
   .map(node => node.getText().replace(/^export /, '')).join('\n'))
 
-function fixture(storage = new Map()) {
+function fixture() {
   const app = {
     config: config({ console: 'series-x', dlssPreset: 'M' }), hardware: ampere, hardwarePending: false,
     isNvidiaGpu: () => true, dlssFgStackState: () => ({}), t: String, refreshSettingsViewPreservingFocus() {},
@@ -159,25 +159,32 @@ function fixture(storage = new Map()) {
     settingsLoaded: true, values: { ...stacked }, pendingSettingWrites: {}, writes: [], evaluateConfigFit, trimEdits, fitSignature,
     tx: (key, ...params) => key.replace(/\{(\d+)\}/g, (_, index) => params[index]), icons: { close: 'X' },
     getLanguage: () => 'en', updateQuickGraphics() {}, saveConfig: async () => {},
-    localStorage: { getItem: k => storage.get(k), setItem: (k, v) => storage.set(k, v), removeItem: k => storage.delete(k) },
     flushSettingWrites() { app.writes.push(app.pendingSettingWrites); app.pendingSettingWrites = {} },
   }
   runInNewContext(script, app)
   return app
 }
 
-test('the over-budget warning appears once, moves into the meter on dismissal and keeps compute advice', () => {
+test('the VRAM card holds the over-budget warning and compute advice, the headline only the trim', () => {
   const app = fixture()
   app.values.ray_reconstruction = 'off'
   const fit = app.currentFit()
   assert.equal(fit.verdict, 'over')
   assert.equal(fit.reasons[1].key, presetAdvice)
-  assert.match(app.renderFitBar(fit), /Try preset K/)
-  assert.doesNotMatch(app.renderFitBar(fit), /Likely too much/)
-  assert.match(app.renderFitHint(fit), /Likely too much/)
-  app.handleFitAction('dismiss-fit')
-  assert.equal(app.renderFitHint(), '')
-  assert.match(app.renderFitBar(app.currentFit()), /Likely too much.*Try preset K/s)
+  assert.match(app.renderFitBar(fit), /Likely too much.*Try preset K/s)
+  assert.match(app.renderFitHint(fit), /trim-fit/)
+  assert.doesNotMatch(app.renderFitHint(fit), /Likely too much/)
+})
+
+test('the VRAM card lists what uses VRAM biggest first and opens only on request', () => {
+  const app = fixture()
+  const fit = app.currentFit()
+  const bar = app.renderFitBar(fit)
+  assert.match(bar, /aria-expanded="false"[^]*id="vram-uses" hidden/)
+  assert.match(app.renderFitBar(fit, true), /aria-expanded="true"[^]*id="vram-uses">/)
+  const sizes = [...bar.matchAll(/data-use="[^"]+">\s*<span>[^<]+<\/span> <bdi>([\d.]+) GB/g)].map(m => Number(m[1]))
+  assert.equal(sizes.length, fit.segments.filter(part => part.id !== 'proDetail').length)
+  assert.deepEqual(sizes, [...sizes].sort((a, b) => b - a))
 })
 
 test('a partial trim leaves the warning in the meter and the confirmation with Undo in the hint', () => {
@@ -190,12 +197,9 @@ test('a partial trim leaves the warning in the meter and the confirmation with U
   assert.doesNotMatch(app.renderFitHint(), /Likely too much/)
 })
 
-test('only over shows a hint, dismissal survives restart and unrelated changes, then expires', () => {
-  const storage = new Map()
-  let app = fixture(storage)
+test('only over offers a trim and never from temporary startup values', () => {
+  const app = fixture()
   assert.match(app.renderFitHint(), /trim-fit/)
-  app.handleFitAction('dismiss-fit')
-  app = fixture(storage)
   app.hardwarePending = true
   assert.equal(app.renderFitHint(), '')
   app.hardwarePending = false
@@ -207,7 +211,7 @@ test('only over shows a hint, dismissal survives restart and unrelated changes, 
   app.values = { ...stacked }
   app.settingsLoaded = true
   app.values.frame_rate = '40'
-  assert.equal(app.renderFitHint(), '')
+  assert.match(app.renderFitHint(), /trim-fit/)
   app.values.frame_generation = '3x'
   assert.match(app.renderFitHint(), /trim-fit/)
   app.values.frame_generation = '4x'
@@ -257,12 +261,10 @@ test('one click trim and Undo preserve intervening FPS edits and discard stale U
   assert.equal(app.values.frame_generation, '2x')
 })
 
-test('trim clears INT8 on the launch config, undo restores it and mode changes invalidate dismissal', () => {
+test('trim clears INT8 on the launch config, undo restores it', () => {
   const app = fixture()
   app.config = config({ console: 'series-x', dlssInt8: 'm-perf' })
   app.values = { ray_reconstruction: 'on' }
-  app.handleFitAction('dismiss-fit')
-  assert.equal(app.renderFitHint(), '')
   app.config.launch.dlssInt8 = 'm-int8'
   assert.match(app.renderFitHint(), /trim-fit/)
   app.handleFitAction('trim-fit')
@@ -288,8 +290,7 @@ test('trim restores inherited texture detail and never offers a no-op at a low c
   app.values.texture_detail = '2 levels down'
   app.values.upscaler_mode = 'performance'
   assert.equal(app.currentFit().verdict, 'over')
-  assert.doesNotMatch(app.renderFitHint(), /trim-fit/)
-  assert.match(app.renderFitHint(), /dismiss-fit/)
+  assert.equal(app.renderFitHint(), '')
 })
 
 test('only a matching run narrows the range and reports pressure', () => {

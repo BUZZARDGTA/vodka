@@ -10,23 +10,12 @@ import { state } from './state'
 import { views } from './views'
 import './vram-fit.css'
 
-const storageKey = 'vodka.dismissedVramFit'
-let dismissed: string | null = null
-try { dismissed = localStorage.getItem(storageKey) } catch { /* session only */ }
 let lastTrim: { signature: string; dataDir: string; undo: GraphicsPreset } | undefined
 
 // Identical fit signatures can belong to different profiles.
 export function clearTrimUndo(profileChanged = false): void {
   if (profileChanged) clearPresetHistory()
   lastTrim = undefined
-}
-
-function rememberDismissal(signature: string | null) {
-  dismissed = signature
-  try {
-    if (signature) localStorage.setItem(storageKey, signature)
-    else localStorage.removeItem(storageKey)
-  } catch { /* session only */ }
 }
 
 function fitValues() {
@@ -39,11 +28,10 @@ function signature() {
 
 export function currentFit(): ConfigFit {
   // Hardware detection and the first settings read race at startup. Don't
-  // discard a dismissal or offer to trim based on temporary defaults.
+  // offer to trim based on temporary defaults.
   const hardware = state.settingsLoaded && !state.hardwarePending ? state.hardware : undefined
   if (hardware) {
     const key = signature()
-    if (dismissed && dismissed !== key) rememberDismissal(null)
     if (lastTrim && (lastTrim.signature !== key || lastTrim.dataDir !== state.config.paths.dataDir)) lastTrim = undefined
   }
   return evaluateConfigFit(hardware, state.config, fitValues(), state.vramObserved)
@@ -57,41 +45,50 @@ function reasonText({ key, params }: ConfigFit['reasons'][number]) {
   return tx(key, ...params.map(value => Number.isFinite(Number(value)) ? number(Number(value)) : value))
 }
 
-function hintShowsWarning(fit: ConfigFit): boolean {
-  return fit.verdict === 'over' && !dismissed && !lastTrim
+/** What uses VRAM, biggest first. PS5 Pro detail is part of the console choice. */
+function contributors(fit: ConfigFit) {
+  const pro = fit.segments.find(part => part.id === 'proDetail')?.gb ?? 0
+  return fit.segments.filter(part => part.id !== 'proDetail')
+    .map(part => part.id === 'console' && pro ? { ...part, gb: part.gb + pro, labelKey: 'PS5 Pro' } : part)
+    .sort((a, b) => b.gb - a.gb)
 }
 
-export function renderFitBar(fit: ConfigFit): string {
+export function renderFitBar(fit: ConfigFit, open = false): string {
   if (!fit.budget_gb) return ''
-  const reasons = hintShowsWarning(fit) ? fit.reasons.slice(1) : fit.reasons
   const scale = Math.max(fit.estimated_gb, fit.total_vram_gb, fit.budget_gb)
   const last = fit.observed
   const uncertainty = last ? 0.15 : 0.3
-  const range = tx('About {0}-{1} GB of ~{2} GB', number(fit.estimated_gb - uncertainty),
-    number(fit.estimated_gb + uncertainty), number(fit.budget_gb))
+  const [low, high] = [fit.estimated_gb - uncertainty, fit.estimated_gb + uncertainty].map(number)
+  const range = tx('About {0}-{1} GB of ~{2} GB', low, high, number(fit.budget_gb))
   const history = last && tx(last.maxPressureLevel <= 1 && last.overTargetSamples * 100 <= last.totalSamples
     ? 'Last run: {0} GB peak of {1} GB (no memory slowdowns)'
     : 'Last run: {0} GB peak of {1} GB (memory pressure seen)',
     number(last.peakUsedMb / 1024), number(fit.budget_gb))
   const detail = fitValues().texture_detail
-  const verdict = ['1 level down', '2 levels down'].includes(detail) ? tx('Fits.') : tx('Fits. Full texture detail.')
+  const reasons = fit.verdict === 'fits'
+    ? [['1 level down', '2 levels down'].includes(detail) ? tx('Fits.') : tx('Fits. Full texture detail.')]
+    : fit.reasons.map(reasonText)
   const percent = (gb: number) => 100 * gb / scale
   // Keep all contributors visible even if the estimate exceeds physical memory.
-  const shade = (index: number) => '--shade:' + [78, 48, 100, 59, 90, 52, 100, 66][index] + '%'
-  const parts = fit.segments.map((part, index) =>
-    `<i style="width:${percent(part.gb)}%;${shade(index)}"></i>`).join('')
-  const legend = fit.segments.map((part, index) =>
-    `<span style="${shade(index)}">${tx(part.labelKey)} <bdi>${number(part.gb)}</bdi></span>`).join('')
-  return `<div class="fit-meter ${fit.verdict}">
-    <div class="fit-summary"><strong>${tx('Approx. VRAM fit')}</strong>
-      <span>${range}</span>
+  const parts = contributors(fit)
+  const spread = Math.min(uncertainty, scale - fit.estimated_gb)
+  return `<section class="fit-meter ${fit.verdict}${open ? ' open' : ''}" aria-label="${tx('Approx. VRAM fit')}">
+    <button type="button" id="vram-toggle" data-action="toggle-vram" aria-expanded="${open}" aria-controls="vram-uses"
+      title="${tx('Show what uses VRAM')}" aria-label="${tx('VRAM')} · ${range}">
+      <strong>${tx('VRAM')}</strong>
+      <span class="fit-range">${tx('{0} of {1} GB', '\u0000', number(fit.budget_gb)).replace('\u0000', `<b>${low}–${high}</b>`)}</span>
+      ${icons.chevron}
+    </button>
+    <div class="fit-track" aria-hidden="true" style="--limit:${percent(fit.budget_gb)}%">${
+      parts.map(part => `<i data-segment="${part.id}" style="width:${percent(part.gb)}%"></i>`).join('')
+    }${spread > 0 ? `<i class="fit-spread" style="width:${percent(spread)}%"></i>` : ''}</div>
+    <div class="fit-uses" id="vram-uses"${open ? '' : ' hidden'}>
+      ${reasons.map(text => `<p class="fit-reason">${text}</p>`).join('')}
+      ${parts.map(part => `<button type="button" id="uses-${part.id}" data-use="${part.id}">
+        <span>${tx(part.labelKey)}</span> <bdi>${tx('{0} GB', number(part.gb))}</bdi></button>`).join('')}
+      ${history ? `<p class="fit-history">${history}</p>` : ''}
     </div>
-    <div class="fit-track" aria-hidden="true" style="--limit:${percent(fit.budget_gb)}%">${parts}</div>
-    ${history ? `<div class="fit-history">${history}</div>` : ''}
-    ${fit.verdict === 'fits' ? `<div class="fit-reason">${verdict}</div>` : ''}
-    <div class="fit-legend">${legend}</div>
-    ${reasons.map(reason => `<div class="fit-reason">${reasonText(reason)}</div>`).join('')}
-  </div>`
+  </section>`
 }
 
 // Try a smaller texture adjustment before changing profiles. Keep the tier and frame generation
@@ -130,24 +127,19 @@ function lowerTier(fit: ConfigFit) {
   return result.estimated_gb < fit.estimated_gb ? edit : undefined
 }
 
+/** The action beside the headline: trim when over budget, then undo that trim. */
 export function renderFitHint(fit = currentFit()): string {
-  const over = hintShowsWarning(fit)
-  if (!fit.budget_gb || (!lastTrim && !over)) return ''
-  return `<div class="fit-hint${over ? ' over' : ''}">
-    <span>${over ? reasonText(fit.reasons[0]) : tx('Graphics settings trimmed.')}</span>
-    ${lastTrim ? `<button type="button" class="link-btn" data-action="undo-fit">${tx('Undo')}</button>`
-      : fit.trim_actions.length ? `<button type="button" class="link-btn" data-action="trim-fit">${tx('Trim to fit')}</button>` : ''}
-    <button type="button" class="btn sm ghost icon-only" data-action="dismiss-fit" aria-label="${tx('Dismiss')}">${icons.close}</button>
-  </div>`
+  if (!fit.budget_gb) return ''
+  if (lastTrim) return `<span class="fit-hint">${tx('Graphics settings trimmed.')}
+    <button type="button" class="link-btn" id="undo-fit" data-action="undo-fit">${tx('Undo')}</button></span>`
+  return fit.verdict === 'over' && fit.trim_actions.length
+    ? `<button type="button" class="link-btn" id="trim-fit" data-action="trim-fit">${tx('Trim to fit')}</button>` : ''
 }
 
-export function handleFitAction(action: 'trim-fit' | 'undo-fit' | 'dismiss-fit') {
+export function handleFitAction(action: 'trim-fit' | 'undo-fit') {
   if (!state.settingsLoaded || state.hardwarePending || !state.hardware || state.editingProfile) return
   const fit = currentFit()
-  if (action === 'dismiss-fit') {
-    if (fit.verdict === 'over') rememberDismissal(signature())
-    lastTrim = undefined
-  } else if (action === 'undo-fit' && lastTrim) {
+  if (action === 'undo-fit' && lastTrim) {
     applyPreset(lastTrim.undo)
     lastTrim = undefined
   } else if (action === 'trim-fit' && fit.verdict === 'over' && fit.trim_actions.length && !lastTrim) {

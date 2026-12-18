@@ -5,8 +5,11 @@
 **Upgrade from v0.7.7.** Keep your shader cache. Across all 25,904 verified programs, 190 NVIDIA shader outputs (99.3% unchanged) and 9,073 to 9,863 AMD shader outputs (61.9% to 65.0% unchanged, due to the global AMD plain-branch terrain fix) differ from v0.7.7, so compatible cached translations and driver pipelines stay reusable. Allow a brief first-launch pass to prepare the changed shaders.
 
 ### Launcher and controls
+- Press **F9** to see the running VODKA version. The full overlay shows frame times as a line graph and marks hitches. Use the mouse in **F10** to switch between **Graphics**, **Display**, **Controls**, **Key bindings** and **Advanced**. Clearer warnings explain what slows the game and suggest what to change. Press **F11** to dismiss them.
 - The redesigned single-window launcher opens with H5 branding and the Dawn startup splash. Find resolution and HDR in **Settings → Display** and game, save and cache paths in **Settings → Launcher → Folders**. Simplify the wording across all 13 locales.
 - In **Settings → Graphics**, choose **Console quality** (Series S, Series X or PS5 Pro) independently of the **Quality preset** (Max FPS, Performance, Balanced or Quality). **Undo** restores only the settings affected by the last console profile or preset change in the current session.
+- Settings pages use one layout: presets on top, all settings below and an info panel that says what the selected setting does to FPS, VRAM and input lag. Open the **VRAM** card to see what uses the most and jump to that setting. **Trim to fit** appears when the total is too high.
+- See the installed version and check for updates at the bottom left on every page.
 - Automatically install missing runtimes recommended for your GPU. Review optional downloads and repair existing files under **System → Runtimes**.
 - On Windows, **Auto** resolution accounts for the primary monitor and console profile. When reducing draw distance, keep object LOD at or above 0.5 unless the game already uses a lower value. Add a **120 FPS** cap.
 - Pass `--console` to offline shader preparation so Series S prepares the same pipelines it uses in game. Clear stale frame generation overrides on Linux. At startup, rotate `launcher.log` to `launcher.log.1` when it exceeds 5 MiB.

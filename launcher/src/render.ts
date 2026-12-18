@@ -55,6 +55,8 @@ const TITLE_CASE: Values = {
   high: 'High',
   ultra: 'Ultra',
   full: 'Full',
+  '1 level down': 'Half',
+  '2 levels down': 'Quarter',
 }
 
 function el<T extends HTMLElement = HTMLElement>(id: string): T | null {
@@ -300,7 +302,7 @@ function getFieldDimState(key: string): { disabled: boolean; offHint?: string } 
     if (!['default', 'dlss', 'fsr', 'xess'].includes(up)) {
       return { disabled: true, offHint: t('Choose DLSS, FSR or XeSS to adjust this.') }
     }
-    if (key === 'neural_rendering_scale' && !enabled) return { disabled: true, offHint: t('Turn on {0} first.', t('Neural rendering')) }
+    if (key === 'neural_rendering_scale' && !enabled) return { disabled: true, offHint: t('Turn on {0} first.', t('Neural Rendering')) }
   }
   if (!isNvidiaGpu() && ['dlssPreset', 'dlssInt8', 'ray_reconstruction', 'reflex', 'mfgUnlocker', 'useMfgUnlocker'].includes(key)) {
     return { disabled: true, offHint: t('DLSS needs an RTX card. FSR works on most GPUs.') }
@@ -546,7 +548,7 @@ function renderTitleSettingRow(def: Definition): string {
         </div>
         ${desc ? '<p class="setting-desc">' + tx(desc) + '</p>' : ''}
         ${def.key === 'draw_scale' && settingValue('lod_scale') !== 'default' ? `<p class="setting-desc">
-          ${tx('Object distance is pinned in Experimental.')}
+          ${tx('Object distance is set separately under {0}.', t('Engine overrides'))}
           <button type="button" class="link-btn" data-revert-kind="setting" data-revert-key="lod_scale">${tx('Reset')}</button>
         </p>` : ''}
       </div>

@@ -716,7 +716,7 @@ pub fn validate_and_normalize(mut b: Bindings) -> Result<Bindings> {
 
 pub fn format_ini(b: &Bindings) -> String {
     let mut out = String::new();
-    out.push_str("# Edit while the game is closed, or live via F10 -> Controls.\n");
+    out.push_str("# Edit while the game is closed, or live via F10 -> Key bindings.\n");
     out.push_str("# Multiple keys for one button are separated by commas. Mouse1 = left, Mouse2 = right.\n");
     out.push_str(&format!(
         "# These actions accept only one key each: {}\n",

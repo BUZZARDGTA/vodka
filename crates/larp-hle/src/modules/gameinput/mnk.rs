@@ -27,10 +27,10 @@ use super::{
     VIEW, X, Y,
 };
 use crate::native_actions::{PadLayout, StickContext, TriggerContext};
+use crate::settings::pointer;
 use crate::vehicle::{AutoCenterMode, Seat};
 
-/// The settings menu (F10) takes the input: the mouse rests and the cursor
-/// is left free. Set by the poll (`menu_input`).
+/// F10 owns input, including the poll that consumes the closing press.
 pub(super) static MENU_OPEN: AtomicBool = AtomicBool::new(false);
 // Native actions poll virtual keys separately from GameInput's filtered list.
 pub(crate) static CLOSING_INPUTS: AtomicU32 = AtomicU32::new(0);
@@ -47,7 +47,7 @@ pub(crate) fn closing_key(vk: u8, closing: u32) -> bool {
 static FORCE_ON_FOOT_MODE: AtomicBool = AtomicBool::new(false);
 /// `F6` toggles manual cursor unlock so the player can free the mouse anytime.
 static USER_UNLOCKED: AtomicBool = AtomicBool::new(false);
-/// True while `F10 -> Controls` is listening for the next key or Mouse1..Mouse5 click.
+/// True while F10 is listening for a new binding.
 static REBIND_CAPTURING: AtomicBool = AtomicBool::new(false);
 /// Captures a Mouse1..Mouse5 click (VK 1, 2, 4, 5, 6) during `REBIND_CAPTURING`.
 static REBIND_MOUSE_VK: AtomicU8 = AtomicU8::new(0);
@@ -55,8 +55,8 @@ static REBIND_MOUSE_VK: AtomicU8 = AtomicU8::new(0);
 static CONFIG_REV: AtomicU64 = AtomicU64::new(1);
 
 pub(crate) fn set_capturing_rebind(on: bool) {
-    REBIND_CAPTURING.store(on, Release);
     REBIND_MOUSE_VK.store(0, Relaxed);
+    REBIND_CAPTURING.store(on, Release);
 }
 
 pub(crate) fn take_rebind_mouse_vk() -> Option<u8> {
@@ -148,16 +148,16 @@ pub(crate) fn forget_buttons() {
 /// A mouse button's message: its virtual key and whether it went down.
 fn button_message(message: u32, wparam: usize) -> Option<(u8, bool)> {
     Some(match message {
-        wm::WM_LBUTTONDOWN => (1u8, true),
+        wm::WM_LBUTTONDOWN | wm::WM_LBUTTONDBLCLK => (1u8, true),
         wm::WM_LBUTTONUP => (1u8, false),
-        wm::WM_RBUTTONDOWN => (2, true),
+        wm::WM_RBUTTONDOWN | wm::WM_RBUTTONDBLCLK => (2, true),
         wm::WM_RBUTTONUP => (2, false),
-        wm::WM_MBUTTONDOWN => (4, true),
+        wm::WM_MBUTTONDOWN | wm::WM_MBUTTONDBLCLK => (4, true),
         wm::WM_MBUTTONUP => (4, false),
         // The high word of `wparam`: XBUTTON1 is Mouse4, XBUTTON2 Mouse5.
-        wm::WM_XBUTTONDOWN | wm::WM_XBUTTONUP => {
+        wm::WM_XBUTTONDOWN | wm::WM_XBUTTONDBLCLK | wm::WM_XBUTTONUP => {
             let which = ((wparam >> 16) & 0xffff) as u16;
-            (if which == 2 { 6 } else { 5 }, message == wm::WM_XBUTTONDOWN)
+            (if which == 2 { 6 } else { 5 }, message != wm::WM_XBUTTONUP)
         }
         _ => return None,
     })
@@ -170,7 +170,7 @@ fn rebind_button(message: u32, wparam: usize, swallowed: &AtomicU32, captured: &
         return false;
     };
     swallowed.fetch_or(1 << vk, Relaxed);
-    captured.store(vk, Release);
+    let _ = captured.compare_exchange(0, vk, Release, Relaxed);
     true
 }
 
@@ -338,6 +338,34 @@ pub(crate) fn menu_open() -> bool {
     MENU_OPEN.load(Acquire)
 }
 
+fn held_buttons() -> u32 {
+    let physical = [1u8, 2, 4, 5, 6]
+        .into_iter()
+        // SAFETY: plain Win32 queries for physical mouse buttons.
+        .filter(|vk| unsafe { GetAsyncKeyState((*vk).into()) } < 0)
+        .fold(0u32, |v, vk| v | 1 << vk);
+    logical_buttons(physical, buttons_swapped())
+}
+
+/// The menu owns the mouse through the poll that consumes its closing press.
+pub(super) fn set_menu_open(open: bool) {
+    if open == menu_open() {
+        return;
+    }
+    if open {
+        MENU_OPEN.store(true, Release);
+        super::menumouse::cancel();
+        forget_buttons();
+        crate::mouselook::set_captured(std::ptr::null_mut(), false);
+    } else {
+        // Include buttons already down at open, or pressed outside the client.
+        // Both the pad and native aim read these independently of messages.
+        SWALLOWED.fetch_or(held_buttons(), Relaxed);
+        crate::mouselook::clear_motion();
+        MENU_OPEN.store(false, Release);
+    }
+}
+
 /// The native look's settings (`crate::mouselook`): `NativeAim` (1, or 0
 /// for the right stick only), `AimSensitivity` (radians per mouse count,
 /// unset: 0.0015), `InvertY` (0 or 1) and `MenuMouse` (1, or 0 for the
@@ -373,6 +401,20 @@ pub enum PromptMode {
 impl PromptMode {
     pub(crate) const ALL: [Self; 4] = [Self::Auto, Self::Keys, Self::Xbox, Self::PlayStation];
 
+    /// Only a recognized override takes precedence over bindings.ini.
+    pub fn from_env() -> Option<Self> {
+        std::env::var("LARP_PROMPTS").ok().as_deref().and_then(Self::parse_env)
+    }
+
+    fn parse_env(s: &str) -> Option<Self> {
+        let value = s.trim();
+        if ["0", "off", "none"].iter().any(|alias| value.eq_ignore_ascii_case(alias)) {
+            Some(Self::Xbox)
+        } else {
+            Self::parse(value)
+        }
+    }
+
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Auto => "auto",
@@ -391,6 +433,24 @@ impl PromptMode {
             _ => return None,
         })
     }
+}
+
+#[test]
+fn prompt_overrides_preserve_aliases_and_unknown_values_fall_through() {
+    use PromptMode::*;
+    for (values, mode) in [
+        (&[" auto "][..], Auto),
+        (&["keys", "keycaps", "Keyboard", "kb"], Keys),
+        (&["xbox", "0", " OFF ", "none"], Xbox),
+        (&["playstation", "ps", "DualSense"], PlayStation),
+    ] {
+        for value in values {
+            assert_eq!(PromptMode::parse_env(value), Some(mode));
+        }
+    }
+    assert_eq!(PromptMode::parse_env("unknown"), None);
+    assert_eq!(PromptMode::parse_env(""), None);
+    assert_eq!(PromptMode::parse("off"), None);
 }
 
 /// Vehicle controls settings (`crate::vehicle`), from `bindings.ini`:
@@ -438,7 +498,7 @@ impl Default for NativeActionSettings {
     }
 }
 
-/// Metadata for each live-rebindable control shown in `F10 -> Controls`.
+/// Metadata for each live-rebindable control shown in `F10 -> Key bindings`.
 #[derive(Clone, Copy)]
 pub(crate) struct ControlMeta {
     pub key: &'static str,
@@ -494,7 +554,7 @@ pub(crate) const CONTROLS: &[ControlMeta] = &[
 const DEFAULT_AIM_SENSITIVITY: f32 = 0.0015;
 
 const DEFAULT_BINDINGS_INI: &str = "\
-# Save to reload bindings while playing, or use F10 -> Controls.
+# Save to reload bindings while playing, or use F10 -> Key bindings.
 # Restart to change Enabled, NativeAim, MenuMouse or prompt icons.
 # Live hotkeys: F5 = on-foot mode, F6 = cursor lock, F8 = auto-center, [/] = AimSensitivity
 Sensitivity = 0.135
@@ -1235,6 +1295,8 @@ struct LiveStore {
     // Serialize writers separately. Polls refreshing their snapshot never wait on file I/O.
     raw_text: Mutex<String>,
     bindings: Mutex<Arc<Bindings>>,
+    /// As loaded: what the parts read only at startup run with.
+    started: Arc<Bindings>,
 }
 
 /// Resolves an existing `bindings.ini` (env override -> package root -> exe dir ->
@@ -1359,10 +1421,12 @@ fn store() -> Option<&'static LiveStore> {
                         "mouse and keyboard: on, as bindings.ini binds them"
                     );
                     watch_bindings();
+                    let started = Arc::new(b);
                     Some(LiveStore {
                         path,
                         raw_text: Mutex::new(raw_text),
-                        bindings: Mutex::new(Arc::new(b)),
+                        bindings: Mutex::new(started.clone()),
+                        started,
                     })
                 }
                 Err(e) => {
@@ -1528,6 +1592,11 @@ pub fn prompt_mode() -> PromptMode {
             .and_then(|text| parse(&text).ok())
             .map_or(PromptMode::Auto, |b| controller_prompts(&b))
     })
+}
+
+/// The icon style and the auto-center mode this run started with.
+pub(crate) fn started_with() -> Option<(PromptMode, AutoCenterMode)> {
+    store().map(|live| (live.started.prompts, live.started.vehicle.auto_center))
 }
 
 pub(crate) fn set_prompt_mode(mode: PromptMode) -> Result<PathBuf, String> {
@@ -1846,8 +1915,20 @@ pub(crate) fn set_binding(control_key: &str, vk: Option<u8>) -> Result<PathBuf, 
     mutate_key(control_key, aliases, &val)
 }
 
+/// Puts one control back to its default keys, which may be several.
+pub(crate) fn reset_binding(meta: &ControlMeta) -> Result<PathBuf, String> {
+    mutate_key(meta.key, meta.aliases, meta.default_text)
+}
+
 pub(crate) fn reset_defaults() -> Result<PathBuf, String> {
-    save_edit(|_| Ok(DEFAULT_BINDINGS_INI.to_owned()))
+    save_edit(|text| {
+        // LARP_PROMPTS only covers the saved icon style for this run.
+        if PromptMode::from_env().is_some() {
+            let saved = parse_bindings(text, true)?.prompts;
+            return Ok(upsert_ini_key(DEFAULT_BINDINGS_INI, "Prompts", &[], saved.as_str()));
+        }
+        Ok(DEFAULT_BINDINGS_INI.to_owned())
+    })
 }
 
 /// The cursor is hidden: mouse and keyboard on, F10 closed, not unlocked via F6,
@@ -2469,15 +2550,7 @@ pub(super) fn sample(keys: &[KeyState], taps: &mut Taps) -> Option<Sample> {
     m.sync_window(hwnd as usize, &LATCHED, taps);
     // The mouse buttons held now, a bit per virtual key, as the window's
     // messages name them (logical): see `logical_buttons`.
-    let swapped = buttons_swapped();
-    // SAFETY: plain Win32 queries.
-    let held_buttons = logical_buttons(
-        [1u8, 2, 4, 5, 6]
-            .into_iter()
-            .filter(|vk| unsafe { GetAsyncKeyState((*vk).into()) } < 0)
-            .fold(0u32, |v, vk| v | 1 << vk),
-        swapped,
-    );
+    let held_buttons = held_buttons();
     // On the title's menus and map the mouse is theirs (`menumouse`): its
     // buttons and wheel are not the bindings'. Back in the world, a button
     // still held from a menu's click does nothing until let go.
@@ -2851,10 +2924,15 @@ pub(super) fn update_pad_cursor(pad: bool, keyboard: bool) {
     static PAD_HELD: AtomicBool = AtomicBool::new(false);
     let pressed = !PAD_HELD.swap(pad, Relaxed) && pad;
     let was = PAD_CURSOR_HIDDEN.load(Relaxed);
-    let hide = pad_cursor_hidden(was, pressed, keyboard, menu_open() || user_unlocked());
+    let hide = pad_cursor_hidden(was, pressed, keyboard, user_unlocked());
     if hide == was {
         return;
     }
+    PAD_CURSOR_HIDDEN.store(hide, Relaxed);
+    refresh_cursor();
+}
+
+pub(super) fn refresh_cursor() {
     // SAFETY: only post a cursor refresh to our own foreground client area.
     unsafe {
         let hwnd = wm::GetForegroundWindow();
@@ -2875,25 +2953,78 @@ pub(super) fn update_pad_cursor(pad: bool, keyboard: bool) {
             PAD_CURSOR_HIDDEN.store(false, Relaxed);
             return;
         }
-        PAD_CURSOR_HIDDEN.store(hide, Relaxed);
         if wm::PostMessageW(hwnd, wm::WM_SETCURSOR, hwnd as usize, wm::HTCLIENT as isize) == 0 {
             PAD_CURSOR_HIDDEN.store(false, Relaxed);
         }
     }
 }
 
-/// The windows' message handler (`larp_gpu::on_window_input`): mouse
-/// buttons and the wheel noted, the buttons forgotten with the focus, and
-/// the cursor hidden over the client area while the look holds it. Every
-/// message but a hidden cursor's goes on to the window as before.
+fn show_arrow() {
+    // SAFETY: on the window's thread, using the shared system arrow.
+    unsafe { wm::SetCursor(wm::LoadCursorW(std::ptr::null_mut(), wm::IDC_ARROW)) };
+}
+
+/// Run before both the bindings switch and the title's menu/map routing.
+/// WM_INPUT still reaches the default procedure for buffer cleanup.
+fn settings_message(hwnd: HWND, message: u32, wparam: usize, lparam: isize) -> Option<isize> {
+    match message {
+        wm::WM_SETCURSOR if (lparam & 0xffff) as u32 == wm::HTCLIENT => {
+            show_arrow();
+            return Some(1);
+        }
+        wm::WM_MOUSEMOVE | wm::WM_MOUSEWHEEL => pointer::window_message(hwnd, message, wparam, lparam),
+        wm::WM_MOUSEHWHEEL => {}
+        _ => {
+            let (vk, down) = button_message(message, wparam)?;
+            if down {
+                SWALLOWED.fetch_or(1 << vk, Relaxed);
+            } else {
+                SWALLOWED.fetch_and(!(1 << vk), Relaxed);
+            }
+            if vk == 1 {
+                pointer::window_message(hwnd, message, wparam, lparam);
+            }
+            // A handled X button message returns TRUE.
+            return Some(isize::from(vk >= 5));
+        }
+    }
+    Some(0)
+}
+
+/// The message handler shared by the title's window and our own.
 pub(crate) fn window_message(hwnd: *mut std::ffi::c_void, message: u32, wparam: usize, lparam: isize) -> Option<isize> {
+    if matches!(message, wm::WM_KILLFOCUS | wm::WM_CANCELMODE | wm::WM_CAPTURECHANGED)
+        || (message == wm::WM_ACTIVATE && wparam & 0xffff == 0)
+        || (message == wm::WM_ACTIVATEAPP && wparam == 0)
+    {
+        pointer::cancel();
+        REBIND_MOUSE_VK.store(0, Relaxed);
+    }
     if message == wm::WM_KILLFOCUS {
         PAD_CURSOR_HIDDEN.store(false, Relaxed);
         super::menumouse::cancel();
-    } else if message == wm::WM_SETCURSOR && PAD_CURSOR_HIDDEN.load(Relaxed) {
+        LATCHED.lose_focus();
+        crate::mouselook::clear_motion();
+        crate::native_actions::clear_wheel();
+    }
+    if focus_click(message, wparam, lparam) {
+        return menu_open().then_some(0);
+    }
+    // Only a new down message after listening starts can supply a binding.
+    if REBIND_CAPTURING.load(Acquire) && rebind_button(message, wparam, &SWALLOWED, &REBIND_MOUSE_VK) {
+        return Some(isize::from(matches!(message, wm::WM_XBUTTONDOWN | wm::WM_XBUTTONDBLCLK)));
+    }
+    if menu_open() {
+        return settings_message(hwnd, message, wparam, lparam);
+    }
+    if let Some((vk, false)) = button_message(message, wparam)
+        && SWALLOWED.fetch_and(!(1 << vk), Relaxed) & (1 << vk) != 0
+    {
+        return Some(isize::from(vk >= 5));
+    }
+    if message == wm::WM_SETCURSOR && PAD_CURSOR_HIDDEN.load(Relaxed) {
         // Mouse-generated WM_SETCURSOR has a mouse message in the high word.
         if lparam == wm::HTCLIENT as isize
-            && !menu_open()
             && !user_unlocked()
             // SAFETY: plain Win32 query on the window thread.
             && unsafe { wm::GetForegroundWindow() } == hwnd
@@ -2906,13 +3037,6 @@ pub(crate) fn window_message(hwnd: *mut std::ffi::c_void, message: u32, wparam: 
     }
     if !enabled() {
         return None;
-    }
-    if focus_click(message, wparam, lparam) {
-        return None;
-    }
-    // Capture Mouse1..Mouse5 clicks while `F10 -> Controls` is listening for a rebind.
-    if REBIND_CAPTURING.load(Acquire) && rebind_button(message, wparam, &SWALLOWED, &REBIND_MOUSE_VK) {
-        return Some(0);
     }
     crate::mouselook::window_message(hwnd, message, lparam);
     if !MENU_OPEN.load(Relaxed)
@@ -2932,11 +3056,9 @@ pub(crate) fn window_message(hwnd: *mut std::ffi::c_void, message: u32, wparam: 
     if ui != UiMode::None {
         match message {
             wm::WM_SETCURSOR if (lparam & 0xFFFF) as u32 == wm::HTCLIENT => {
-                // SAFETY: plain Win32 calls on the window's thread; a system cursor.
-                unsafe { wm::SetCursor(wm::LoadCursorW(std::ptr::null_mut(), wm::IDC_ARROW)) };
+                show_arrow();
                 return Some(1);
             }
-            wm::WM_KILLFOCUS => LATCHED.lose_focus(),
             _ => {
                 super::menumouse::window_message(ui, hwnd, message, wparam, lparam);
             }
@@ -2957,8 +3079,7 @@ pub(crate) fn window_message(hwnd: *mut std::ffi::c_void, message: u32, wparam: 
                         if unlocked {
                             crate::mouselook::set_captured(hwnd, false);
                             // Show the arrow immediately without waiting for the next WM_SETCURSOR.
-                            // SAFETY: plain Win32 call on the window's thread; a system cursor.
-                            unsafe { wm::SetCursor(wm::LoadCursorW(std::ptr::null_mut(), wm::IDC_ARROW)) };
+                            show_arrow();
                         }
                         tracing::info!(unlocked, "mouse and keyboard: cursor lock toggled (F6)");
                     }
@@ -2979,11 +3100,6 @@ pub(crate) fn window_message(hwnd: *mut std::ffi::c_void, message: u32, wparam: 
         }
         wm::WM_MOUSEWHEEL if !larp_gpu::pipeline::holding_input() => {
             wheel_scroll(hwnd, i32::from((wparam >> 16) as u16 as i16));
-        }
-        wm::WM_KILLFOCUS => {
-            LATCHED.lose_focus();
-            crate::mouselook::clear_motion();
-            crate::native_actions::clear_wheel();
         }
         wm::WM_SETCURSOR if (lparam & 0xFFFF) as u32 == wm::HTCLIENT && hides_cursor() => {
             // SAFETY: a plain Win32 call on the window's thread.
@@ -4757,6 +4873,57 @@ mod tests {
             GameplayControls::default(),
         );
         assert_eq!(lit_x.buttons, X);
+    }
+
+    #[test]
+    fn settings_exclude_game_mouse_even_without_bindings() {
+        const CHILD: &str = "LARP_TEST_SETTINGS_MOUSE";
+        if std::env::var_os(CHILD).is_none() {
+            // The window hook, binding store and the two button readers are process-wide.
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", std::thread::current().name().unwrap()])
+                .env(CHILD, "1")
+                .env("LARP_MNK", "0")
+                .status()
+                .unwrap();
+            assert!(status.success());
+            return;
+        }
+
+        assert!(!enabled());
+        let send = |message, param| window_message(std::ptr::null_mut(), message, param, 0);
+        use super::super::menumouse as menu;
+        let before = menu::cursor_norm();
+        LATCHED.note(2, true, 0);
+        set_menu_open(true);
+        assert_eq!(send(wm::WM_MOUSEMOVE, 0), Some(0));
+        assert_eq!(send(wm::WM_MOUSEWHEEL, 120 << 16), Some(0));
+        assert_eq!(send(wm::WM_LBUTTONDOWN, 0), Some(0));
+        set_capturing_rebind(true);
+        assert_eq!(send(wm::WM_LBUTTONUP, 0), Some(0));
+        assert_eq!(take_rebind_mouse_vk(), None);
+        assert_eq!(send(wm::WM_RBUTTONDOWN, 0), Some(0));
+        send(wm::WM_CAPTURECHANGED, 0);
+        assert_eq!(take_rebind_mouse_vk(), None);
+        assert_eq!(send(wm::WM_RBUTTONUP, 0), Some(0));
+        assert_eq!(send(wm::WM_XBUTTONDOWN, 2 << 16), Some(1));
+        assert_eq!(take_rebind_mouse_vk(), Some(6));
+        set_capturing_rebind(false);
+        assert_eq!(send(wm::WM_LBUTTONDOWN, 0), Some(0));
+        assert_eq!(LATCHED.bits.load(Relaxed), 0);
+        assert_eq!(take_aim_presses(), 0);
+        assert!(!mouse_button_held(1, 1 << 1));
+        assert_eq!(wheel().poll(0), None);
+        assert_eq!(menu::cursor_norm(), before);
+        assert_eq!(menu::take_zoom_wheel(), 0);
+        assert_eq!(menu::take_drag(), None);
+        set_menu_open(false);
+        for (vk, up, param) in [(1, wm::WM_LBUTTONUP, 0), (6, wm::WM_XBUTTONUP, 2 << 16)] {
+            assert!(!mouse_button_held(vk, 1 << vk));
+            assert!(send(up, param).is_some());
+            assert_eq!(ignored_buttons() & (1 << vk), 0);
+            assert!(mouse_button_held(vk, 1 << vk));
+        }
     }
 
     #[test]

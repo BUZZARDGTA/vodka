@@ -1,6 +1,7 @@
 import { backendText } from './backend-text'
 import { icons } from './controls'
 import { t } from './i18n'
+import { settingCopy } from './pages/settings/copy'
 import { formatChoiceLabel, isBusyProcess, tx } from './render'
 import { state } from './state'
 import type { LinuxOptions } from './types'
@@ -41,7 +42,7 @@ export function renderPins(): string {
     <p class="setting-desc">${tx('Locks settings at launch. Choose Inherit to use in-game choices.')}</p>
     ${pinKeys.map(id => {
       const def = state.definitions.get(id)
-      return def ? selectField(id, def.label, options.pins[id] ?? '', ['', ...def.choices]) : ''
+      return def ? selectField(id, settingCopy[id]?.label ?? def.label, options.pins[id] ?? '', ['', ...def.choices]) : ''
     }).join('')}
   </details>`
 }

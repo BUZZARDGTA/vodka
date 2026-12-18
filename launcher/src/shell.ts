@@ -4,7 +4,7 @@ import { actionbar, requestPlayAfterFocus, updateActionbar, updateTopbarLiveChip
 import { applyGraphicsPreset, resetExperimental, undoGraphicsPreset } from './graphics-presets'
 import { clearTrimUndo, handleFitAction } from './vram-fit'
 import { setPlayWhenDone } from './preparation'
-import { checkForUpdates, dismissUpdate, drawUpdateUi, guardRepeat, positionUpdateMenu, showPreviousVersions, showUpdate, updateLocksClose, updateMenu } from './updates'
+import { checkForUpdates, dismissUpdate, drawUpdateUi, guardRepeat, positionUpdateMenu, showPreviousVersions, showUpdate, updateLocksClose } from './updates'
 import { icons, pathsReady } from './controls'
 import { flashCopied, renderNotice, setNotice, updateSyncPill } from './feedback'
 import { setLanguage, t } from './i18n'
@@ -23,6 +23,7 @@ import {
   selectSettingsSection,
   syncSettingsCounts,
   settingsPage,
+  toggleVramDetails,
 } from './pages/settings'
 import {
   installRuntimeIds,
@@ -402,7 +403,7 @@ function applyTokenColorChange(tokenKey: string, hexValue: string, fromCoreAccen
 
 const primary: Tab[] = ['Settings', 'Saves', 'Mods', 'System']
 const subTabs: Partial<Record<Tab, string[]>> = {
-  Saves: ['Saves', 'Backups'], Mods: ['Installed', 'Folders'], System: ['Health', 'Runtimes', 'Logs'],
+  System: ['Health', 'Runtimes', 'Logs'],
 }
 
 function primaryTab(): Tab {
@@ -412,11 +413,10 @@ function primaryTab(): Tab {
 function sectionTabs(): string {
   const tabs = subTabs[primaryTab()]
   if (!tabs) return ''
-  return `<kbd>Q</kbd><div class="tab-track" role="tablist" aria-label="${tx(primaryTab())}">
+  return `<div class="tab-track" role="tablist" aria-label="${tx(primaryTab())}">
     <span class="ul"></span>${tabs.map(label => `<button class="tab" role="tab" aria-controls="pane"
       data-sub="${label}" tabindex="${state.subTab === label ? 0 : -1}" aria-selected="${state.subTab === label}">${tx(label)}</button>`).join('')}
-    </div><kbd>E</kbd>
-    ${state.tab === 'Mods' || state.tab === 'Saves' ? `<span class="section-note">${esc(getTopbarSubtitle())}</span>` : ''}`
+    </div>`
 }
 
 export function selectSub(label: string): void {
@@ -432,9 +432,8 @@ export function selectSub(label: string): void {
 export function positionMarks(): void {
   for (const mark of document.querySelectorAll<HTMLElement>('.slab, .ul')) {
     const selected = mark.parentElement?.querySelector<HTMLElement>('[aria-selected=true]')
-    const inset = mark.classList.contains('ul') ? 9 : 0
-    mark.style.setProperty('--x', (selected ? selected.offsetLeft + inset : 0) + 'px')
-    mark.style.setProperty('--w', (selected ? selected.offsetWidth - 2 * inset : 0) + 'px')
+    mark.style.setProperty('--x', (selected ? selected.offsetLeft : 0) + 'px')
+    mark.style.setProperty('--w', (selected ? selected.offsetWidth : 0) + 'px')
     // Paint the initial selection at full width. Only subsequent moves slide.
     if (selected && !mark.classList.contains('placed')) {
       mark.getBoundingClientRect()
@@ -446,11 +445,33 @@ export function positionMarks(): void {
   }
 }
 
+// Most players use the mouse. Name the shortcuts only once a key is used.
+let usingKeyboard = false
+let lastKey = 0
+
+function setKeyboardHints(on: boolean): void {
+  // Scrolling a row into view can move it under a resting pointer.
+  if (on) lastKey = performance.now()
+  else if (performance.now() - lastKey < 400) return
+  if (usingKeyboard === on) return
+  usingKeyboard = on
+  updateHints()
+}
+
+document.addEventListener('keydown', event => {
+  if (/^(Arrow\w+|Tab|[qer])$/i.test(event.key) && !event.ctrlKey && !event.altKey && !event.metaKey &&
+      !(event.target as Element).closest('input:not([type=range],[type=checkbox]), textarea, [contenteditable]')) setKeyboardHints(true)
+}, true)
+for (const type of ['pointermove', 'pointerdown'] as const) {
+  document.addEventListener(type, () => setKeyboardHints(false), { passive: true })
+}
+
 function updateHints(): void {
   const hints = el('key-hints')
   if (!hints) return
   const back = parents[state.settingsTab]
-  hints.innerHTML = state.tab !== 'Settings' ? '' : `
+  hints.innerHTML = state.tab !== 'Settings' || !usingKeyboard ? '' : `
+    <span><kbd>Q</kbd><kbd>E</kbd>${tx('Tab')}</span>
     <span><kbd>↑</kbd><kbd>↓</kbd>${tx('Select')}</span>
     <span><kbd>←</kbd><kbd>→</kbd>${tx('Change')}</span>
     <button data-row-reset><kbd>R</kbd>${tx('Default')}</button>
@@ -479,8 +500,6 @@ function renderPane(): void {
   if (state.tab === 'Play' && !state.firstRunPending) state.tab = 'Settings'
   canvas.dataset.screen = state.tab
   canvas.dataset.sub = state.subTab
-  const tools = el('section-tools')!
-  tools.hidden = state.tab !== 'System' || state.subTab === 'Runtimes'
   const sub = el('section-tabs')!
   // Keep the track mounted so the underline can slide and focus survives refreshes.
   const section = primaryTab()
@@ -623,7 +642,7 @@ function selectTab(destination: string, focus = false): void {
 
 export function redrawFilteredSettings(): void {
   drawSettingsTabContent()
-  for (const id of ['settings-content', 'canvas']) {
+  for (const id of ['settings-scroll', 'canvas']) {
     const scroller = el(id)
     if (scroller) scroller.scrollTop = 0
   }
@@ -788,9 +807,11 @@ async function runAction(name: string, triggerBtn?: HTMLButtonElement): Promise<
       redrawFilteredSettings()
       break
     }
+    case 'toggle-vram':
+      toggleVramDetails()
+      break
     case 'trim-fit':
     case 'undo-fit':
-    case 'dismiss-fit':
       handleFitAction(name)
       break
     case 'graphics-preset':
@@ -992,12 +1013,6 @@ function mountShell(): void {
         <div class="canvas-inner">
           <div class="notice" id="notice" role="status" hidden></div>
           <div class="launch-notices">${launchNotices()}</div>
-          <div id="section-tools" class="details-card" hidden>
-            <h2>${tx('System')}</h2>
-            <div id="play-facts"></div>
-            ${updateMenu()}
-            <button type="button" class="btn sm" id="setup-recheck" data-action="setup-recheck">${icons.refresh}<span>${tx('Recheck all')}</span></button>
-          </div>
           ${renderLogActions()}
           <div id="pane" role="tabpanel"></div>
         </div>
@@ -1026,7 +1041,11 @@ function mountShell(): void {
   }
   const menu = el('update-menu')!
   menu.addEventListener('beforetoggle', drawUpdateUi)
-  menu.addEventListener('toggle', positionUpdateMenu)
+  menu.addEventListener('toggle', event => {
+    positionUpdateMenu()
+    // Opening the version menu is the check. Known updates are offered at once.
+    if ((event as ToggleEvent).newState === 'open' && !state.updateInfo?.updateAvailable) void checkForUpdates(true)
+  })
   el('canvas')!.addEventListener('scroll', positionUpdateMenu)
   shellObserver?.disconnect()
   shellObserver = new ResizeObserver(entries => {

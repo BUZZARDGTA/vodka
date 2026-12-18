@@ -1,8 +1,8 @@
 import { backendText } from '../backend-text'
-import { defaultUpscalerMode, outputSize } from '../controls'
+import { defaultUpscalerMode, icons, outputSize } from '../controls'
 import { updateFrameMetrics } from '../frameMetrics'
 import { activeConsoleProfile } from '../graphics-presets'
-import { getLanguage, t } from '../i18n'
+import { getLanguage, listSeparator, t } from '../i18n'
 import {
   compactGpuName,
   displayChoice,
@@ -23,7 +23,7 @@ import { type LogLine, type ProcessKind } from '../types'
 import { esc } from '../ui'
 import { type Page, views } from '../views'
 import { consoleField } from './settings/presets'
-import { firstRunSubtitle, renderFirstRunSetup, showFirstRun, updateFirstRunActions } from './first-run'
+import { firstRunPlayHint, firstRunReady, firstRunSubtitle, renderFirstRunSetup, showFirstRun, updateFirstRunActions } from './first-run'
 
 function resetLiveMetrics(kind: ProcessKind): void {
   state.telemetry = { startedAt: Date.now(), fps: null, frameMs: null }
@@ -135,30 +135,30 @@ function playHeading(): [string, string] {
   }
   const gpu = compactGpuName(state.hardware?.gpu)
   const vram = state.hardware?.vramBytes
-  return [shadersReady() ? t('Ready to play') : t('Play'), vram ? t('{0} · {1} video memory', gpu, formatBytes(vram)) : gpu]
+  return [firstRunReady() ? t('Ready to play') : firstRunPlayHint(), vram ? t('{0} · {1} VRAM', gpu, formatBytes(vram)) : gpu]
 }
 
 function renderFactsBarInner(): string {
-  const { recommended, pending } = selectedRuntimes()
+  const { recommended, pending, verified } = selectedRuntimes()
   const checked = state.runtimesChecked && !!recommended.length
-  const problems = state.setupChecks.filter(check => check.status === 'bad' || check.status === 'warn').length
   const gameProblem = state.setupChecks.some(check => check.id === 'gamefiles' && check.status === 'bad')
   const preparing = state.process?.active && state.process.kind === 'shaders'
   const ready = shadersReady()
-  const fact = (id: string, dot: string, label: string, action: string): string => `
-    <button type="button" class="fact-item clickable" id="fact-${id}" ${action}>
-      <span class="dot ${dot}"></span><span>${esc(label)}</span>
-    </button>`
+  const fact = (id: string, status: 'ok' | 'warn' | 'idle', label: string, detail: string, action: string, button: string): string => `
+    <div class="fact-item ${status}" id="fact-${id}">
+      <span class="fact-mark" aria-hidden="true">${status === 'ok' ? icons.check : status === 'warn' ? icons.warn : icons.clock}</span>
+      <div><h3>${esc(label)}</h3><p><bdi>${esc(detail)}</bdi></p></div>
+      <button type="button" class="btn sm${id === 'shaders' && !ready ? '' : ' ghost'}" id="fact-action-${id}" ${action}
+        aria-label="${esc(label)} · ${esc(button)}">${esc(button)}</button>
+    </div>`
   return [
-    fact('game', gameProblem ? 'warn' : 'ok', t('Game folder'), `data-jump-settings="launcher" data-focus-path="gameDir" title="${esc(state.config.paths.gameDir)}"`),
-    fact('runtimes', !checked ? 'hollow' : pending.length ? 'warn' : 'ok',
-      !checked ? t('Runtimes') : pending.length ? t('Runtimes · {0} pending', pending.length) : t('Runtimes verified'),
-      'data-tab="Runtimes"'),
-    fact('shaders', preparing ? 'live' : ready ? 'ok' : 'hollow',
-      preparing ? t('Shaders · Preparing') : ready ? t('Shaders ready') : t('Shaders · Not checked'),
-      preparing || ready ? 'data-tab="Logs"' : 'popovertarget="launch-menu"'),
-    fact('pc', problems ? 'warn' : state.setupChecks.length ? 'ok' : 'hollow',
-      state.setupChecks.length ? t('PC recommendations · {0}', problems) : t('Review PC recommendations'), 'data-tab="Setup"'),
+    fact('shaders', ready ? 'ok' : 'idle', t('Shaders'),
+      preparing ? t('Preparing shaders') : ready ? t('Shaders ready') : t('Not checked'),
+      preparing || ready ? 'data-tab="Logs"' : 'data-process="shaders"', preparing || ready ? t('Logs') : t('Prepare shaders')),
+    fact('game', gameProblem ? 'warn' : 'ok', t('Game folder'), state.config.paths.gameDir,
+      'data-jump-settings="launcher" data-focus-path="gameDir"', t('Change')),
+    fact('runtimes', !checked ? 'idle' : pending.length ? 'warn' : 'ok', t('Runtimes'),
+      checked ? t('{0}/{1} Verified', verified, recommended.length) : t('Not checked'), 'data-tab="Runtimes"', t('Show')),
   ].join('')
 }
 
@@ -169,6 +169,8 @@ function updateFactsBar(): void {
   if (!bar) return
   bar.hidden = state.tab !== 'System' || state.subTab !== 'Health'
   if (bar.hidden) return
+  el('health-title')!.textContent = playHeading()[0]
+  el('health-note')!.textContent = shadersReady() ? '' : t('Preparing shaders first reduces stutter in new areas.')
   const html = renderFactsBarInner()
   if (lastFacts.get(bar) !== html) {
     replaceContent(bar, html)
@@ -186,7 +188,7 @@ export function graphicsSummary(): string {
     provider === 'off' ? 'TAAU' :
       formatChoiceLabel(provider) + ' ' + formatChoiceLabel(mode === 'default' ? defaultUpscalerMode(state.config.launch.console) : mode),
     formatChoiceLabel(outputSize(state.config.launch.console, state.config.launch.resolution, state.hardware)),
-  ].join(' \u00b7 ')
+  ].join(listSeparator())
 }
 
 function updateQuickGraphics(): void {

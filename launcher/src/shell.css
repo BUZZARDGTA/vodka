@@ -375,45 +375,6 @@ html[dir="rtl"] .nav-item {
   min-height: 30px;
 }
 
-/* the version card at the bottom of the rail, like DHR's rider card */
-.rail-update-btn {
-  min-height: 46px;
-  padding: 0 12px;
-  border: 0;
-  border-radius: var(--r);
-  background: var(--raise);
-  color: var(--fg-muted);
-  font-size: 13px;
-  font-weight: 600;
-}
-
-.rail-update-btn:hover:not(:disabled) {
-  background: var(--raise-hi);
-  border: 0;
-  color: var(--fg);
-}
-
-.rail-update-btn.has-update {
-  border: 0;
-  background: var(--accent);
-  color: var(--accent-fg);
-  font-weight: 750;
-}
-
-.rail-update-btn.has-update .dot.live {
-  background: var(--accent-fg);
-}
-
-.compact-update { display: none; }
-
-.rail-update-ver {
-  font-family: var(--font-sans);
-  font-size: 13px;
-  font-weight: 800;
-  color: var(--fg);
-  opacity: 1;
-}
-
 /* page */
 .workspace {
   --content-inset: 40px;
@@ -1728,8 +1689,7 @@ html[dir="rtl"] .select-native[data-option="resolution"]:has(option:checked:not(
 
   /* Keep an accessible name when only the icon fits. */
   .nav-label,
-  .rail-link-text,
-  .rail-update-label {
+  .rail-link-text {
     position: absolute;
     width: 1px;
     height: 1px;
@@ -1742,26 +1702,10 @@ html[dir="rtl"] .select-native[data-option="resolution"]:has(option:checked:not(
     padding: 0;
   }
 
-  .rail-update-btn,
   .rail-link {
     justify-content: center;
     padding: 0 4px;
   }
-
-  .rail-update-ver {
-    font-size: 10px;
-  }
-
-  .has-update .rail-update-ver { display: none; }
-  .compact-update {
-    display: flex;
-    flex-direction: column;
-    align-items: center;
-    gap: 2px;
-    font-size: 10px;
-    overflow-wrap: anywhere;
-  }
-  .compact-update svg { width: 14px; height: 14px; }
 
   .setting-row,
   .runtime-row {
@@ -1980,7 +1924,6 @@ html[dir="rtl"] .select-native[data-option="resolution"]:has(option:checked:not(
 .action-menu p { padding: 10px; color: var(--fg-muted); font-size: 13px; overflow-wrap: anywhere; }
 .action-menu .error { color: var(--danger); }
 #menu-update:enabled, .update-banner-head > svg { color: var(--accent); }
-.has-update .rail-update-ver { color: inherit; }
 
 .release-notes {
   overflow: auto;

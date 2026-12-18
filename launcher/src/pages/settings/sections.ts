@@ -11,16 +11,16 @@ export type Group = [string, string[]]
 export const groups: Partial<Record<SettingsTab, Group[]>> = {
   graphics: [
     ['Preset', ['preset', 'console']],
-    ['Upscaling', ['upscaler', 'upscaler_mode', 'upscaler_sharpener', 'upscaler_sharpening', 'ray_reconstruction']],
+    ['Image quality', ['upscaler', 'upscaler_mode', 'upscaler_sharpener', 'upscaler_sharpening', 'ray_reconstruction']],
     ['Frame generation', ['frame_generation', 'frame_generator', 'useMfgUnlocker']],
-    ['Latency', ['reflex', 'frame_warp']],
+    ['Input delay', ['reflex', 'frame_warp']],
     ['Detail', ['texture_detail', 'draw_scale', 'crowd_density', 'traffic_density']],
-    ['Post-processing', ['motion_blur', 'depth_of_field', 'vignette', 'aim_vignette', 'dark_edges', 'heat_haze']],
+    ['Effects', ['motion_blur', 'depth_of_field', 'vignette', 'aim_vignette', 'dark_edges', 'heat_haze']],
     ['Experimental', ['neural_rendering', 'neural_rendering_scale']],
   ],
   display: [
-    ['Screen', ['display_mode', 'resolution', 'ultrawide', 'vsync', 'frame_rate', 'gamma']],
-    ['HDR', ['hdr', 'hdr_peak_brightness', 'hdr_paper_white', 'hdr_black_level', 'hdr_brightness']],
+    ['Screen', ['display_mode', 'resolution', 'ultrawide', 'vsync', 'frame_rate']],
+    ['Brightness and HDR', ['gamma', 'hdr', 'hdr_peak_brightness', 'hdr_paper_white', 'hdr_black_level', 'hdr_brightness']],
     ['Overlays', ['perfOverlay', 'panel_scale', 'perf_alerts', 'hidePipelineBanner']],
   ],
   controls: [

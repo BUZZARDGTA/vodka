@@ -29,7 +29,7 @@ function fixture(arch = 'ampere') {
     definitions: new Map(advanced.map(([, key]) => [key, { key, advanced: true }])),
     values: { frame_rate: '40', motion_blur: 'on', depth_of_field: 'off', hdr: 'on', gamma: '10', panel_scale: '75%' },
     hdrSliderFields: [], writes: [], pendingSettingWrites: {}, packages: [], runtimesChecked: true,
-    t, tx: t, esc: String, icons: {}, launchFields, consoleField: launchFields.find(f => f.key === 'console'),
+    t, tx: t, listSeparator: () => ', ', esc: String, icons: {}, launchFields, consoleField: launchFields.find(f => f.key === 'console'),
     isLaunchModified: () => false, defaultUpscalerMode, outputSize, segmentedTitleControls,
     isNvidiaGpu: () => arch !== 'rdna3', isBusyProcess: () => false, getFieldDimState: () => ({ disabled: false }),
     renderFitHint: () => '', renderResolutionSelectHtml: () => app.defaultResolutionLabel(),
@@ -354,7 +354,7 @@ test('experimental reset keeps curated Pro controls and targeted runtime install
     app.values.frame_warp = 'on'
     app.packages = ['dlss-nr', 'dlss-nr-compat', 'dlss-latewarp'].map(id => ({ id, status: 'Missing' }))
     const html = app.renderDlssRuntimeCallouts()
-    assert.match(html, /Install Neural rendering/)
+    assert.match(html, /Install Neural Rendering/)
     assert.doesNotMatch(html, /DLSS 5/)
     assert.ok(html.includes('data-runtime="' + (arch === 'blackwell' ? 'dlss-nr' : 'dlss-nr-compat') + '"'))
     assert.equal(html.match(/data-runtime=/g).length, 2)

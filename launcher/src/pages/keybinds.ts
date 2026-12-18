@@ -423,12 +423,12 @@ function renderKeybindsTab(bindingsOnly = true): string {
   return `${disabledNotice}<div class="adv-section">
       <h3 class="adv-section-title">${tx('Mouse')}</h3>
       <div class="flat-rows">
-        ${renderBindingSwitch('nativeAim', 'Native 1:1 Mouse Aim',
+        ${renderBindingSwitch('nativeAim', 'Raw mouse aim',
           'Raw PC mouse aiming without controller acceleration.')}
 
         <div class="setting-row" data-row-key="aimSensitivity">
           <div class="setting-info">
-            <div class="setting-label-row"><label class="setting-label" id="kb-label-aimSensitivity" for="kb-range-aimSensitivity">${tx('1:1 Aim Sensitivity')}</label></div>
+            <div class="setting-label-row"><label class="setting-label" id="kb-label-aimSensitivity" for="kb-range-aimSensitivity">${tx('Aim sensitivity')}</label></div>
             <p class="setting-desc">${tx('Mouse aim speed when Native 1:1 Aim is on.')}</p>
           </div>
           <div class="setting-control-cell">
@@ -443,7 +443,7 @@ function renderKeybindsTab(bindingsOnly = true): string {
 
         <div class="setting-row" data-row-key="sensitivity">
           <div class="setting-info">
-            <div class="setting-label-row"><label class="setting-label" id="kb-label-sensitivity" for="kb-range-sensitivity">${tx('Stick Look Sensitivity')}</label></div>
+            <div class="setting-label-row"><label class="setting-label" id="kb-label-sensitivity" for="kb-range-sensitivity">${tx('Weapon wheel sensitivity')}</label></div>
             <p class="setting-desc">${tx('Mouse look speed in menus, weapon wheel, or when Native Aim is off.')}</p>
           </div>
           <div class="setting-control-cell">
@@ -456,12 +456,12 @@ function renderKeybindsTab(bindingsOnly = true): string {
           </div>
         </div>
 
-        ${renderBindingSwitch('invertY', 'Invert Y-Axis')}
+        ${renderBindingSwitch('invertY', 'Invert Y axis')}
 
-        ${renderBindingSwitch('menuMouse', 'Menu & Map Mouse Cursor',
+        ${renderBindingSwitch('menuMouse', 'Mouse cursor in menus',
           'Use your mouse to click menus and drag the map.')}
 
-        ${renderBindingSwitch('wheelWeaponSwitch', 'Scroll-Wheel Weapon Switch',
+        ${renderBindingSwitch('wheelWeaponSwitch', 'Scroll wheel switches weapons',
           'Scroll wheel cycles weapons on foot and in the Weapon Wheel.')}
 
       </div>
@@ -472,37 +472,37 @@ function renderKeybindsTab(bindingsOnly = true): string {
         ${renderSubviewLink('keybinds')}
         <div class="setting-row" data-row-key="prompts">
           <div class="setting-info">
-            <div class="setting-label-row"><span class="setting-label">${tx('On-Screen Button Prompts')}</span></div>
+            <div class="setting-label-row"><span class="setting-label">${tx('Button icons')}</span></div>
           </div>
           <div class="setting-control-cell">
-            ${renderChoices('kb-prompts', 'prompts', 'On-Screen Button Prompts', b.prompts, promptStyleOptions)}
+            ${renderChoices('kb-prompts', 'prompts', 'Button icons', b.prompts, promptStyleOptions)}
           </div>
         </div>
 
-        ${renderBindingSwitch('nativeActions', 'Native PC Actions',
-          'Use the game’s keyboard controls for driving and other actions.')}
+        ${renderBindingSwitch('nativeActions', 'Extra PC keys',
+          'Adds dedicated keys for actions a controller shares on one button, such as headlights and diving.')}
 
         ${renderBindingSwitch(autoPadLayoutControl.key, autoPadLayoutControl.label, autoPadLayoutControl.description)}
 
-        ${renderBindingSwitch('keyboardDriving', 'Per-Seat Keyboard Driving & Aircraft',
+        ${renderBindingSwitch('keyboardDriving', 'Keyboard vehicle controls',
           'Enables PC driving and flight controls. Press F5 in game to toggle.')}
 
         <div class="setting-row" data-row-key="vehicleAutoCenter">
           <div class="setting-info">
-            <div class="setting-label-row"><span class="setting-label">${tx('Vehicle Camera Auto-Center')}</span></div>
+            <div class="setting-label-row"><span class="setting-label">${tx('Vehicle camera auto-center')}</span></div>
             <p class="setting-desc">${tx('Recenters the car camera after moving the mouse. F8 toggles.')}</p>
           </div>
           <div class="setting-control-cell">
-            ${renderChoices('kb-autocenter', 'vehicleAutoCenter', 'Vehicle Camera Auto-Center', b.vehicleAutoCenter, autoCenterOptions)}
+            ${renderChoices('kb-autocenter', 'vehicleAutoCenter', 'Vehicle camera auto-center', b.vehicleAutoCenter, autoCenterOptions)}
           </div>
         </div>
 
         <div class="setting-row" data-row-key="sprintMode">
           <div class="setting-info">
-            <div class="setting-label-row"><span class="setting-label">${tx('Sprint Mode')}</span></div>
+            <div class="setting-label-row"><span class="setting-label">${tx('Sprint input')}</span></div>
           </div>
           <div class="setting-control-cell">
-            ${renderChoices('kb-sprint', 'sprintMode', 'Sprint Mode', b.sprintMode, sprintModeOptions)}
+            ${renderChoices('kb-sprint', 'sprintMode', 'Sprint input', b.sprintMode, sprintModeOptions)}
           </div>
         </div>
       </div>
@@ -535,11 +535,11 @@ function handleBindingClick(button: HTMLButtonElement): boolean {
   } else if (button.dataset.kbSprint && state.bindingsState) {
     state.bindingsState.sprintMode = button.dataset.kbSprint as SprintMode
     views.drawSettingsTabContent()
-    void persistBindings(t('Sprint mode saved'))
+    void persistBindings(t('Sprint input saved'))
   } else if (button.dataset.kbPrompts && state.bindingsState) {
     state.bindingsState.prompts = button.dataset.kbPrompts as PromptStyle
     views.drawSettingsTabContent()
-    void persistBindings(t('Button prompts saved'))
+    void persistBindings(t('Button icons saved'))
   } else if (button.dataset.kbAutocenter && state.bindingsState) {
     state.bindingsState.vehicleAutoCenter = button.dataset.kbAutocenter as AutoCenterMode
     views.drawSettingsTabContent()

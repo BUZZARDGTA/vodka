@@ -35,7 +35,7 @@ export const settingCopy: Record<string, SettingCopy> = {
     description: 'Raise for crisper detail. Too high adds bright halos around edges.',
   },
   ray_reconstruction: {
-    label: 'DLSS Ray Reconstruction',
+    label: 'Ray Reconstruction',
     description:
       'Replaces the game’s denoisers with an AI model, giving cleaner and more stable ray-traced reflections and shadows.',
     impact: { GPU: 2, VRAM: 2 },
@@ -58,7 +58,7 @@ export const settingCopy: Record<string, SettingCopy> = {
       'Enables DLSS Frame Generation on RTX 20 and 30 series, and 3× and 4× on RTX 40 series. RTX 50 series doesn’t need it.',
   },
   reflex: {
-    label: 'NVIDIA Reflex Low Latency',
+    label: 'NVIDIA Reflex',
     description:
       'Reduces input latency by keeping the CPU from queuing frames ahead of the GPU. Boost also holds GPU clocks high, at the cost of more power.',
     impact: { Latency: 3 },
@@ -72,7 +72,7 @@ export const settingCopy: Record<string, SettingCopy> = {
   },
   texture_detail: {
     label: 'Texture quality',
-    description: 'Lower this if you run out of video memory. Each step halves texture resolution.',
+    description: 'Lower this if you run out of VRAM. Each step halves texture resolution.',
     impact: { VRAM: 3 },
   },
   draw_scale: {
@@ -108,13 +108,13 @@ export const settingCopy: Record<string, SettingCopy> = {
   },
   heat_haze: { label: 'Heat haze', description: 'Shimmer above hot roads and engines.', impact: { GPU: 1 } },
   neural_rendering: {
-    label: 'Neural rendering',
-    description: 'AI-enhanced lighting for RTX GPUs. Uses a lot of performance and video memory.',
+    label: 'Neural Rendering',
+    description: 'AI-enhanced lighting for RTX GPUs. Uses a lot of performance and VRAM.',
     impact: { GPU: 3, VRAM: 3 },
     tag: 'DLSS 5',
   },
   neural_rendering_scale: {
-    label: 'Neural rendering resolution',
+    label: 'Neural Rendering resolution',
     description: 'Lower values raise the frame rate, with softer lighting detail.',
   },
   display_mode: { label: 'Display mode', description: 'Alt+Enter switches between them in game.' },
@@ -139,22 +139,15 @@ export const settingCopy: Record<string, SettingCopy> = {
     label: 'Peak brightness',
     description: 'Set to your display’s maximum brightness. Too high clips highlights to white.',
   },
-  hdr_paper_white: { label: 'UI brightness', description: 'Brightness of the HUD, menus and subtitles.' },
+  hdr_paper_white: { label: 'HUD brightness', description: 'Brightness of the HUD, menus and subtitles.' },
   hdr_black_level: {
     label: 'Black level',
     description: 'Lower for deeper blacks. Raise if dark areas lose detail.',
   },
-  hdr_brightness: { label: 'Brightness', description: 'Overall picture brightness in HDR.' },
-  perfOverlay: {
-    label: 'Performance overlay',
-    description: 'Shows frame rate, frame time and video memory use. F9 toggles it in game.',
-  },
-  panel_scale: { label: 'Overlay size' },
-  perf_alerts: {
-    label: 'Performance alerts',
-    description:
-      'Shows a warning at the top of the screen when video memory or shader compilation lowers performance. F11 hides it.',
-  },
+  hdr_brightness: { label: 'Picture brightness', description: 'Overall picture brightness in HDR.' },
+  perfOverlay: { label: 'Performance overlay' },
+  panel_scale: { label: 'Performance overlay size' },
+  perf_alerts: { label: 'Performance alerts' },
   hidePipelineBanner: {
     label: 'Shader progress bar',
     description: 'Shows progress while the game compiles shaders in the background.',
@@ -165,19 +158,15 @@ export const settingCopy: Record<string, SettingCopy> = {
   },
   aimSensitivity: { label: 'Aim sensitivity' },
   sensitivity: {
-    label: 'Camera sensitivity',
+    label: 'Weapon wheel sensitivity',
     description: 'Camera speed in menus and the weapon wheel, and when raw mouse aim is off.',
   },
   invertY: { label: 'Invert Y axis' },
   menuMouse: { label: 'Mouse cursor in menus', description: 'Click menus and drag the map with the mouse.' },
   wheelWeaponSwitch: { label: 'Scroll wheel switches weapons' },
   keybinds: { label: 'Key bindings' },
-  prompts: { label: 'Button prompts', description: 'Which button icons the game shows.' },
-  nativeActions: {
-    label: 'Native PC actions',
-    description:
-      'Adds dedicated keys for actions a controller shares on one button, such as headlights and diving.',
-  },
+  prompts: { label: 'Button icons', description: 'Which button icons the game shows.' },
+  nativeActions: { label: 'Extra PC keys' },
   autoPadLayout: {
     label: 'Match controller layout',
     description: 'Keeps keyboard keys in step with the controller layout chosen in game.',
@@ -312,12 +301,12 @@ export const settingCopy: Record<string, SettingCopy> = {
     label: 'GPU crash diagnostics',
     description: 'Records extra detail for crash reports. Slightly lowers the frame rate.',
   },
-  cardBudget: { label: 'Video memory limit', description: 'How much video memory the game may use.' },
+  cardBudget: { label: 'VRAM limit', description: 'How much VRAM the game may use.' },
   streamBudget: {
     label: 'Texture streaming budget',
     description: 'Limits memory for streamed textures. Auto gives the best quality.',
   },
-  keptMipsMb: { label: 'Texture cache', description: 'Extra video memory reserved for textures.' },
+  keptMipsMb: { label: 'Texture cache', description: 'Extra VRAM reserved for textures.' },
   mipBias: {
     label: 'Texture LOD bias',
     description: 'Negative values sharpen distant textures. Too low causes shimmering.',
@@ -335,6 +324,19 @@ export const settingCopy: Record<string, SettingCopy> = {
     label: 'Sync interval',
     description: 'With VSync on, 2 shows a new frame every second refresh. This only sets the frame rate when the limit is off.',
   },
+  directional_shadow_quality: { label: 'Sun shadows' },
+  global_illumination_quality: { label: 'Global illumination' },
+  water_quality: { label: 'Water' },
+  reflection_quality: { label: 'Reflections' },
+  mirror_quality: { label: 'Mirrors' },
+  particle_quality: { label: 'Particles' },
+  tree_quality: { label: 'Trees' },
+  grass_lod: { label: 'Grass distance' },
+  lod_scale: { label: 'Object distance' },
+  tex_lod_scale_global: { label: 'Texture distance' },
+  texture_quality: { label: 'Engine texture quality' },
+  local_shadow_quality: { label: 'Local light shadows' },
+  volumetrics_quality: { label: 'Fog and light shafts' },
   experimental: {
     label: 'Engine overrides',
     description: 'Console engine settings never tested on PC. They can cause rendering errors.',

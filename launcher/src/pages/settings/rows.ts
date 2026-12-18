@@ -24,13 +24,13 @@ function renderAppearanceSection(): string {
   const resolved = resolveEffectiveTokens(state.config.theme)
   const chips = PALETTE_PRESETS.map(p => {
     const pressed = p.id === active && !custom
-    return `<button type="button" class="theme-chip" data-preset="${p.id}" aria-pressed="${pressed}" title="${tx(p.tagline)}">
+    return `<button type="button" class="theme-chip" data-preset="${p.id}" aria-pressed="${pressed}" title="${tx(p.name)} · ${tx(p.tagline)}">
       <span class="theme-chip-dots" aria-hidden="true">
         <span style="background:${p.tokens.bg}"></span>
         <span style="background:${p.tokens.surface}"></span>
         <span style="background:${p.tokens.accent}"></span>
       </span>
-      <span>${tx(p.name)}</span>
+      <span class="theme-chip-name">${tx(p.name)}</span>
     </button>`
   }).join('')
 
@@ -157,6 +157,11 @@ export function renderSection(section: Section, filtering: boolean): string {
           return keys.length ? group(label, fields(keys)) : ''
         }).join('')
     }
+    case 'graphics':
+      // Presets sit above the list. Search still finds them as a row.
+      if (!filtering) return fields(['console']) +
+        groups.graphics!.slice(1).map(([label, keys]) => group(label, fields(keys))).join('')
+    // falls through
     default:
       return groups[section.id]!.map(([label, keys]) => group(label, fields(keys, filtering))).join('')
   }
