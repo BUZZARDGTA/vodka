@@ -72,7 +72,7 @@ export const settingCopy: Record<string, SettingCopy> = {
   },
   texture_detail: {
     label: 'Texture quality',
-    description: 'Lower this if you run out of video memory. Each step halves texture resolution.',
+    description: 'Lower this if you run out of VRAM. Each step halves texture resolution.',
     impact: { VRAM: 3 },
   },
   draw_scale: {
@@ -109,7 +109,7 @@ export const settingCopy: Record<string, SettingCopy> = {
   heat_haze: { label: 'Heat haze', description: 'Shimmer above hot roads and engines.', impact: { GPU: 1 } },
   neural_rendering: {
     label: 'Neural rendering',
-    description: 'AI-enhanced lighting for RTX GPUs. Uses a lot of performance and video memory.',
+    description: 'AI-enhanced lighting for RTX GPUs. Uses a lot of performance and VRAM.',
     impact: { GPU: 3, VRAM: 3 },
     tag: 'DLSS 5',
   },
@@ -147,13 +147,13 @@ export const settingCopy: Record<string, SettingCopy> = {
   hdr_brightness: { label: 'Brightness', description: 'Overall picture brightness in HDR.' },
   perfOverlay: {
     label: 'Performance overlay',
-    description: 'Shows frame rate, frame time and video memory use. F9 toggles it in game.',
+    description: 'Shows frame rate, frame time and VRAM use. F9 toggles it in game.',
   },
   panel_scale: { label: 'Overlay size' },
   perf_alerts: {
     label: 'Performance alerts',
     description:
-      'Shows a warning at the top of the screen when video memory or shader compilation lowers performance. F11 hides it.',
+      'Shows a warning at the top of the screen when VRAM or shader compilation lowers performance. F11 hides it.',
   },
   hidePipelineBanner: {
     label: 'Shader progress bar',
@@ -312,12 +312,12 @@ export const settingCopy: Record<string, SettingCopy> = {
     label: 'GPU crash diagnostics',
     description: 'Records extra detail for crash reports. Slightly lowers the frame rate.',
   },
-  cardBudget: { label: 'Video memory limit', description: 'How much video memory the game may use.' },
+  cardBudget: { label: 'VRAM limit', description: 'How much VRAM the game may use.' },
   streamBudget: {
     label: 'Texture streaming budget',
     description: 'Limits memory for streamed textures. Auto gives the best quality.',
   },
-  keptMipsMb: { label: 'Texture cache', description: 'Extra video memory reserved for textures.' },
+  keptMipsMb: { label: 'Texture cache', description: 'Extra VRAM reserved for textures.' },
   mipBias: {
     label: 'Texture LOD bias',
     description: 'Negative values sharpen distant textures. Too low causes shimmering.',

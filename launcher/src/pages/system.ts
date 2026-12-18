@@ -501,7 +501,7 @@ function renderHardware(): string {
   const version = hw?.driverVersion || driver?.detail.match(/^Version (\d+(?:\.\d+)*)\.(?: |$)/)?.[1]
   const facts = [
     [t('Graphics'), compactGpuName(hw?.gpu)],
-    [t('Video memory'), hw?.vramBytes ? formatBytes(hw.vramBytes) : unknown],
+    [t('VRAM'), hw?.vramBytes ? t('{0} GB', Math.round(hw.vramBytes / 2 ** 30)) : unknown],
     [t('Driver'), version || (driver?.detail ? backendText(driver.detail) : state.setupLoading ? t('Checking…') : t('Not reported'))],
     [t('CPU'), hw?.logicalCores ? t('{0} threads', hw.logicalCores) : unknown],
     [t('OS'), hw?.os || unknown],
@@ -556,7 +556,13 @@ function renderSetup(): string {
   const remaining = ['bad', 'warn', 'info'].flatMap(status => recommendations.filter(check => check.status === status))
   return `
     <div class="runtimes-stack system-page">
+      <div class="page-head">
+        <div><h1 id="health-title"></h1><p id="health-note"></p></div>
+        <button type="button" class="btn" id="setup-recheck" data-action="setup-recheck">${icons.refresh}<span>${tx('Recheck all')}</span></button>
+      </div>
       ${renderHardware()}
+      <div class="page-cols"><div class="page-main">
+      <div id="play-facts" hidden></div>
       ${state.boot?.platform?.runnerChoices.length ? renderRunnerSetup() : ''}
       <section aria-labelledby="recommendations-heading">
         <div class="card-head">
@@ -575,8 +581,14 @@ function renderSetup(): string {
           ${passed.map(renderSetupRow).join('')}
         </details>` : ''}
       </section>
+      </div>
+      <aside class="side-card">
+        <h2>${tx('Need help?')}</h2>
+        <p>${tx('Copy diagnostics and paste them in the VODKA community. Personal paths are removed.')}</p>
+        <button type="button" class="btn" data-action="copy-diagnostics">${icons.copy}<span>${tx('Copy diagnostics')}</span></button>
+        <button type="button" class="btn ghost" data-action="open-logs">${icons.folder}<span>${tx('Open Logs Folder')}</span></button>
+      </aside></div>
       ${renderRuntimes()}
-      <div><button type="button" class="btn sm ghost" data-tab="Saves">${icons.folder}<span>${tx('Saves')}</span></button></div>
     </div>`
 }
 

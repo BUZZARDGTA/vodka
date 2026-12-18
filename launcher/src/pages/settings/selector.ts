@@ -1,4 +1,5 @@
-import { t } from '../../i18n'
+import { icons } from '../../controls'
+import { getLanguage, t } from '../../i18n'
 import {
   el, formatSliderReadout, getFieldDimState, isIntelGpu, isNvidiaGpu,
   selectedFrameGenProvider, settingValue, tx,
@@ -6,7 +7,8 @@ import {
 import { state } from '../../state'
 import { esc } from '../../ui'
 import { bindingDefaults, defaultKeys } from './bindings'
-import { settingCopy } from './copy'
+import { currentFit } from '../../vram-fit'
+import { settingCopy, type SettingCopy } from './copy'
 
 const radioSelector = '[role=radio], .theme-chip'
 const choices = (row: Element) => [...row.querySelectorAll<HTMLButtonElement>(radioSelector)]
@@ -39,19 +41,58 @@ export function prepareRow(row: HTMLElement, key: string): void {
       input.disabled = true
     })
   }
-  const control = row.querySelector<HTMLElement>('.segmented, .select-wrap, .switch, .theme-presets-inline')
-  if (!control) return
-  const container = document.createElement('div')
-  container.className = 'picker'
-  const button = (dir: number) => `<button type="button" class="step" tabindex="-1" data-step="${dir}"
-      aria-label="${tx(dir < 0 ? 'Previous' : 'Next')}">${dir < 0 ? '‹' : '›'}</button>`
-  control.before(container)
-  container.innerHTML =
-    button(-1) +
-    '<div class="choice"><span></span><div class="pips" aria-hidden="true"></div></div>' +
-    button(1)
-  container.querySelector('.choice')!.prepend(control)
   const items = choices(row)
+  relabel(row, key, items)
+  // Both show every choice at once. Anything else is a switch or a stepper.
+  if (key === 'console') {
+    for (const item of items) item.innerHTML = `<span>${esc(item.textContent ?? '')}</span>`
+  }
+  if (key === 'console' || key === 'theme') return
+  const group = row.querySelector<HTMLElement>('.segmented')
+  const toggle = row.querySelector<HTMLInputElement>('.switch input')
+  if (toggle && !wordedSwitches.includes(key)) return
+  if (group && defaultSwitch(key, items)) {
+    mirrorSwitch(row, key, group)
+    return
+  }
+  const wrap = row.querySelector<HTMLElement>('.select-wrap')
+  const control = group ?? wrap ?? toggle?.closest<HTMLElement>('.switch')
+  if (!control) return
+  const picker = document.createElement('div')
+  picker.className = 'picker'
+  const button = (dir: number) => `<button type="button" class="step" tabindex="-1" data-step="${dir}"
+      aria-label="${tx(dir < 0 ? 'Previous' : 'Next')}">${icons.chevron}</button>`
+  control.before(picker)
+  picker.innerHTML = button(-1) + '<div class="choice"><span></span><div class="pips" aria-hidden="true"></div></div>' + button(1)
+  const choice = picker.querySelector('.choice')!
+  choice.prepend(control)
+  // The value opens the full list. Radios and worded switches keep their save
+  // handlers and follow a native list, which needs no popup of our own.
+  if (!wrap) {
+    const list = document.createElement('select')
+    list.id = 'list-' + key
+    list.className = 'choice-list'
+    list.setAttribute('aria-label', label.textContent ?? key)
+    const labels = toggle ? switchLabels(key) : items.map(item => item.textContent?.trim() ?? '')
+    labels.forEach((text, index) => {
+      const option = new Option(text, String(index))
+      option.disabled = toggle ? toggle.disabled : items[index].disabled
+      list.add(option)
+    })
+    list.onchange = () => {
+      if (toggle) toggle.click()
+      else items[list.selectedIndex]?.click()
+    }
+    control.hidden = true
+    choice.prepend(list)
+  }
+  syncPicker(row)
+}
+
+// A switch reads On or Off. These two say what happens instead.
+const wordedSwitches = ['hidePipelineBanner', 'autoMinimize']
+
+function relabel(row: HTMLElement, key: string, items: HTMLButtonElement[]): void {
   if (state.definitions.get(key)?.advanced) {
     const baseline = row.querySelector('[data-seg-value="default"], option[value="default"]')
     if (baseline) baseline.textContent = t('Console')
@@ -60,7 +101,8 @@ export function prepareRow(row: HTMLElement, key: string): void {
     const taau = items.find((item) => item.dataset.segValue === 'off')
     if (taau) {
       taau.textContent = 'TAAU'
-      control.append(taau)
+      taau.parentElement!.append(taau)
+      items.push(...items.splice(items.indexOf(taau), 1))
     }
   }
   const labels: Record<string, string[]> = {
@@ -73,58 +115,88 @@ export function prepareRow(row: HTMLElement, key: string): void {
   items.forEach((item, index) => {
     if (labels[key]?.[index]) item.textContent = t(labels[key][index])
   })
-  syncPicker(row)
+}
+
+// Auto, Off and On collapse into a switch only when the title itself says
+// which of the two Auto means. Console baselines and unknown defaults stay lists.
+function defaultSwitch(key: string, items: HTMLButtonElement[]): 'on' | 'off' | undefined {
+  const def = state.definitions.get(key)
+  const base = def?.defaultDetail
+  return !def?.advanced && (base === 'on' || base === 'off') && items.length === 3 &&
+    ['default', 'off', 'on'].every(value => items.some(item => item.dataset.segValue === value)) ? base : undefined
+}
+
+function mirrorSwitch(row: HTMLElement, key: string, group: HTMLElement): void {
+  const items = choices(row)
+  const base = defaultSwitch(key, items)
+  const pick = (value: string) => items.find(item => item.dataset.segValue === value)
+  const current = items.find(checked)?.dataset.segValue
+  const mirror = document.createElement('span')
+  mirror.className = 'switch'
+  mirror.innerHTML = `<input type="checkbox" role="switch" id="list-${esc(key)}"><span class="switch-track" aria-hidden="true"></span>`
+  const input = mirror.querySelector('input')!
+  input.setAttribute('aria-label', row.querySelector('.setting-label')?.textContent ?? key)
+  input.checked = (current === 'default' ? base : current) === 'on'
+  input.disabled = items.every(item => item.disabled)
+  input.onchange = () => {
+    const value = input.checked ? 'on' : 'off'
+    pick(value === base ? 'default' : value)?.click()
+  }
+  group.hidden = true
+  group.before(mirror)
 }
 
 export function syncPicker(row: HTMLElement): void {
   const picker = row.querySelector<HTMLElement>('.picker')
   if (!picker) return
   const items = choices(row)
-  const select = picker.querySelector('select')
+  const select = picker.querySelector('select')!
   const toggle = picker.querySelector('input')
-  const index = select ? select.selectedIndex : toggle ? Number(toggle.checked) : items.findIndex(checked)
-  const custom = row.dataset.rowKey === 'preset' && index < 0
-  const count = select ? select.length : toggle ? 2 : items.length + Number(custom)
-  const caption = picker.querySelector<HTMLElement>('.choice > span:last-of-type')!
-  caption.textContent = toggle
-    ? switchLabels(row.dataset.rowKey!)[index]
-    : select
-      ? ((row.dataset.rowKey === 'upscaler_mode'
-          ? select.selectedOptions[0]?.textContent?.split(' · ')[0]
-          : select.selectedOptions[0]?.textContent) ?? '')
-      : index < 0
-        ? t('Custom')
-        : ''
+  if (toggle) select.selectedIndex = Number(toggle.checked)
+  else if (items.length) select.selectedIndex = items.findIndex(checked)
+  const index = select.selectedIndex
+  const custom = index < 0
+  const text = select.selectedOptions[0]?.textContent ?? t('Custom')
+  picker.querySelector<HTMLElement>('.choice > span:last-of-type')!.textContent =
+    row.dataset.rowKey === 'upscaler_mode' ? text.split(' · ')[0] : text
+  const count = select.length + Number(custom)
   const pips = picker.querySelector<HTMLElement>('.pips')!
-  pips.innerHTML =
-    count > 16
-      ? ''
-      : Array.from(
-          { length: count },
-          (_, i) => `<i class="${(custom ? count - 1 : index) === i ? 'on' : ''}"></i>`,
-        ).join('')
-  const disabled = toggle?.disabled ?? select?.disabled ?? items.every((item) => item.disabled)
-  picker.querySelectorAll<HTMLButtonElement>('.step').forEach((btn) => {
-    btn.disabled = disabled
-  })
+  pips.classList.toggle('many', count > 7)
+  pips.innerHTML = count > 12 ? '' : Array.from({ length: count },
+    (_, i) => `<i class="${(custom ? count - 1 : index) === i ? 'on' : ''}"></i>`).join('')
+  const open = (option: HTMLOptionElement) => !option.disabled
+  const disabled = !!toggle?.disabled || select.disabled || ![...select.options].some(open)
+  select.disabled = disabled
+  const [previous, next] = picker.querySelectorAll<HTMLButtonElement>('.step')
+  previous.disabled = disabled || (!custom && ![...select.options].slice(0, index).some(open))
+  next.disabled = disabled || (!custom && ![...select.options].slice(index + 1).some(open))
   picker.classList.toggle('locked', disabled)
 }
 
+/** Move one choice and stop at either end. A switch turns off to the left and on to the right. */
 export function stepRow(row: HTMLElement, dir: number): void {
-  const items = choices(row).filter((item) => !item.disabled)
-  const select = row.querySelector('select')
+  const picker = row.querySelector('.picker')
+  const select = picker?.querySelector('select')
   const input = row.querySelector('input')
-  if (items.length) {
-    const index = items.findIndex(checked)
-    items[index < 0 ? (dir > 0 ? 0 : items.length - 1) : (index + dir + items.length) % items.length].click()
-  } else if (select && !select.disabled) {
+  if (select) {
+    if (select.disabled) return
     const options = [...select.options].filter((option) => !option.disabled)
-    if (!options.length) return
     const index = options.findIndex((option) => option.selected)
-    options[(index + dir + options.length) % options.length].selected = true
+    const next = options[index < 0 ? (dir > 0 ? 0 : options.length - 1) : index + dir]
+    if (!next) return
+    next.selected = true
     select.dispatchEvent(new Event('change', { bubbles: true }))
+    return
+  }
+  const items = choices(row).filter((item) => !item.disabled && item.getClientRects().length)
+  if (items.length) {
+    const next = items[items.findIndex(checked) + dir]
+    if (!next) return
+    const id = next.id
+    next.click()
+    el(id)?.focus({ preventScroll: true })
   } else if (input && !input.disabled) {
-    if (input.type === 'checkbox') input.click()
+    if (input.type === 'checkbox' && input.checked !== dir > 0) input.click()
     if (input.type === 'range') {
       input.stepUp(dir)
       input.dispatchEvent(new Event('input', { bubbles: true }))
@@ -183,9 +255,32 @@ function frameGeneratorNotes(key: string): { info: string[]; warn: string[] } {
   return { info, warn }
 }
 
+const raisesFps = ['frame_generation', 'upscaler', 'asyncCompute', 'dlssInt8']
+// Higher is not always slower here, so name the effect without a direction.
+const affectsFps = ['upscaler_mode', 'frame_rate', 'subrenderWorkers']
+const lowersLag = ['reflex', 'frame_warp']
+
+function renderCosts(key: string, impact: NonNullable<SettingCopy['impact']>): string {
+  const level = (n: number) => t(['No', 'A little', 'Somewhat', 'A lot'][n])
+  const rows: [string, string][] = []
+  const load = Math.max(impact.GPU ?? 0, impact.CPU ?? 0)
+  if (load) {
+    rows.push(raisesFps.includes(key) ? [t('Raises FPS'), level(key === 'frame_generation' ? 3 : load)]
+      : [affectsFps.includes(key) ? t('Affects FPS') : t('Lowers FPS'), level(load)])
+  }
+  if (impact.Latency) rows.push([lowersLag.includes(key) ? t('Lowers input lag') : t('Adds input lag'), level(impact.Latency)])
+  if (impact.VRAM) {
+    const gb = currentFit().segments.find(segment => segment.id === key)?.gb
+    rows.push([t('Uses VRAM'), gb ? t('{0} GB', gb.toLocaleString(getLanguage(),
+      { minimumFractionDigits: 1, maximumFractionDigits: 1 })) : level(impact.VRAM)])
+  }
+  return `<dl class="costs">${rows.map(([label, value]) => `<div><dt>${esc(label)}</dt><dd>${esc(value)}</dd></div>`).join('')}</dl>`
+}
+
 export function showRow(row?: HTMLElement): void {
   const info = el('row-info')
   if (!info) return
+  delete info.dataset?.preset
   const announcement = el('row-announcement')!
   const previous = document.querySelector('.setting-row.focused')
   previous?.classList.remove('focused')
@@ -217,17 +312,13 @@ export function showRow(row?: HTMLElement): void {
     key === 'aimSensitivity' && !state.bindingsState?.nativeAim
       ? t('Turn on Raw mouse aim first.')
       : (hint ?? (row.classList.contains('is-dimmed') ? original || t('Unavailable') : ''))
-  const meters = Object.entries(copy?.impact ?? {})
-    .map(
-      ([label, n]) =>
-        `<div class="cost">${tx(label)}<span class="meter" aria-label="${n}/3">${[1, 2, 3].map((i) => `<i class="${i <= n ? 'on' : ''}"></i>`).join('')}</span></div>`,
-    )
-    .join('')
+  const costs = copy?.impact ? renderCosts(key, copy.impact) : ''
   const fallback = defaultText(row, key)
   const fact = key === 'upscaler_mode' ? row.querySelector('select')?.selectedOptions[0]?.textContent : ''
   const input = row.querySelector('input')
   const value = choices(row).find(checked)?.textContent?.trim()
     || row.querySelector('.choice > span:last-of-type')?.textContent?.trim()
+    || (input?.type === 'checkbox' ? switchLabels(key)[Number(input.checked)] : '')
     || input?.getAttribute('aria-valuetext') || input?.value
     || [...row.querySelectorAll('.kb-pill-key')].map(button => button.textContent).join(' / ')
     || (Object.hasOwn(defaultKeys, key) ? t('Off') : '')
@@ -239,10 +330,11 @@ export function showRow(row?: HTMLElement): void {
     ${description && description !== reason ? `<p>${esc(description)}</p>` : ''}
     ${fact ? `<p>${esc(fact)}</p>` : ''}
     ${fgNotes?.info.map(note => `<p class="context-note">${esc(note)}</p>`).join('') ?? ''}
-    ${meters ? `<div class="costs">${meters}</div>` : ''}
+    ${costs}
     ${reason ? `<p class="reason">${esc(reason)}</p>` : ''}
     ${fgNotes?.warn.filter(note => note !== reason).map(note => `<p class="reason">${esc(note)}</p>`).join('') ?? ''}
-    ${fallback ? `<div class="factory">${tx('Default')} <b>${esc(fallback)}</b></div>` : ''}`
+    <button type="button" class="btn sm" id="row-reset" data-row-reset${row.classList.contains('is-modified') ? '' : ' hidden'}>${
+      fallback ? tx('Reset to {0}', fallback) : tx('Reset')}</button>`
   if (
     key === 'upscaler_mode' &&
     original === t('Series S DLAA requires DLSS and a resolution up to 2560×1440.')
@@ -253,6 +345,8 @@ export function showRow(row?: HTMLElement): void {
   }
   for (const extra of row.querySelectorAll('.quick-hint, .setting-desc ~ .setting-desc'))
     info.append(extra.cloneNode(true))
+  const reset = el('row-reset')
+  if (reset) info.append(reset)
 }
 
 export function rowShortcut(event: KeyboardEvent): boolean {
@@ -260,35 +354,49 @@ export function rowShortcut(event: KeyboardEvent): boolean {
   const target = event.target as HTMLElement
   if (target.closest('input:not([type=range],[type=checkbox]), textarea, [contenteditable], :popover-open'))
     return false
+  const key = event.key
   const rows = [...document.querySelectorAll<HTMLElement>('#settings-content .setting-row')].filter(
     (r) => r.getClientRects().length,
   )
   const focused = document.activeElement?.closest<HTMLElement>('#settings-content .setting-row')
   const index = focused ? rows.indexOf(focused) : rows.findIndex((r) => r.classList.contains('focused'))
-  const row = rows[index]
-  if (!row) return false
-  const key = event.key
+  const row = target.closest('.looks') ? undefined : rows[index]
+  if (!row) {
+    // Presets keep left and right. Down enters the list.
+    if (key !== 'ArrowDown' || !rows.length) return false
+    rows[0].focus({ preventScroll: true })
+    rows[0].scrollIntoView({ block: 'nearest' })
+    event.preventDefault()
+    return true
+  }
   if (focused && !row.classList.contains('focused') && /^(Arrow|Enter|r$)/i.test(key)) showRow(row)
   if (key === 'ArrowUp' || key === 'ArrowDown') {
-    const next = rows[(index + (key === 'ArrowUp' ? -1 : 1) + rows.length) % rows.length]
+    const preset = key === 'ArrowUp' && index === 0 && document.querySelector<HTMLElement>('.look[tabindex="0"]')
+    const next = preset || rows[(index + (key === 'ArrowUp' ? -1 : 1) + rows.length) % rows.length]
     next.focus({ preventScroll: true })
     next.scrollIntoView({ block: 'nearest' })
   } else if (key.toLowerCase() === 'r') {
     row.querySelector<HTMLButtonElement>('.revert-btn, [data-clear-path]')?.click()
   } else if (key === 'ArrowLeft' || key === 'ArrowRight' || key === 'Enter') {
     if (target.closest('[role=tablist]') && target.matches(':focus-visible')) return false
-    if (key !== 'Enter' && !row.querySelector('.picker, input[type=range]')) return false
+    if (key !== 'Enter' && !row.querySelector('.picker, .switch, .segmented, .theme-presets-inline, input[type=range]')) return false
     if (key === 'Enter' && target.closest('button,select')) return false
-    if (key === 'Enter' && !row.querySelector('.picker')) {
+    if (key === 'Enter') {
+      const list = row.querySelector<HTMLSelectElement>('.picker select')
+      const toggle = row.querySelector<HTMLInputElement>('.switch input')
       const action = row.querySelector<HTMLElement>(
         '[data-kb-capture], .sub-link, [data-pick], button:not(.revert-btn), input',
       )
-      if (action instanceof HTMLInputElement) action.focus()
+      if (list) {
+        list.focus({ preventScroll: true })
+        list.showPicker?.()
+      } else if (toggle) toggle.click()
+      else if (action instanceof HTMLInputElement) action.focus()
       else action?.click()
     } else
       stepRow(
         row,
-        (key === 'ArrowLeft' ? -1 : 1) * (document.documentElement.dir === 'rtl' && key !== 'Enter' ? -1 : 1),
+        (key === 'ArrowLeft' ? -1 : 1) * (document.documentElement.dir === 'rtl' ? -1 : 1),
       )
   } else return false
   event.preventDefault()

@@ -37,7 +37,7 @@ test('System puts failures first, keeps info visible and collapses only successf
   const s = fixture()
   const html = s.renderSetup()
   assert.match(html, /problem<[^]*Admin<[^]*Restart<[^]*data-fix="problem"[^]*driver<[^]*note<[^]*<details id="passed-checks">[^]*1 check passed[^]*>passed</)
-  assert.match(html, /Example GPU[^]*8 GiB[^]*550\.12[^]*12 threads[^]*Example OS/)
+  assert.match(html, /Example GPU[^]*8 GB[^]*550\.12[^]*12 threads[^]*Example OS/)
   assert.doesNotMatch(s.renderHardware(), /555\.55/)
   s.hardware = undefined
   s.setupChecks = []

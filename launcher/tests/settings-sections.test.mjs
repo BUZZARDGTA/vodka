@@ -457,11 +457,11 @@ test('setting announcements include just the label and value while the visible d
   assert.match(source, /id="row-announcement"[^>]*aria-live="polite"/)
   const fn = statements.find(node => ts.isFunctionDeclaration(node) && node.name?.text === 'showRow')
   const inspector = { dataset: {}, scrollTop: 100 }
-  const info = { closest: () => inspector }, live = {}
+  const info = { closest: () => inspector, append() {} }, live = {}
   const s = {
     el: id => id === 'row-info' ? info : live, document: { querySelector: () => null },
     settingCopy: { rain_fix: { description: 'Override active.' } }, getFieldDimState: () => ({}),
-    t: String, esc: String, defaultText: () => '', choices: () => [{ textContent: 'Off' }], checked: () => true,
+    t: String, tx: String, esc: String, defaultText: () => '', choices: () => [{ textContent: 'Off' }], checked: () => true,
   }
   runInNewContext(launcherScript(fn.getText().replace(/^export /, '')), s)
   const row = { dataset: { rowKey: 'rain_fix' }, classList: { add() {}, contains: () => false },
@@ -491,7 +491,7 @@ test('frame generation disclaimers render in the right inspector instead of inli
   assert.doesNotMatch(cssSrc, /border-inline-start:\s*3px\s+solid\s+var\(--accent\)/)
 
   const fns = statements.filter(node => ts.isFunctionDeclaration(node) && ['frameGeneratorNotes', 'showRow'].includes(node.name?.text))
-  const info = { closest: () => null }, live = {}
+  const info = { closest: () => null, append() {} }, live = {}
   const values = { frame_generation: '3x', frame_generator: 'fsr', frame_warp: 'on' }
   const s = {
     el: id => id === 'row-info' ? info : live,
@@ -557,31 +557,28 @@ test('renderInspectorNotes shows frame generation warnings and runtime callouts 
     '<div class="experimental-warning">openNR paused</div><div class="quick-runtime">Installing Streamline</div>')
 })
 
-test('settings redraw preserves the initial meter, then minimally scrolls a displaced selection into view', () => {
+test('settings redraw stays at the top and keeps the selected row in place once scrolled', () => {
   const row = top => ({ dataset: { rowKey: 'ray_reconstruction' }, getBoundingClientRect: () => ({ top, bottom: top + 40 }) })
-  let hadMeter = false, next = row(290)
+  let next = row(290)
   const host = {
     dataset: { viewKey: 'graphics|0|' }, scrollTop: 0, setAttribute() {}, addEventListener() {},
     getBoundingClientRect: () => ({ top: 100, bottom: 300, height: 200 }),
-    querySelector: selector => selector === '.fit-meter' ? hadMeter : selector === '.setting-row.focused' ? row(250) : null,
+    querySelector: selector => selector === '.setting-row.focused' ? row(250) : null,
   }
   const s = {
     settingsTab: 'graphics', changedOnly: false, search: '', definitions: new Map(), parents,
     el: id => id === 'settings-content' ? host : {}, searchTerms: () => [], settingsSections: () => [],
     document: { createDocumentFragment: () => ({ childElementCount: 1 }) },
     currentFit: () => ({}), replaceSettingsRows: () => next, syncSettingsCounts() {}, showRow() {},
+    drawGraphicsTop() {}, showPreset() {}, drawVramCard() {},
     renderInspectorNotes: () => '', focusRow() {}, updateSyncPill() {}, updateChrome() {},
   }
   runHandlers(s, 'drawSettingsTabContent')
   s.drawSettingsTabContent()
-  assert.equal(host.scrollTop, 0, 'first mount keeps the VRAM summary visible')
-  hadMeter = true
-  next = row(260)
+  assert.equal(host.scrollTop, 0, 'first mount keeps the presets visible')
   s.drawSettingsTabContent()
-  assert.equal(host.scrollTop, 0, 'still visible')
-  next = row(290)
-  s.drawSettingsTabContent()
-  assert.equal(host.scrollTop, 30, 'only the obscured portion moves')
+  assert.equal(host.scrollTop, 0, 'a redraw does not move the page from the top')
+  host.scrollTop = 30
   s.drawSettingsTabContent()
   assert.equal(host.scrollTop, 70, 'already scrolled views retain the relative row offset')
 })

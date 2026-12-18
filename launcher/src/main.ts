@@ -33,6 +33,7 @@ import {
   handleSettingsShortcut,
   syncSettingsCounts,
   handleLaunchInput,
+  revealSetting,
   refreshSettingsViewPreservingFocus,
   saveSegmentedSetting,
   setLaunchOptionValue,
@@ -124,9 +125,9 @@ function wireEvents(): void {
     const row = target.closest<HTMLElement>('#settings-content .setting-row')
     if (row && !state.updateInstalling) {
       if (!row.classList.contains('focused')) showRow(row)
-      if (button?.dataset.step || (event.isTrusted && target.closest('.choice:has(.segmented, .theme-presets-inline)'))) {
+      if (button?.dataset.step) {
         row.focus({ preventScroll: true })
-        stepRow(row, Number(button?.dataset.step ?? 1))
+        stepRow(row, Number(button.dataset.step))
         return
       }
       if (!button && !target.closest('label, input, select, .picker')) row.querySelector<HTMLButtonElement>('.sub-link')?.click()
@@ -136,6 +137,7 @@ function wireEvents(): void {
     try {
       if (button.dataset.rowReset !== undefined) document.querySelector<HTMLButtonElement>('.focused .revert-btn, .focused [data-clear-path]')?.click()
       else if (button.dataset.sub) selectSub(button.dataset.sub)
+      else if (button.dataset.use) revealSetting(button.dataset.use)
       else if (button.dataset.runnerAction) {
         await runRunnerAction(button.dataset.runnerAction)
       } else if (button.dataset.uiScale) {
@@ -406,7 +408,7 @@ function wireEvents(): void {
       if (navigate(event)) return
       const search = state.search
       if (handleSettingsShortcut(event)) {
-        if (search && !state.search) el('settings-content')?.scrollTo(0, 0)
+        if (search && !state.search) el('settings-scroll')?.scrollTo(0, 0)
         return
       }
       if ((event.ctrlKey || event.metaKey) && ['k', 'f'].includes(event.key.toLowerCase())) {
@@ -439,9 +441,7 @@ function wireEvents(): void {
     event => {
       state.capturedButton = null
       if (!state.capturingBind) {
-        if ((event.target as HTMLElement | null)?.closest(
-          '#settings-content .picker .step, #settings-content .picker .choice:has(.segmented, .theme-presets-inline)',
-        )) {
+        if ((event.target as HTMLElement | null)?.closest('#settings-content .picker .step')) {
           event.preventDefault()
         }
         return
