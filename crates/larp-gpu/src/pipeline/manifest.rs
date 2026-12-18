@@ -221,6 +221,7 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_XESS_FG",
     // Frame pacing and memory reporting do not change pipeline descriptions.
     "LARP_FRAME_RATE",
+    "LARP_FRAME_CATCH_UP",
     "LARP_FLIP_REBASE",
     "LARP_PRESENT_MAX_INFLIGHT",
     "LARP_MEM_LOG",
@@ -1086,7 +1087,7 @@ mod tests {
             "LARP_REPLAY_CAPTURE", "LARP_REPLAY_AFTER", "LARP_REPLAY_LIVE", "LARP_REPLAY_UNPACED",
             "LARP_TABLE_REPLAY_CAPTURE", "LARP_TABLE_REPLAY_AFTER",
             "LARP_RR_FRESH_FRAMES", "LARP_PSO_BIND_TRACE_US", "LARP_PSO_PREBIND",
-            "LARP_FRAME_RATE", "LARP_FLIP_REBASE", "LARP_PRESENT_MAX_INFLIGHT",
+            "LARP_FRAME_RATE", "LARP_FRAME_CATCH_UP", "LARP_FLIP_REBASE", "LARP_PRESENT_MAX_INFLIGHT",
             "LARP_MEM_LOG", "LARP_LOG_FILE",
             "LARP_TRANSITION_RUNS", "LARP_COALESCE_LIST_BARRIERS",
             "LARP_SHARPENING", "LARP_SHARPENER", "LARP_SHARPEN_RCAS_TILE",
@@ -1128,12 +1129,12 @@ mod tests {
     }
 
     #[test]
-    fn runtime_guards_and_splits_preserve_blob_and_manifest_identity() {
+    fn runtime_switches_preserve_blob_and_manifest_identity() {
         let base = parts();
         let bytes = encode(&base.identity(), vec![(name(1), name(2))]);
         for key in [
             "LARP_INSTANCE_LIST_GUARD", "LARP_RECORD_POOL", "LARP_NR_DIRECT_LEGACY",
-            "LARP_LIGHTING_SPLIT", "LARP_P11_SPLIT",
+            "LARP_LIGHTING_SPLIT", "LARP_P11_SPLIT", "LARP_FRAME_CATCH_UP",
         ] {
             for spelling in [key.to_owned(), key.replace("LARP_", "Larp_")] {
                 assert!(!affects_blobs(OsStr::new(&spelling)));
