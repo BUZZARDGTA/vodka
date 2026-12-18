@@ -75,7 +75,11 @@ const proDetail: Values = {
 
 export function activeConsoleProfile() {
   if (state.config.launch.console !== 'series-x') return 'series-s'
-  return Object.entries(proDetail).every(([key, value]) => settingValue(key) === value) ? 'ps5-pro' : 'series-x'
+  // Pro is stored as Series X plus overrides, with no separate profile ID.
+  // A majority distinguishes a customized Pro from isolated Series X tweaks.
+  const entries = Object.entries(proDetail)
+  const matches = entries.filter(([key, value]) => settingValue(key) === value)
+  return matches.length > entries.length / 2 ? 'ps5-pro' : 'series-x'
 }
 
 export function consoleProfileEdit(id: string): GraphicsPreset {
@@ -85,14 +89,18 @@ export function consoleProfileEdit(id: string): GraphicsPreset {
   }
   const nvidia = isNvidiaGpu()
   const dlss = nvidia && ['default', 'dlss'].includes(settingValue('upscaler'))
-  return {
-    launch: { console: pro ? 'series-x' : id },
-    settings: {
-      ...(pro ? proDetail : Object.fromEntries(Object.keys(proDetail).map(key => [key, 'default']))),
-      ray_reconstruction: nvidia && pro ? 'on' : 'default',
-      reflex: nvidia && pro ? 'boost' : dlss ? 'on' : 'default',
-    },
+  const settings: Values = {
+    ...proDetail,
+    ray_reconstruction: nvidia ? 'on' : 'default',
+    reflex: nvidia ? 'boost' : 'default',
   }
+  if (!pro) {
+    for (const [key, value] of Object.entries(settings)) {
+      if (settingValue(key) !== value) delete settings[key]
+      else settings[key] = key === 'reflex' && dlss ? 'on' : 'default'
+    }
+  }
+  return { launch: { console: pro ? 'series-x' : id }, settings }
 }
 
 export function presetOverrides() {
@@ -139,7 +147,7 @@ export function matchesPreset({ settings }: GraphicsPreset): boolean {
 
 export function needsMoreVram(id: string): boolean {
   const bytes = state.hardware?.vramBytes
-  return id === 'ps5-pro' && bytes != null && bytes < 11.5 * 2 ** 30
+  return id === 'ps5-pro' && bytes != null && bytes > 0 && bytes < 11.5 * 2 ** 30
 }
 
 export function applyPreset({ launch, settings }: GraphicsPreset, label?: string): void {
@@ -178,15 +186,18 @@ export function presetHistory(currentId?: string) {
   }
 }
 
-// A console change, a tier change or a combined trim is one undoable edit.
 // Capture only keys owned by that action, including missing INI overrides.
+export function presetUndo(edit: GraphicsPreset): GraphicsPreset {
+  const launch = state.config.launch
+  return {
+    launch: Object.fromEntries(Object.keys(edit.launch).map(key => [key, launch[key as keyof LaunchOptions]])),
+    settings: Object.fromEntries(Object.keys(edit.settings).map(key => [key, settingValue(key, 'saved')])),
+  }
+}
+
 export function applyWithUndo(edit: GraphicsPreset, label: string, tier?: string): void {
   if (state.hardwarePending || !state.settingsLoaded || state.editingProfile) return
-  const launch = state.config.launch
-  const undo = {
-    launch: Object.fromEntries(Object.keys(edit.launch).map(key => [key, launch[key as keyof LaunchOptions]])),
-    settings: Object.fromEntries(Object.keys(edit.settings).map(key => [key, settingValue(key)])),
-  }
+  const undo = presetUndo(edit)
   const id = tier ?? presetHistory()?.id ?? graphicsPresets().find(matchesPreset)?.id
   if (state.config.activeProfile === 'Default') forkDefaultProfile()
   historyEntry = { profile: state.config.activeProfile, dataDir: state.config.paths.dataDir, id, undo }

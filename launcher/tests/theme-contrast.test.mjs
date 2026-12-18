@@ -1,6 +1,9 @@
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import test from 'node:test'
+import { runInNewContext } from 'node:vm'
+import ts from 'typescript'
+import { launcherScript, statements } from './launcher-source.mjs'
 import { PALETTE_PRESETS } from '../src/palette.ts'
 
 const css = file => readFileSync(new URL('../src/' + file, import.meta.url), 'utf8')
@@ -21,6 +24,7 @@ function readable(label, foreground, background) {
 
 test('theme defaults keep descriptions and warnings readable on their actual surfaces', () => {
   const themes = css('theme.css')
+  assert.match(css('shell.css').split('.profile-note {')[1].split('}')[0], /color: var\(--fg-muted\);/)
   for (const { id, tokens } of PALETTE_PRESETS) {
     const rules = themes.split(`[data-theme="${id}"] {`)[1].split('}')[0]
     for (const [key, value] of Object.entries(tokens)) assert.ok(rules.includes(`--${key}: ${value};`), id + ' ' + key)
@@ -54,4 +58,24 @@ test('both support links use opaque official brand ink on readable resting and h
     const rules = shell.split('\n.rail-link-text ' + tag + ' {')[1].split('}')[0]
     assert.doesNotMatch(rules, /opacity:|color:|text-overflow: ellipsis/)
   }
+})
+
+test('theme readout sees the new pressed chip on each transition to and from Custom', () => {
+  const handler = statements.find(node => ts.isFunctionDeclaration(node) && node.name?.text === 'updatePaletteTrigger')
+  const chips = ['ember', 'ink'].map(preset => ({
+    dataset: { preset }, pressed: preset === 'ember',
+    setAttribute(name, value) { assert.equal(name, 'aria-pressed'); this.pressed = value === 'true' },
+  }))
+  const captions = []
+  const app = {
+    config: { theme: { preset: 'ember', custom: true } },
+    detectActivePreset: theme => theme.preset, hasCustomTokenOverrides: theme => theme.custom,
+    getPreset() {}, resolveEffectiveTokens() {}, el() {}, document: { querySelectorAll: () => chips },
+    syncSettingsCounts() { captions.push(chips.find(chip => chip.pressed)?.dataset.preset ?? 'Custom') },
+  }
+  runInNewContext(launcherScript(handler.getText()), app)
+  app.updatePaletteTrigger()
+  app.config.theme = { preset: 'ink', custom: false }
+  app.updatePaletteTrigger()
+  assert.deepEqual(captions, ['Custom', 'ink'])
 })

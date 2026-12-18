@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 import { runInNewContext } from 'node:vm'
 import ts from 'typescript'
-import { statements } from './launcher-source.mjs'
+import { launcherScript, statements } from './launcher-source.mjs'
 
 const fn = statements.find(node => ts.isFunctionDeclaration(node) && node.name?.text === 'computeAutoUiZoom')
 assert.ok(fn, 'computeAutoUiZoom declaration found')
@@ -30,4 +30,28 @@ test('auto UI zoom scales cleanly across compact, default, 1080p, 1440p and 4K w
   // Invalid inputs safely fall back to 1
   assert.equal(computeAutoUiZoom(0, 0, 1), 1)
   assert.equal(computeAutoUiZoom(1040, 700, 0), 1)
+})
+
+test('header tries compact text before icons and restores full labels as space returns', () => {
+  const fn = statements.find(node => ts.isFunctionDeclaration(node) && node.name?.text === 'fitTopBar')
+  const classes = new Set()
+  let available = 380
+  const nav = {
+    getBoundingClientRect: () => ({ width: available }),
+    querySelectorAll: () => [
+      { getBoundingClientRect: () => ({ left: 0, right: 80 }) },
+      { getBoundingClientRect: () => ({ left: 220, right: classes.has('compact-links') ? 290 : 360 }) },
+    ],
+  }
+  const top = {
+    querySelector: () => nav,
+    classList: { add: name => classes.add(name), remove: (...names) => names.forEach(name => classes.delete(name)) },
+  }
+  const app = { app: { querySelector: () => top }, getComputedStyle: () => ({ paddingInlineStart: '5px' }) }
+  runInNewContext(launcherScript(fn.getText()), app)
+  for (const [width, expected] of [[380, []], [300, ['compact-links']], [260, ['compact-links', 'icon-links']], [380, []]]) {
+    available = width
+    app.fitTopBar()
+    assert.deepEqual([...classes], expected)
+  }
 })

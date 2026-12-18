@@ -372,14 +372,32 @@ async function applySetupFix(id: string): Promise<boolean> {
       const preset = recommendedPreset()
       if (preset) {
         const { launch, settings } = consoleProfileEdit(preset.console)
-        if (state.config.launch.console !== preset.console) {
+        const previousConsole = state.config.launch.console
+        const changedConsole = previousConsole !== preset.console
+        if (changedConsole) {
           Object.assign(state.config.launch, launch)
-          await saveConfig(t('Console: Series S'))
+          try {
+            await saveConfig()
+          } catch (error) {
+            state.config.launch.console = previousConsole
+            throw error
+          }
         }
         if (preset.texture !== 'default' && settingValue('texture_detail') !== preset.texture) {
           settings.texture_detail = preset.texture
         }
+        // The queue reports failures through the same marker as flushPendingWrites.
+        // A resolved queue alone doesn't mean settings.ini was written.
+        const previousFailure = state.lastSaveFailure
         await applyPresetSettings(settings, t('Recommended settings'))
+        const failure = state.lastSaveFailure
+        if (failure && failure !== previousFailure) {
+          if (changedConsole && state.config.launch.console === preset.console) {
+            state.config.launch.console = previousConsole
+            await saveConfig()
+          }
+          throw failure.error
+        }
       }
       state.setupResults[id] = t('Recommended settings applied.')
     } else if (id === 'gpu') {

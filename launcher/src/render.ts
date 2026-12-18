@@ -165,14 +165,17 @@ function profileEditBlocked(): boolean {
     !!state.setupBusy || state.updateInstalling || !!state.boot.platform?.importPath
 }
 
-function settingValue(key: string): string {
+function settingValue(key: string, source: 'effective' | 'saved' = 'effective'): string {
   const pins = state.config?.linux?.pins
-  return pins?.[key as keyof typeof pins] ?? state.pendingSettingWrites[key] ?? state.values[key] ?? 'default'
+  const value = pins?.[key as keyof typeof pins] ?? state.pendingSettingWrites[key] ?? state.values[key] ?? 'default'
+  // Imported NVIDIA profiles use Auto (FSR) on known non-NVIDIA GPUs. Keep the INI intact for Undo and reset.
+  if (source === 'effective' && key === 'frame_generator' && value === 'dlss' && !!state.hardware && !isNvidiaGpu()) return 'default'
+  return value
 }
 
 function isTitleModified(key: string): boolean {
   if (state.config?.linux?.pins && Object.hasOwn(state.config.linux.pins, key)) return false
-  return settingValue(key) !== 'default'
+  return settingValue(key, 'saved') !== 'default'
 }
 
 function isLaunchModified(key: keyof LaunchOptions): boolean {
@@ -353,8 +356,9 @@ function renderSegmentedHtml(
   const label = kind === 'setting' ? state.definitions.get(key)?.label : launchFields.find(f => f.key === key)?.label
   if (!isNvidiaGpu() && (key === 'upscaler' || key === 'frame_generator')) {
     options = options.filter(option => option.value !== 'dlss')
-    if (current === 'dlss') current = 'default'
+    if (key === 'upscaler' && current === 'dlss') current = 'default'
   }
+  if (key === 'frame_generation' && options.some(opt => opt.value === current && opt.disabled)) current = '2x'
   if (key === 'upscaler_sharpener' && (settingValue('upscaler') === 'fsr' || !isNvidiaGpu())) {
     // FSR uses its built-in RCAS for saved DLSS CAS profiles.
     options = options.filter(option => option.value !== 'cas')

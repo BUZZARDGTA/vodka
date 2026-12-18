@@ -14,12 +14,14 @@ use crate::{Config, Launcher, config::Theme, settings, settings_write};
 
 const FILE: &str = "launcher-window.json";
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 struct Placement {
     x: i32,
     y: i32,
     width: u32,
     height: u32,
+    #[serde(default)]
+    scale_factor: Option<f64>,
     maximized: bool,
 }
 
@@ -70,8 +72,14 @@ impl Placement {
     }
 
     fn clamp_to(self, monitor: WorkArea, minimum: (f64, f64)) -> Self {
+        // Older sidecars only recorded physical pixels. Adopt the current DPI
+        // for those, and record the new scale so subsequent fits are idempotent.
+        let scale = self
+            .scale_factor
+            .filter(|s| s.is_finite() && *s > 0.)
+            .map_or(1., |s| monitor.scale / s);
         let fit_axis = |pos: i32, size: u32, start: i32, available: u32, min: f64| {
-            let size = size
+            let size = ((f64::from(size) * scale).round() as u32)
                 .max((min * monitor.scale).round() as u32)
                 .min(available);
             let end = start.saturating_add_unsigned(available - size);
@@ -96,6 +104,7 @@ impl Placement {
             y,
             width,
             height,
+            scale_factor: Some(monitor.scale),
             ..self
         }
     }
@@ -103,9 +112,6 @@ impl Placement {
     fn maximized_on(mut self, source: Option<WorkArea>, dest: WorkArea) -> Self {
         self.maximized = true;
         if let Some(source) = source {
-            if source.origin == dest.origin && source.scale == dest.scale {
-                return self;
-            }
             // Move the *normal* rectangle by its logical offset from the work area.
             let scale = dest.scale / source.scale;
             let translate = |pos: i32, old: i32, new: i32| {
@@ -113,8 +119,7 @@ impl Placement {
             };
             self.x = translate(self.x, source.origin.x, dest.origin.x);
             self.y = translate(self.y, source.origin.y, dest.origin.y);
-            self.width = (f64::from(self.width) * scale).round() as u32;
-            self.height = (f64::from(self.height) * scale).round() as u32;
+            self.scale_factor.get_or_insert(source.scale);
         }
         self.clamp_to(dest, (0., 0.))
     }
@@ -156,6 +161,7 @@ impl Placement {
             y,
             width,
             height,
+            scale_factor: Some(window.scale_factor()?),
             maximized: false,
         }))
     }
@@ -250,26 +256,33 @@ fn parse_hex_rgb(hex: &str) -> Option<(u8, u8, u8)> {
 }
 
 #[cfg(any(windows, test))]
+fn preset_caption(preset: &str) -> Option<u32> {
+    // palette.ts bg-elevated in Win32 COLORREF order (0x00BBGGRR).
+    Some(match preset {
+        "ember" => 0x0010_1214,
+        "obsidian" => 0x0012_1212,
+        "paper" => 0x00fc_fdfd,
+        "zinc" => 0x0023_1f1f,
+        "chalk" => 0x00ee_f0f0,
+        "ink" => 0x0008_0808,
+        _ => return None,
+    })
+}
+
+#[cfg(any(windows, test))]
 fn caption_colorref_and_dark(theme: Option<&Theme>) -> (u32, bool) {
-    let preset = theme.map(|t| t.preset.as_str()).unwrap_or("ember");
-    let default_hex = match preset {
-        "obsidian" => "#121212",
-        "paper" => "#fdfdfc",
-        "zinc" => "#1f1f23",
-        _ => "#141210",
-    };
     let custom_hex = theme.and_then(|t| {
         t.colors
             .get("bg-elevated")
             .or_else(|| t.colors.get("bg"))
             .map(String::as_str)
     });
-    let (r, g, b) = custom_hex
+    let colorref = custom_hex
         .and_then(parse_hex_rgb)
-        .or_else(|| parse_hex_rgb(default_hex))
-        .unwrap_or((0x14, 0x12, 0x10));
-    // Win32 COLORREF is 0x00BBGGRR.
-    let colorref = u32::from(r) | (u32::from(g) << 8) | (u32::from(b) << 16);
+        .map(|(r, g, b)| u32::from_le_bytes([r, g, b, 0]))
+        .or_else(|| theme.and_then(|t| preset_caption(&t.preset)))
+        .unwrap_or(0x0010_1214);
+    let [r, g, b, _] = colorref.to_le_bytes();
     let luminance = 0.2126 * f32::from(r) + 0.7152 * f32::from(g) + 0.0722 * f32::from(b);
     (colorref, luminance < 140.0)
 }
@@ -402,11 +415,30 @@ pub fn open(app: &AppHandle) -> anyhow::Result<()> {
     Ok(())
 }
 
+pub fn flush_window(window: &Window) {
+    if window.label() != "main" {
+        return;
+    }
+    let Some(memory) = window.try_state::<Memory>() else {
+        return;
+    };
+    let previous = memory.cache.lock().unwrap().last;
+    if let Ok(current) = Placement::capture(window, previous, false)
+        && current != previous
+    {
+        memory.cache.lock().unwrap().last = current;
+    }
+    flush(&window.state::<Launcher>(), &memory.cache);
+}
+
 pub fn event(window: &Window, event: &WindowEvent) {
     if window.label() != "main"
         || !matches!(
             event,
-            WindowEvent::Moved(_) | WindowEvent::Resized(_) | WindowEvent::CloseRequested { .. }
+            WindowEvent::Moved(_)
+                | WindowEvent::Resized(_)
+                | WindowEvent::ScaleFactorChanged { .. }
+                | WindowEvent::CloseRequested { .. }
         )
     {
         return;
@@ -437,6 +469,7 @@ mod tests {
         y: 80,
         width: 1040,
         height: 700,
+        scale_factor: Some(1.),
         maximized: false,
     };
 
@@ -503,6 +536,7 @@ mod tests {
                 y: -20,
                 width: 1560,
                 height: 1050,
+                scale_factor: Some(1.5),
                 maximized: true
             }
         );
@@ -564,15 +598,39 @@ mod tests {
                 ..NORMAL
             })
         );
+    }
+
+    #[test]
+    fn normal_bounds_restore_logical_size_and_legacy_pixels() {
+        let scaled = WorkArea {
+            scale: 1.25,
+            ..monitor(0, 1600)
+        };
+        let fitted = NORMAL.fit([scaled].into_iter(), MIN).unwrap();
+        assert_eq!(
+            (fitted.width, fitted.height, fitted.scale_factor),
+            (1300, 875, Some(1.25))
+        );
+        assert_eq!(fitted.fit([scaled].into_iter(), MIN), Some(fitted));
+        assert_eq!(
+            fitted.fit([monitor(0, 1920)].into_iter(), MIN),
+            Some(NORMAL)
+        );
+
+        let legacy: Placement =
+            serde_json::from_str(r#"{"x":40,"y":80,"width":1040,"height":700,"maximized":false}"#)
+                .unwrap();
+        assert_eq!(legacy.scale_factor, None);
         let scaled = WorkArea {
             scale: 1.5,
             ..monitor(0, 1600)
         };
         assert_eq!(
-            NORMAL.fit([scaled].into_iter(), MIN),
+            legacy.fit([scaled].into_iter(), MIN),
             Some(Placement {
                 width: 1230,
                 height: 840,
+                scale_factor: Some(1.5),
                 ..NORMAL
             })
         );
@@ -661,6 +719,30 @@ mod tests {
         fs::remove_dir(dir.path().join(FILE)).unwrap();
         flush(&state, &cache);
         assert_eq!(read_saved(dir.path()), Some(NORMAL));
+    }
+
+    #[test]
+    fn every_palette_has_an_explicit_windows_caption() {
+        for (preset, [r, g, b], dark) in [
+            ("ember", [0x14, 0x12, 0x10], true),
+            ("obsidian", [0x12, 0x12, 0x12], true),
+            ("paper", [0xfd, 0xfd, 0xfc], false),
+            ("zinc", [0x1f, 0x1f, 0x23], true),
+            ("chalk", [0xf0, 0xf0, 0xee], false),
+            ("ink", [0x08, 0x08, 0x08], true),
+        ] {
+            let expected = u32::from_le_bytes([r, g, b, 0]);
+            assert_eq!(preset_caption(preset), Some(expected), "{preset}");
+            let theme = Theme {
+                preset: preset.into(),
+                colors: Default::default(),
+            };
+            assert_eq!(
+                caption_colorref_and_dark(Some(&theme)),
+                (expected, dark),
+                "{preset}"
+            );
+        }
     }
 
     #[test]

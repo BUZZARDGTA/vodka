@@ -667,6 +667,64 @@ fn extract<'a>(
         .collect()
 }
 
+struct InstalledFile {
+    destination: PathBuf,
+    backup: Option<tempfile::TempPath>,
+}
+
+impl InstalledFile {
+    fn rollback(self) -> Result<()> {
+        let path = self.destination;
+        if let Some(mut backup) = self.backup {
+            // If a newly installed DLL is already locked, leave the original
+            // recoverable and report its location rather than dropping it.
+            backup.disable_cleanup(true);
+            fs::rename(&backup, &path)
+                .with_context(|| format!("Restoring {} from {}", path.display(), backup.display()))
+        } else {
+            fs::remove_file(&path).with_context(|| format!("Removing {}", path.display()))
+        }
+    }
+}
+
+fn install_member(
+    destination: &Path,
+    file: NamedTempFile,
+    automatic: bool,
+    journal: &mut Vec<InstalledFile>,
+) -> Result<()> {
+    let parent = destination.parent().context("Missing runtime directory")?;
+    fs::create_dir_all(parent)?;
+    // Even a manual repair can race with a file arriving during the download.
+    let backup = match file.persist_noclobber(destination) {
+        Ok(_) => None,
+        Err(e) if e.error.kind() == std::io::ErrorKind::AlreadyExists => {
+            if automatic {
+                return Ok(());
+            }
+            let metadata = fs::symlink_metadata(destination)?;
+            ensure!(metadata.is_file(), "Expected a regular file");
+            #[cfg(windows)]
+            ensure!(
+                !metadata.permissions().readonly(),
+                "Runtime file is read-only"
+            );
+            // Keep the old DLL in place until replacement. A hard link would
+            // share the DLL's Windows delete lock and could strand the backup.
+            let backup = NamedTempFile::new_in(parent)?.into_temp_path();
+            fs::copy(destination, &backup)?;
+            e.file.persist(destination)?;
+            Some(backup)
+        }
+        Err(e) => return Err(e.error.into()),
+    };
+    journal.push(InstalledFile {
+        destination: destination.to_owned(),
+        backup,
+    });
+    Ok(())
+}
+
 fn commit(dir: &Path, staged: Staged<'_>, batch: Option<&InstallBatch>) -> Result<()> {
     // Check cancellation/deadline once before committing any file so a batch
     // cannot stop midway through a multi-DLL package (e.g. Streamline) and
@@ -674,21 +732,19 @@ fn commit(dir: &Path, staged: Staged<'_>, batch: Option<&InstallBatch>) -> Resul
     if let Some(batch) = batch {
         batch.remaining()?;
     }
+    let automatic = batch.is_some_and(|batch| batch.automatic);
+    let mut journal = Vec::with_capacity(staged.len());
     for (member, file) in staged {
         let destination = dir.join(member.name);
-        if let Some(parent) = destination.parent() {
-            fs::create_dir_all(parent)?;
-        }
-        // The player can replace a DLL even after the last status check.
-        if batch.is_some_and(|batch| batch.automatic) {
-            match file.persist_noclobber(&destination) {
-                Err(error) if error.error.kind() == std::io::ErrorKind::AlreadyExists => continue,
-                result => result,
+        if let Err(error) = install_member(&destination, file, automatic, &mut journal) {
+            let mut error = error.context(format!("Installing {}", destination.display()));
+            for installed in journal.into_iter().rev() {
+                if let Err(failure) = installed.rollback() {
+                    error = error.context(format!("Rollback failed: {failure:#}"));
+                }
             }
-        } else {
-            file.persist(&destination)
+            return Err(error);
         }
-        .with_context(|| format!("Installing {}", destination.display()))?;
     }
     Ok(())
 }
@@ -950,6 +1006,65 @@ mod tests {
         assert_eq!(fs::read_dir(temp.path()).unwrap().count(), 1);
         commit(temp.path(), staged(), Some(&InstallBatch::new(false))).unwrap();
         assert_eq!(fs::read(target).unwrap(), b"abc");
+        assert_eq!(fs::read_dir(temp.path()).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn failed_second_member_rolls_back_replacements_and_creations() {
+        for (existing, automatic) in [(true, false), (false, false), (false, true), (true, true)] {
+            let temp = tempfile::tempdir().unwrap();
+            let dir = temp.path();
+            let first = &TEST_MEMBERS[1];
+            let second = Member::new("blocked/second.dll", "", first.sha256);
+            let target = dir.join(first.name);
+            if existing {
+                fs::write(&target, b"original").unwrap();
+            }
+            fs::write(dir.join("blocked"), b"fixture").unwrap();
+            let staged = [first, &second]
+                .into_iter()
+                .map(|member| (member, stage(&b"abc"[..], dir, member).unwrap()))
+                .collect();
+            let error = commit(dir, staged, Some(&InstallBatch::new(automatic))).unwrap_err();
+            assert!(error.to_string().contains("second.dll"), "{error:#}");
+            if existing {
+                assert_eq!(fs::read(&target).unwrap(), b"original");
+            } else {
+                assert!(!target.exists());
+            }
+            assert_eq!(fs::read(dir.join("blocked")).unwrap(), b"fixture");
+            assert_eq!(
+                fs::read_dir(dir).unwrap().count(),
+                1 + usize::from(existing)
+            );
+        }
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn locked_second_dll_restores_the_original_package() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path();
+        let first = &TEST_MEMBERS[1];
+        let second = Member::new("second.dll", "", first.sha256);
+        fs::write(dir.join(first.name), b"first").unwrap();
+        fs::write(dir.join(second.name), b"second").unwrap();
+        let lock = File::options()
+            .read(true)
+            .share_mode(0)
+            .open(dir.join(second.name))
+            .unwrap();
+        let staged = [first, &second]
+            .into_iter()
+            .map(|member| (member, stage(&b"abc"[..], dir, member).unwrap()))
+            .collect();
+        let error = commit(dir, staged, None).unwrap_err();
+        assert!(error.to_string().contains("second.dll"), "{error:#}");
+        drop(lock);
+        assert_eq!(fs::read(dir.join(first.name)).unwrap(), b"first");
+        assert_eq!(fs::read(dir.join(second.name)).unwrap(), b"second");
+        assert_eq!(fs::read_dir(dir).unwrap().count(), 2);
     }
 
     #[test]

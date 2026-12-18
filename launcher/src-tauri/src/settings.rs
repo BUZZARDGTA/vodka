@@ -108,21 +108,27 @@ pub fn atomic_write(path: &Path, data: &[u8]) -> Result<()> {
 pub(crate) fn persist_staged(
     file: tempfile::NamedTempFile,
     path: &Path,
-    check: impl FnMut() -> Result<()>,
+    mut check: impl FnMut() -> Result<()>,
 ) -> Result<()> {
-    retry_persist(file, path, check, |file| file.persist(path), std::thread::sleep)
+    retry_persist(
+        file,
+        path,
+        |_| check(),
+        |file| file.persist(path),
+        std::thread::sleep,
+    )
 }
 
 fn retry_persist(
     mut file: tempfile::NamedTempFile,
     path: &Path,
-    mut check: impl FnMut() -> Result<()>,
+    mut check: impl FnMut(&mut tempfile::NamedTempFile) -> Result<()>,
     mut persist: impl FnMut(tempfile::NamedTempFile) -> Result<fs::File, tempfile::PersistError>,
     mut sleep: impl FnMut(std::time::Duration),
 ) -> Result<()> {
     let mut retries = 20;
     loop {
-        check()?;
+        check(&mut file)?;
         match persist(file) {
             Ok(_) => return Ok(()),
             Err(e) if e.error.kind() == std::io::ErrorKind::PermissionDenied && retries > 0 => {
@@ -358,10 +364,37 @@ pub(crate) fn apply_profile(text: &str, values: &Values) -> Result<String> {
 
 pub fn save(data_dir: &Path, changes: &Values) -> Result<Values> {
     let path = path(data_dir);
-    let before = read_optional(&path)?;
-    let after = rewrite(&before, changes)?;
-    if before != after || !path.exists() {
-        atomic_write(&path, after.as_bytes())?;
+    save_with(&path, changes, |file| file.persist(&path))
+}
+
+fn save_with(
+    path: &Path,
+    changes: &Values,
+    persist: impl FnMut(tempfile::NamedTempFile) -> Result<fs::File, tempfile::PersistError>,
+) -> Result<Values> {
+    let mut before = read_optional(path)?;
+    let mut after = rewrite(&before, changes)?;
+    if before != after || !path.try_exists()? {
+        let mut merges = 0;
+        retry_persist(
+            stage_write(path, after.as_bytes())?,
+            path,
+            |staged| loop {
+                // F10 writes outside the launcher's lock. Recheck after each
+                // sync and sharing violation, including a sync after a merge.
+                let latest = read_optional(path)?;
+                if latest == before {
+                    return Ok(());
+                }
+                ensure!(merges < 4, "Settings keep changing. Please retry the save.");
+                merges += 1;
+                before = latest;
+                after = rewrite(&before, changes)?;
+                *staged = stage_write(path, after.as_bytes())?;
+            },
+            persist,
+            std::thread::sleep,
+        )?;
     }
     Ok(parse(&after))
 }
@@ -396,7 +429,7 @@ mod tests {
             let result = retry_persist(
                 stage_write(&path, b"saved").unwrap(),
                 &path,
-                || {
+                |_| {
                     checks += 1;
                     Ok(())
                 },
@@ -431,7 +464,7 @@ mod tests {
         let result = retry_persist(
             stage_write(&path, b"staged").unwrap(),
             &path,
-            || {
+            |_| {
                 ensure!(fs::read(&path)? == b"original", "bindings-changed");
                 Ok(())
             },
@@ -440,6 +473,35 @@ mod tests {
         );
         assert_eq!(result.unwrap_err().to_string(), "bindings-changed");
         assert_eq!(fs::read(&path).unwrap(), b"edited");
+    }
+
+    #[test]
+    fn save_merges_an_f10_edit_during_a_replacement_retry() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = path(dir.path());
+        atomic_write(&path, b"frame_rate = 30\nmotion_blur = on\n").unwrap();
+        let changes = Values::from([("frame_rate".into(), "40".into())]);
+        let mut attempts = 0;
+        let saved = save_with(&path, &changes, |file| {
+            attempts += 1;
+            if attempts == 1 {
+                fs::write(&path, "frame_rate = 30\nmotion_blur = off ; F10\n").unwrap();
+                return Err(tempfile::PersistError {
+                    file,
+                    error: std::io::ErrorKind::PermissionDenied.into(),
+                });
+            }
+            file.persist(&path)
+        })
+        .unwrap();
+        assert_eq!(attempts, 2);
+        assert_eq!(saved["frame_rate"], "40");
+        assert_eq!(saved["motion_blur"], "off");
+        assert_eq!(saved, load(dir.path()).unwrap());
+        assert_eq!(
+            fs::read_to_string(path).unwrap(),
+            "frame_rate = 40\nmotion_blur = off ; F10\n"
+        );
     }
 
     #[test]

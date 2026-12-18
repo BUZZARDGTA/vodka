@@ -401,7 +401,13 @@ function renderKeybindsTab(bindingsOnly = true): string {
     })
     .join('')
 
-  if (bindingsOnly) return `
+  const disabledNotice = b.enabled === false
+    ? `<div class="experimental-warning" role="note">
+        <strong>${tx('Keyboard and mouse')}</strong>
+        ${tx('Native input')} · ${tx('Off')} (<bdi dir="ltr">bindings.ini · Enabled = 0</bdi>)
+      </div>`
+    : ''
+  if (bindingsOnly) return `${disabledNotice}
     <div class="kb-toolbar">
       <div class="kb-toolbar-meta">
         <span id="kb-toolbar-path" class="kb-toolbar-path" title="${esc(state.bindingsSource?.path ?? '')}">${esc(state.bindingsSource?.path || 'bindings.ini')}${state.bindingsSource?.digest ? '' : tx(' (will be created on edit)')}</span>
@@ -414,7 +420,7 @@ function renderKeybindsTab(bindingsOnly = true): string {
 
     ${groupsHtml}`
 
-  return `<div class="adv-section">
+  return `${disabledNotice}<div class="adv-section">
       <h3 class="adv-section-title">${tx('Mouse')}</h3>
       <div class="flat-rows">
         ${renderBindingSwitch('nativeAim', 'Native 1:1 Mouse Aim',
@@ -429,7 +435,7 @@ function renderKeybindsTab(bindingsOnly = true): string {
             <div class="kb-sens-control">
               <input type="range" class="slider-input" id="kb-range-aimSensitivity" data-kb-range="aimSensitivity" min="0.0001" max="0.01" step="0.0001"
                 value="${Math.min(0.01, Math.max(0.0001, b.aimSensitivity))}" style="--fill:${aimSliderPct}%">
-              <input type="number" class="input num" id="kb-num-aimSensitivity" aria-labelledby="kb-label-aimSensitivity" data-kb-num="aimSensitivity" min="0.00005" max="0.05" step="0.0001"
+              <input type="number" class="input num" id="kb-num-aimSensitivity" aria-labelledby="kb-label-aimSensitivity" data-kb-num="aimSensitivity" min="0.00005" max="0.05" step="0.00005"
                 value="${b.aimSensitivity}">
             </div>
           </div>

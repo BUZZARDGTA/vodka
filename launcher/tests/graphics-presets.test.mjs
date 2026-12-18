@@ -8,7 +8,7 @@ import { defaultUpscalerMode, launchFields, outputSize, segmentedTitleControls }
 
 const source = modules.find(m => m.fileName === 'graphics-presets.ts')
 const names = ['runtimeInstallStatus', 'runtimePercent', 'drawRuntimeProgress', 'frameGenProvider', 'warnNeuralRendering', 'selectedFrameGenProvider', 'neuralRenderingWarning', 'settingValue', 'dlssFgStackState', 'renderPresetRow', 'graphicsSummary',
-  'applySetupFix', 'recommendedPreset',
+  'applySetupFix', 'recommendedPreset', 'frameGenerationOptions', 'frameGeneratorNotes', 'selectedRuntimes', 'runtimePlan', 'vendor', 'isTitleModified',
   'renderConsoleProfileControl', 'renderChoices', 'renderSegmentedHtml', 'renderLaunchFieldRow', 'fields',
   'displayChoice', 'renderPlayProfiles', 'renderDlssRuntimeCallouts', 'defaultResolutionLabel', 'formatChoiceLabel']
 const nodes = [
@@ -135,6 +135,46 @@ test('Series S and X switches and Undo only change the console, preserving custo
   assert.equal(app.writes.length, 0)
 })
 
+test('downgrading customized Pro removes each unchanged override and preserves personal choices', () => {
+  for (const id of ['series-x', 'series-s']) {
+    const app = fixture()
+    app.tab = 'Settings'
+    app.applyConsoleProfile('ps5-pro')
+    const pro = app.writes[0]
+    const custom = { bvh_quality: 'high', reflex: 'off', ray_reconstruction: 'off' }
+    Object.assign(app.values, custom)
+    assert.equal(app.activeConsoleProfile(), 'ps5-pro')
+    app.applyConsoleProfile(id)
+    assert.equal(app.activeConsoleProfile(), id)
+    for (const key of Object.keys(pro)) {
+      assert.equal(app.settingValue(key), custom[key] ?? 'default', key)
+      assert.equal(key in app.writes.at(-1), !(key in custom), key)
+    }
+    assert.doesNotMatch(app.fields(['console', 'preset']), /undo-preset/)
+  }
+})
+
+test('Radeon treats imported DLSS generation as Auto, limits it to 2× and keeps the saved preference for Undo', () => {
+  const app = fixture('rdna3')
+  app.hardware.vendorId = 0x1002
+  app.packages = ['fsr', 'streamline', 'mfg'].map(id => ({ id, status: 'Missing' }))
+  Object.assign(app.values, { frame_generator: 'dlss', frame_generation: '4x', upscaler: 'off' })
+  assert.equal(app.settingValue('frame_generator'), 'default')
+  assert.equal(app.isTitleModified('frame_generator'), true)
+  const options = app.frameGenerationOptions()
+  assert.deepEqual(options.filter(o => o.disabled).map(o => o.value), ['3x', '4x'])
+  const render = (key, choices) => app.renderSegmentedHtml('setting', key, app.settingValue(key), choices)
+  assert.match(render('frame_generation', options), /data-seg-value="2x"\s+aria-checked="true"/)
+  assert.match(render('frame_generator', segmentedTitleControls.frame_generator), /data-seg-value="default"\s+aria-checked="true"/)
+  assert.deepEqual(Array.from(app.selectedRuntimes().recommended, pkg => pkg.id), ['fsr'])
+  assert.match(app.frameGeneratorNotes('frame_generator').info[0], /FSR Frame Generation supports 2× only/)
+  assert.equal(app.selectedFrameGenProvider(), 'none')
+  app.applyGraphicsPreset('balanced')
+  app.undoGraphicsPreset()
+  assert.equal(app.values.frame_generator, 'dlss')
+  assert.equal(app.values.frame_generation, '4x')
+})
+
 test('Recommended settings clear Pro when switching to Series S and preserve ordinary Series X tweaks', async () => {
   for (const pro of [true, false]) {
     const app = fixture()
@@ -230,6 +270,8 @@ test('Graphics shows the active preset, gated Pro and a profile-scoped one-step 
   assert.match(app.fields(['console']), /quick-hint reason">Needs 12 GB VRAM/)
   app.hardware.vramBytes = 12 * 2 ** 30
   assert.doesNotMatch(app.renderConsoleProfileControl(), /Needs 12 GB VRAM/)
+  app.hardware.vramBytes = 0
+  assert.doesNotMatch(app.renderConsoleProfileControl(), /Needs 12 GB VRAM/)
   app.hardware.vramBytes = 8 * 2 ** 30
   assert.match(app.renderConsoleProfileControl(), /quick-hint reason">Needs 12 GB VRAM/)
   assert.equal(app.config.activeProfile, 'Mine')
@@ -273,10 +315,12 @@ test('console switch and Undo leave Quality, independent frame generation, and t
   app.values.ray_reconstruction = 'off'
   assert.equal(app.activeConsoleProfile(), 'ps5-pro')
   app.values.tree_tessellation_enabled = 'on'
-  assert.equal(app.activeConsoleProfile(), 'series-x')
+  assert.equal(app.activeConsoleProfile(), 'ps5-pro')
   app.values.upscaler = 'fsr'
   app.applyConsoleProfile('series-s')
-  assert.equal(app.settingValue('reflex'), 'boost')
+  assert.equal(app.settingValue('tree_tessellation_enabled'), 'on')
+  assert.equal(app.settingValue('ray_reconstruction'), 'off')
+  assert.equal(app.settingValue('reflex'), 'default')
   app.applyConsoleProfile('ps5-pro')
   assert.match(app.fields(['console']), /undo-preset/)
   app.applyConsoleProfile('series-s')

@@ -189,6 +189,12 @@ export function showRow(row?: HTMLElement): void {
   const announcement = el('row-announcement')!
   const previous = document.querySelector('.setting-row.focused')
   previous?.classList.remove('focused')
+  const inspector = info.closest<HTMLElement>('.inspector')
+  if (inspector && inspector.dataset.rowKey !== row?.dataset.rowKey) {
+    inspector.scrollTop = 0
+    if (row) inspector.dataset.rowKey = row.dataset.rowKey
+    else delete inspector.dataset.rowKey
+  }
   if (!row) {
     info.replaceChildren()
     announcement.textContent = ''

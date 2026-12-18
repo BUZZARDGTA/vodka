@@ -1,10 +1,10 @@
 import { evaluateConfigFit, fitSignature, trimEdits, type ConfigFit } from './budget'
 import { icons } from './controls'
 import {
-  activeConsoleProfile, applyPreset, applyWithUndo, clearPresetHistory, consoleProfileEdit,
-  graphicsPresets, matchesPreset, type GraphicsPreset,
+  activeConsoleProfile, applyPreset, clearPresetHistory, consoleProfileEdit,
+  graphicsPresets, matchesPreset, presetUndo, type GraphicsPreset,
 } from './graphics-presets'
-import { getLanguage, t } from './i18n'
+import { getLanguage } from './i18n'
 import { tx } from './render'
 import { state } from './state'
 import { views } from './views'
@@ -13,7 +13,7 @@ import './vram-fit.css'
 const storageKey = 'vodka.dismissedVramFit'
 let dismissed: string | null = null
 try { dismissed = localStorage.getItem(storageKey) } catch { /* session only */ }
-let lastTrim: { signature: string; dataDir: string; undo: ReturnType<typeof trimEdits>['undo'] } | undefined
+let lastTrim: { signature: string; dataDir: string; undo: GraphicsPreset } | undefined
 
 // Identical fit signatures can belong to different profiles.
 export function clearTrimUndo(profileChanged = false): void {
@@ -57,8 +57,13 @@ function reasonText({ key, params }: ConfigFit['reasons'][number]) {
   return tx(key, ...params.map(value => Number.isFinite(Number(value)) ? number(Number(value)) : value))
 }
 
+function hintShowsWarning(fit: ConfigFit): boolean {
+  return fit.verdict === 'over' && !dismissed && !lastTrim
+}
+
 export function renderFitBar(fit: ConfigFit): string {
   if (!fit.budget_gb) return ''
+  const reasons = hintShowsWarning(fit) ? fit.reasons.slice(1) : fit.reasons
   const scale = Math.max(fit.estimated_gb, fit.total_vram_gb, fit.budget_gb)
   const last = fit.observed
   const uncertainty = last ? 0.15 : 0.3
@@ -85,7 +90,7 @@ export function renderFitBar(fit: ConfigFit): string {
     ${history ? `<div class="fit-history">${history}</div>` : ''}
     ${fit.verdict === 'fits' ? `<div class="fit-reason">${verdict}</div>` : ''}
     <div class="fit-legend">${legend}</div>
-    ${fit.reasons.map(reason => `<div class="fit-reason">${reasonText(reason)}</div>`).join('')}
+    ${reasons.map(reason => `<div class="fit-reason">${reasonText(reason)}</div>`).join('')}
   </div>`
 }
 
@@ -125,10 +130,9 @@ function lowerTier(fit: ConfigFit) {
   return result.estimated_gb < fit.estimated_gb ? edit : undefined
 }
 
-export function renderFitHint(): string {
-  const fit = currentFit()
-  if (!fit.budget_gb || dismissed || (!lastTrim && fit.verdict !== 'over')) return ''
-  const over = fit.verdict === 'over'
+export function renderFitHint(fit = currentFit()): string {
+  const over = hintShowsWarning(fit)
+  if (!fit.budget_gb || (!lastTrim && !over)) return ''
   return `<div class="fit-hint${over ? ' over' : ''}">
     <span>${over ? reasonText(fit.reasons[0]) : tx('Graphics settings trimmed.')}</span>
     ${lastTrim ? `<button type="button" class="link-btn" data-action="undo-fit">${tx('Undo')}</button>`
@@ -138,7 +142,7 @@ export function renderFitHint(): string {
 }
 
 export function handleFitAction(action: 'trim-fit' | 'undo-fit' | 'dismiss-fit') {
-  if (!state.settingsLoaded || state.hardwarePending || !state.hardware) return
+  if (!state.settingsLoaded || state.hardwarePending || !state.hardware || state.editingProfile) return
   const fit = currentFit()
   if (action === 'dismiss-fit') {
     if (fit.verdict === 'over') rememberDismissal(signature())
@@ -148,9 +152,9 @@ export function handleFitAction(action: 'trim-fit' | 'undo-fit' | 'dismiss-fit')
     lastTrim = undefined
   } else if (action === 'trim-fit' && fit.verdict === 'over' && fit.trim_actions.length && !lastTrim) {
     const tier = lowerTier(fit)
-    if (tier) return applyWithUndo(tier, t('Graphics settings trimmed.'))
     clearPresetHistory()
-    const { apply, undo } = trimEdits(state.config, fitValues(), fit.trim_actions)
+    const { apply, undo } = tier ? { apply: tier, undo: presetUndo(tier) }
+      : trimEdits(state.config, fitValues(), fit.trim_actions)
     applyPreset(apply)
     lastTrim = { signature: signature(), dataDir: state.config.paths.dataDir, undo }
   }

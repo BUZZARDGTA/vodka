@@ -31,6 +31,9 @@ function syncSliderInPlace(key: string): void {
   const current = settingValue(key)
   const slider = document.querySelector<HTMLInputElement>(`input[data-slider="${CSS.escape(key)}"]`)
   if (!slider) return
+  // Keep pointer capture during input. On commit rebuild dependent controls and
+  // filters, restoring the range by its stable ID through replaceContent.
+  slider.onchange = refreshSettingsViewPreservingFocus
   const sl = formatSliderReadout(key, current)
   slider.value = String(sl.index)
   slider.setAttribute('aria-valuetext', sl.text)
@@ -121,7 +124,7 @@ function renderSettings(): string {
         <span class="search-icon">${icons.search}</span>
         <input type="text" class="input" id="setting-search" value="${esc(state.search)}"
           placeholder="${tx('Search settings…')}" autocomplete="off" spellcheck="false"
-          aria-label="${tx('Search settings')}" aria-keyshortcuts="/ Control+k">
+          aria-label="${tx('Search settings')}" aria-keyshortcuts="/ Control+k Control+f">
         <kbd aria-hidden="true">/</kbd>
         <button type="button" class="search-clear" id="search-clear" data-action="clear-search" aria-label="${tx('Clear search')}">${icons.close}</button>
       </div>
@@ -244,12 +247,17 @@ function drawSettingsTabContent(): void {
   const viewKey = `${state.settingsTab}|${state.changedOnly ? '1' : '0'}|${state.search.trim()}`
   const sameView = host.dataset.viewKey === viewKey
   const prevScrollTop = host.scrollTop
+  const prevHadMeter = sameView && !!host.querySelector('.fit-meter')
   const prevRow = sameView ? host.querySelector<HTMLElement>('.setting-row.focused') : null
   const prevRowKey = prevRow?.dataset.rowKey
   const prevHostRect = sameView && typeof host.getBoundingClientRect === 'function' ? host.getBoundingClientRect() : null
-  const prevRowOffset = prevRow && prevHostRect && prevHostRect.height > 0 && typeof prevRow.getBoundingClientRect === 'function'
-    ? prevRow.getBoundingClientRect().top - prevHostRect.top
+  const prevRowRect = prevRow && prevHostRect && prevHostRect.height > 0 && typeof prevRow.getBoundingClientRect === 'function'
+    ? prevRow.getBoundingClientRect()
     : null
+  const prevRowOffset = prevRowRect && prevHostRect ? prevRowRect.top - prevHostRect.top : null
+  const prevRowVisible = prevRowRect && prevHostRect
+    ? prevRowRect.bottom > prevHostRect.top && prevRowRect.top < prevHostRect.bottom
+    : false
   host.dataset.viewKey = viewKey
   const input = el<HTMLInputElement>('setting-search')
   if (input && input.value !== state.search) input.value = state.search
@@ -270,7 +278,7 @@ function drawSettingsTabContent(): void {
     if (changed && !section.keys.some(key => changed.has(key))) continue
     const block = document.createElement('section')
     block.className = 'settings-group'
-    const meter = !filtering && section.id === 'graphics' ? renderFitBar(fit) + renderFitHint() : ''
+    const meter = !filtering && section.id === 'graphics' ? renderFitBar(fit) + renderFitHint(fit) : ''
     block.innerHTML = meter + renderSection(section, filtering)
     for (const row of block.querySelectorAll<HTMLElement>('.setting-row')) {
       const key = row.dataset.rowKey ?? row.dataset.pathRow!
@@ -328,12 +336,16 @@ function drawSettingsTabContent(): void {
   const notes = el('inspector-notes')
   if (notes) notes.innerHTML = renderInspectorNotes(filtering, host)
   if (sameView) {
-    if (prevScrollTop > 0 && selected && prevRowKey && selected.dataset.rowKey === prevRowKey && prevRowOffset !== null
+    if ((prevScrollTop > 0 || (prevHadMeter && prevRowVisible)) && selected && prevRowKey && selected.dataset.rowKey === prevRowKey && prevRowOffset !== null
         && typeof selected.getBoundingClientRect === 'function' && typeof host.getBoundingClientRect === 'function') {
       const nextHostRect = host.getBoundingClientRect()
       if (nextHostRect.height > 0) {
-        const nextRowOffset = selected.getBoundingClientRect().top - nextHostRect.top
-        const delta = nextRowOffset - prevRowOffset
+        const rect = selected.getBoundingClientRect()
+        // Keep the meter visible on first mount. If it later grows at the top,
+        // move only as far as required to keep the selected control in view.
+        const delta = prevScrollTop > 0 ? rect.top - nextHostRect.top - prevRowOffset
+          : rect.bottom > nextHostRect.bottom ? rect.bottom - nextHostRect.bottom
+          : Math.min(0, rect.top - nextHostRect.top)
         const targetScroll = Math.max(0, host.scrollTop + delta)
         if (Math.abs(host.scrollTop - targetScroll) > 0.5) host.scrollTop = targetScroll
       } else if (host.scrollTop !== prevScrollTop) {

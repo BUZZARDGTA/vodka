@@ -524,7 +524,7 @@ html[dir="rtl"] .nav-item {
   margin-inline-end: auto;
   padding-inline-end: 12px;
   overflow-wrap: anywhere;
-  color: var(--fg-subtle);
+  color: var(--fg-muted);
   font-size: 12px;
 }
 
@@ -1629,6 +1629,20 @@ html[dir="rtl"] .select-native[data-option="resolution"]:has(option:checked:not(
   overflow-y: auto;
 }
 
+@media (max-height: 520px) {
+  .console-surface { min-height: 48px; }
+  #canvas.is-console .canvas-inner { padding-block: 6px; gap: 6px; }
+  .console-shell, .console-toolbar { gap: 6px; }
+  .console-toolbar { flex-wrap: nowrap; }
+  .console-toolbar .search-wrap { flex-basis: 112px; min-width: 112px; }
+  .console-toolbar .segmented {
+    flex-wrap: nowrap;
+    overflow-x: auto;
+    scrollbar-width: none;
+  }
+  .console-toolbar .seg-btn { flex: none; padding-inline: 5px; }
+}
+
 .log-row:hover {
   background: var(--raise);
 }
@@ -1936,8 +1950,8 @@ html[dir="rtl"] .select-native[data-option="resolution"]:has(option:checked:not(
 }
 
 #update-menu {
-  inset-inline-start: 12px;
-  bottom: calc(var(--footer-height) + 70px);
+  max-width: calc(100vw - 24px);
+  overflow-y: auto;
 }
 
 .action-menu button {

@@ -46,6 +46,22 @@ function updateMenu(): string {
     </div>`
 }
 
+export function positionUpdateMenu(): void {
+  const menu = el('update-menu')
+  const trigger = el('rail-update-btn')
+  if (!menu?.matches(':popover-open') || !trigger) return
+  const anchor = trigger.getBoundingClientRect()
+  const { width, height } = menu.getBoundingClientRect()
+  const margin = 12
+  const gap = 6
+  const left = document.documentElement.dir === 'rtl' ? anchor.left : anchor.right - width
+  const above = anchor.top - height - gap
+  const below = anchor.bottom + gap
+  const top = above >= margin || anchor.top > window.innerHeight - anchor.bottom ? above : below
+  menu.style.left = Math.max(margin, Math.min(left, window.innerWidth - width - margin)) + 'px'
+  menu.style.top = Math.max(margin, Math.min(top, window.innerHeight - height - margin)) + 'px'
+}
+
 function drawUpdateUi(): void {
   const close = document.querySelector<HTMLButtonElement>('[data-action="win-close"]')
   if (close) close.disabled = updateLocksClose()

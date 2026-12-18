@@ -431,3 +431,94 @@ test('the FPS cap control offers exactly the runtime frame_rate choices, 120 inc
   assert.deepEqual(segmentedTitleControls.frame_rate.map(option => option.value), ['default', ...choices])
   assert.deepEqual(segmentedTitleControls.frame_rate.slice(1).map(option => option.label), choices)
 })
+
+const writeHandlers = ['applySetupFix', 'applyPresetSettings', 'flushSettingWrites', 'reportSaveFailure',
+  'saveConfig', 'listenForClose', 'closeAfterSaving', 'flushPendingWrites', 'runAction']
+const writesScript = new Script(launcherScript(statements
+  .filter(node => ts.isFunctionDeclaration(node) && writeHandlers.includes(node.name?.text))
+  .map(node => node.getText().replace(/^export /, '')).join('\n')))
+
+function writeFixture() {
+  const calls = [], notices = []
+  const appWindow = {
+    async onCloseRequested(handler) { appWindow.request = handler; return () => calls.push('unlisten') },
+    async close() { calls.push('close') },
+  }
+  const app = {
+    config: { activeProfile: 'Mine', paths: { dataDir: 'data' }, launch: { console: 'series-x' } },
+    values: { bvh_quality: 'ultra' }, pendingSettingWrites: {}, settingsRequest: 0, savingCount: 0,
+    setupResults: {}, tab: 'System', structuredClone, t: String, el() {}, updateSyncPill() {},
+    configQueue: Promise.resolve(), settingsQueue: Promise.resolve(), bindingsQueue: Promise.resolve(),
+    renderPane() {}, refreshSettings() {}, flashSaved() {}, window: { clearTimeout() {} },
+    setTimeout, clearTimeout, CLOSE_FLUSH_TIMEOUT_MS: 5000,
+    recommendedPreset: () => ({ console: 'series-s', texture: 'default' }),
+    consoleProfileEdit: console => ({ launch: { console }, settings: { bvh_quality: 'default' } }),
+    setNotice(error) { notices.push(String(error)) }, notices, calls, appWindow,
+    closing: false, closeFlushFailed: false, closeListener: undefined, updateLocksClose: () => false,
+    isTauri: () => true, getCurrentWindow: () => appWindow,
+    async invoke(cmd, args) {
+      if (cmd === 'save_config') calls.push(args.config.launch.console)
+      else if (cmd === 'save_settings') {
+        calls.push({ ...args.changes })
+        return app.saveIni()
+      } else if (cmd === 'finish_close') {
+        calls.push('finish_close')
+        return app.finishClose ? app.finishClose() : true
+      } else assert.fail(cmd)
+    },
+  }
+  writesScript.runInNewContext(app)
+  return app
+}
+
+test('PC Setup rolls back the saved console and reports a rejected INI write', async () => {
+  const app = writeFixture()
+  app.saveIni = () => { throw Error('settings.ini read only') }
+  assert.equal(await app.applySetupFix('preset'), false)
+  assert.deepEqual(app.calls, ['series-s', { bvh_quality: 'default' }, 'series-x'])
+  assert.equal(app.config.launch.console, 'series-x')
+  assert.match(app.setupResults.preset, /read only/)
+  assert.match(app.notices[0], /read only/)
+})
+
+test('custom and native close drain debounce timers and call finish_close without unlistening', async () => {
+  for (const native of [false, true]) {
+    const app = writeFixture()
+    const ini = Promise.withResolvers()
+    app.saveIni = () => ini.promise
+    app.settingFlushTimer = 1
+    app.colorSaveTimer = 2
+    app.pendingSettingWrites.gamma = '15'
+    app.listenForClose()
+    const close = native
+      ? app.appWindow.request({ preventDefault() { app.calls.push('prevented') } })
+      : app.runAction('win-close')
+    await new Promise(resolve => setImmediate(resolve))
+    assert.equal(app.settingFlushTimer, undefined)
+    assert.equal(app.colorSaveTimer, undefined)
+    assert.deepEqual(app.calls, [...(native ? ['prevented'] : []), 'series-x', { gamma: '15' }])
+    app.pendingSettingWrites.gamma = '16'
+    app.settingFlushTimer = 3
+    ini.resolve({ gamma: '15' })
+    await close
+    // Listener stays registered and window closes via finish_close (safe across F5 reload and busy refusals).
+    assert.deepEqual(app.calls.slice(-2), [{ gamma: '16' }, 'finish_close'])
+    assert.ok(!app.calls.includes('unlisten'))
+    assert.ok(!app.calls.includes('close'))
+    assert.ok(app.closeListener)
+  }
+})
+
+test('a failed close flush keeps the window open, skips finish_close, and lets a second close exit', async () => {
+  const app = writeFixture()
+  app.saveIni = () => { throw Error('write failed') }
+  app.pendingSettingWrites.gamma = '15'
+  app.listenForClose()
+  await app.appWindow.request({ preventDefault() { app.calls.push('prevented') } })
+  assert.deepEqual(app.calls, ['prevented', { gamma: '15' }])
+  assert.match(app.notices.at(-1), /write failed/)
+  assert.ok(!app.calls.includes('finish_close'))
+  // Second close after failure exits without getting stuck forever.
+  await app.runAction('win-close')
+  assert.equal(app.calls.at(-1), 'finish_close')
+})

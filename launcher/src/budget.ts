@@ -1,4 +1,4 @@
-import { defaultUpscalerMode, outputSize } from './controls'
+import { allowsNative, defaultUpscalerMode, outputSize } from './controls'
 import type { Config, Hardware, LaunchOptions, Values } from './types'
 import m from './vram-model.json' with { type: 'json' }
 
@@ -76,7 +76,10 @@ function measure(hw: Hardware | undefined, launch: LaunchOptions, values: Values
   const dlss = nvidia && ['dlss', 'default'].includes(s.upscaler)
   const rr = dlss && s.rayReconstruction === 'on'
   const scales: Record<string, number[]> = m.scales
-  const ratio = Object.hasOwn(scales, s.upscalerMode) ? scales[s.upscalerMode] : []
+  // Match the mode selector without changing the saved preference or observation signature.
+  const mode = s.upscalerMode === 'native' && !allowsNative(s.console, s.resolution, s.upscaler, nvidia, hw)
+    ? 'quality' : s.upscalerMode
+  const ratio = Object.hasOwn(scales, mode) ? scales[mode] : []
   const [a, b] = enabled ? ratio : s.scalingMode.split('/').map(Number)
   const [da, db] = scales[defaultUpscalerMode(s.console)]
   const scale = a > 0 && b >= a ? a / b : da / db

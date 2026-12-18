@@ -1,6 +1,7 @@
 import { pinKeys, type Pin } from '../../runner-settings'
 import { flashSaved } from '../../feedback'
-import { activeConsoleProfile, clearPresetHistory, consoleProfileEdit } from '../../graphics-presets'
+import { activeConsoleProfile, consoleProfileEdit } from '../../graphics-presets'
+import { clearTrimUndo } from '../../vram-fit'
 import { t } from '../../i18n'
 import { applyThemeToDocument, buildThemeForPreset, detectActivePreset, hasCustomTokenOverrides } from '../../palette'
 import { flushSettingWrites, saveConfig } from '../../persistence'
@@ -94,7 +95,8 @@ export async function resetActiveSettingsTab(hooks: ResetHooks): Promise<void> {
   if (overrides.length) await resetOverrides(overrides)
   let launchChanged = false
   let bindingsChanged = false
-  if (keys.includes('console')) {
+  if (section.id === 'graphics') {
+    clearTrimUndo(true)
     // Restore curated Pro overrides before clearing the Graphics section.
     if (activeConsoleProfile() === 'ps5-pro') {
       const { settings } = consoleProfileEdit(state.boot.defaultLaunch.console)
@@ -104,7 +106,6 @@ export async function resetActiveSettingsTab(hooks: ResetHooks): Promise<void> {
         state.pendingSettingWrites[key] = value
       }
     }
-    clearPresetHistory()
   }
   for (const key of keys) {
     if (section.id === 'controls' && state.bindingsState && Object.hasOwn(bindingDefaults, key)) {

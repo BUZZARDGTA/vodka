@@ -4,7 +4,7 @@ import { actionbar, requestPlayAfterFocus, updateActionbar, updateTopbarLiveChip
 import { applyGraphicsPreset, resetExperimental, undoGraphicsPreset } from './graphics-presets'
 import { clearTrimUndo, handleFitAction } from './vram-fit'
 import { setPlayWhenDone } from './preparation'
-import { checkForUpdates, dismissUpdate, drawUpdateUi, guardRepeat, showPreviousVersions, showUpdate, updateLocksClose, updateMenu } from './updates'
+import { checkForUpdates, dismissUpdate, drawUpdateUi, guardRepeat, positionUpdateMenu, showPreviousVersions, showUpdate, updateLocksClose, updateMenu } from './updates'
 import { icons, pathsReady } from './controls'
 import { flashCopied, renderNotice, setNotice, updateSyncPill } from './feedback'
 import { setLanguage, t } from './i18n'
@@ -62,7 +62,7 @@ import { state } from './state'
 import { type ProcessKind, type Tab } from './types'
 import { esc } from './ui'
 import { connectViews, type Page } from './views'
-import { invoke } from '@tauri-apps/api/core'
+import { invoke, isTauri } from '@tauri-apps/api/core'
 import { getCurrentWindow } from '@tauri-apps/api/window'
 
 const pages: Record<Tab, { label: string; icon: string; page: Page }> = {
@@ -119,7 +119,6 @@ function startBootSplash(): void {
     splash.classList.add('is-playing')
     splashStartedAt = performance.now()
     scheduleSplashDismiss()
-    window.setTimeout(dismissSplashNow, 1800)
   }
   const kick = () => requestAnimationFrame(begin)
   if (document.visibilityState === 'hidden') {
@@ -163,7 +162,6 @@ function updatePaletteTrigger(): void {
   const preset = getPreset(active)
   const resolved = resolveEffectiveTokens(state.config.theme)
   const nameEl = el('palette-trigger-name')
-  if (nameEl || document.querySelector('.theme-chip[data-preset]')) syncSettingsCounts()
   const swatchesEl = el('palette-trigger-swatches')
   if (nameEl) nameEl.textContent = custom ? t('{0} (Custom)', t(preset.name)) : t(preset.name)
   if (swatchesEl) {
@@ -171,9 +169,11 @@ function updatePaletteTrigger(): void {
       .map(c => `<span class="swatch-dot" style="background:${c}"></span>`)
       .join('')
   }
-  for (const btn of document.querySelectorAll<HTMLButtonElement>('.theme-chip[data-preset]')) {
+  const chips = document.querySelectorAll<HTMLButtonElement>('.theme-chip[data-preset]')
+  for (const btn of chips) {
     btn.setAttribute('aria-pressed', String(btn.dataset.preset === active && !custom))
   }
+  if (nameEl || chips.length) syncSettingsCounts()
 }
 
 function updateSystemBadge(): void {
@@ -614,10 +614,68 @@ function selectTab(destination: string, focus = false): void {
     if (state.tab === 'Mods') void refreshMods()
   }
   if (focus) el('tab-' + primaryTab())?.focus()
-  if (destination === 'Runtimes') el('runtime-section')?.scrollIntoView({ block: 'start' })
+  if (destination === 'Runtimes' && focus) el('runtime-section')?.scrollIntoView({ block: 'start' })
   if (destination === 'Setup') {
     const canvas = el('canvas')
     if (canvas) canvas.scrollTop = 0
+  }
+}
+
+export function redrawFilteredSettings(): void {
+  drawSettingsTabContent()
+  for (const id of ['settings-content', 'canvas']) {
+    const scroller = el(id)
+    if (scroller) scroller.scrollTop = 0
+  }
+}
+
+let closing = false
+let closeFlushFailed = false
+let closeListener: Promise<() => void> | undefined
+const CLOSE_FLUSH_TIMEOUT_MS = 5000
+
+function listenForClose(): void {
+  if (closeListener || !isTauri()) return
+  const appWindow = getCurrentWindow()
+  if (!appWindow.onCloseRequested) return
+  closeListener = appWindow.onCloseRequested(async event => {
+    // Keep the JS listener permanently registered so reloading (F5/Ctrl+R) or a
+    // cancelled close never leaves stale listeners blocking exit. Rust's
+    // finish_close command enforces busy/update guards and calls destroy().
+    event.preventDefault()
+    await closeAfterSaving()
+  })
+  void closeListener.catch(error => {
+    closeListener = undefined
+    setNotice(error, true)
+  })
+}
+
+async function closeAfterSaving(): Promise<void> {
+  if (closing || updateLocksClose()) return
+  closing = true
+  let timer: ReturnType<typeof setTimeout> | undefined
+  try {
+    if (!closeFlushFailed) {
+      await Promise.race([
+        flushPendingWrites(),
+        new Promise<never>((_, reject) => {
+          timer = setTimeout(
+            () => reject(new Error(t('Save failed'))),
+            CLOSE_FLUSH_TIMEOUT_MS,
+          )
+        }),
+      ])
+    }
+    if (updateLocksClose()) return
+    closeFlushFailed = false
+    await invoke<boolean>('finish_close')
+  } catch (error) {
+    closeFlushFailed = true
+    setNotice(error, true)
+  } finally {
+    if (timer !== undefined) clearTimeout(timer)
+    closing = false
   }
 }
 
@@ -702,7 +760,7 @@ async function runAction(name: string, triggerBtn?: HTMLButtonElement): Promise<
       await syncWindowMaxState()
       break
     case 'win-close':
-      if (!updateLocksClose()) await getCurrentWindow().close()
+      await closeAfterSaving()
       break
     case 'palette-reset': {
       const activePreset = detectActivePreset(state.config.theme)
@@ -727,7 +785,7 @@ async function runAction(name: string, triggerBtn?: HTMLButtonElement): Promise<
         inp.value = ''
         inp.focus()
       }
-      drawSettingsTabContent()
+      redrawFilteredSettings()
       break
     }
     case 'trim-fit':
@@ -763,8 +821,7 @@ async function runAction(name: string, triggerBtn?: HTMLButtonElement): Promise<
       break
     case 'changed-filter':
       state.changedOnly = !state.changedOnly
-      drawSettingsTabContent()
-      el('canvas')?.scrollTo(0, 0)
+      redrawFilteredSettings()
       break
     case 'refresh-runtimes':
       if (!state.runtimeBusy && !state.runtimeAuto?.active) await refreshRuntimes()
@@ -866,10 +923,38 @@ async function syncWindowMaxState(): Promise<void> {
   }
 }
 
+let shellObserver: ResizeObserver | undefined
+
+function fitTopBar(): void {
+  const top = app.querySelector<HTMLElement>('.top')
+  const nav = top?.querySelector<HTMLElement>('.nav')
+  if (!top || !nav) return
+  // Measure only tab boxes. The animated slab and badge can extend beyond them.
+  const tabs = nav.querySelectorAll<HTMLElement>('.nv')
+  const overflows = () => {
+    const first = tabs[0].getBoundingClientRect()
+    const last = tabs[tabs.length - 1].getBoundingClientRect()
+    const span = Math.max(first.right, last.right) - Math.min(first.left, last.left)
+    const padding = parseFloat(getComputedStyle(nav).paddingInlineStart)
+    return span + 2 * padding > nav.getBoundingClientRect().width + 0.5
+  }
+  top.classList.remove('compact-links', 'icon-links')
+  if (!overflows()) return
+  top.classList.add('compact-links')
+  if (overflows()) top.classList.add('icon-links')
+}
+
+function fitShell(): void {
+  fitTopBar()
+  positionMarks()
+  positionUpdateMenu()
+}
+
 function mountShell(): void {
   state.tab = normalizeTab(state.tab)
-  window.addEventListener('resize', positionMarks)
-  void document.fonts.ready.then(positionMarks)
+  listenForClose()
+  window.addEventListener('resize', fitShell)
+  void document.fonts.ready.then(fitShell)
   const brandMark = `<svg class="brand-mark" xmlns="http://www.w3.org/2000/svg" viewBox="588 545 360 363" width="30" height="30" aria-hidden="true" data-tauri-drag-region><g class="mark" fill="var(--accent, #ff7412)"><mask id="dawn-brand-cut" maskUnits="userSpaceOnUse" x="588" y="545" width="360" height="363"><rect x="588" y="545" width="360" height="363" fill="white"/><path fill="black" class="ink" d="M622 644Q615 621 636 621H690Q708 621 715 640L766 780L825 655Q852 585 916 612Q929 619 922 632Q858 618 835 671Q882 637 907 666Q868 655 814 716Q865 681 893 696Q853 696 798 766Q830 734 875 732L818 841Q807 861 790 861H749Q721 861 708 831Z"/></mask><path mask="url(#dawn-brand-cut)" d="M588 630Q588 545 673 545H863Q948 545 948 630V823Q948 908 863 908H673Q588 908 588 823Z"/></g></svg>`
   app.innerHTML = `
     <div class="app-frame" id="app-frame">
@@ -892,11 +977,11 @@ function mountShell(): void {
         </nav>
         <div class="grow" data-tauri-drag-region></div>
         <div class="rail-links">
-          <button type="button" class="rail-link fluxer" data-action="open-link" data-link="fluxer" title="${tx('Join the VODKA server on Fluxer')}">
+          <button type="button" class="rail-link fluxer" data-action="open-link" data-link="fluxer" aria-label="${tx('Join Fluxer')}" title="${tx('Join the VODKA server on Fluxer')}">
             <span class="rail-link-icon">${icons.fluxer}</span>
             <span class="rail-link-text"><strong>${tx('Join Fluxer')}</strong><small>${tx('VODKA community')}</small></span>
           </button>
-          <button type="button" class="rail-link kofi" data-action="open-link" data-link="kofi" title="${tx('Support VODKA on Ko-fi')}">
+          <button type="button" class="rail-link kofi" data-action="open-link" data-link="kofi" aria-label="${tx('Support VODKA')}" title="${tx('Support VODKA on Ko-fi')}">
             <span class="rail-link-icon">${icons.kofi}</span>
             <span class="rail-link-text"><strong>${tx('Support VODKA')}</strong><small>${tx('Buy me a Ko-fi')}</small></span>
           </button>
@@ -939,7 +1024,18 @@ function mountShell(): void {
     setPlayWhenDone((event.target as HTMLInputElement).checked)
     updateChrome()
   }
-  el('update-menu')!.addEventListener('beforetoggle', drawUpdateUi)
+  const menu = el('update-menu')!
+  menu.addEventListener('beforetoggle', drawUpdateUi)
+  menu.addEventListener('toggle', positionUpdateMenu)
+  el('canvas')!.addEventListener('scroll', positionUpdateMenu)
+  shellObserver?.disconnect()
+  shellObserver = new ResizeObserver(entries => {
+    if (entries.some(entry => entry.target !== menu)) fitShell()
+    else positionUpdateMenu()
+  })
+  shellObserver.observe(app.querySelector('.top')!)
+  shellObserver.observe(menu)
+  fitShell()
   for (const menu of app.querySelectorAll<HTMLElement>('.action-menu')) {
     menu.onclick = event => {
       const button = (event.target as Element).closest('button')

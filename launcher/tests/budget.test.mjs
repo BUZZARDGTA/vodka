@@ -68,7 +68,9 @@ test('trim and undo contain only affected controls and skip inactive features an
   const off = evaluateConfigFit(ampere, cfg, { ...values, upscaler: 'off', frame_generation: 'off' })
   assert.deepEqual(off.trim_actions, [])
   const fallback = evaluateConfigFit(ampere, config({ resolution: '3840x2160' }), { upscaler_mode: 'native' })
-  assert.equal(fallback.estimated_gb * 1024, 8220)
+  // Series S cannot use DLAA at 4K. The selector falls back to Quality.
+  assert.equal(fallback.estimated_gb * 1024, 7022)
+  assert.deepEqual(fallback, evaluateConfigFit(ampere, config({ resolution: '3840x2160' }), { upscaler_mode: 'quality' }))
   const disabled = evaluateConfigFit(ampere, cfg, { ...values, frame_generator: 'fsr' })
   assert.ok(!disabled.segments.some(s => s.id === 'frame_warp'))
 })
@@ -86,7 +88,23 @@ test('the pool split, override rounding and render scales use integer MiB', () =
   }
   for (const upscaler of ['dlss', 'fsr', 'xess']) {
     assert.equal(cost({}, { upscaler, upscaler_mode: 'ultra performance' }), 5970)
-    assert.equal(cost({}, { upscaler, upscaler_mode: 'native' }), 6450)
+    assert.equal(cost({}, { upscaler, upscaler_mode: 'native' }), upscaler === 'dlss' ? 6450 : 6150)
+  }
+})
+
+test('unavailable Native uses Quality in the estimate, including Linux overrides, without changing the preference', () => {
+  const amd = { ...ampere, vendorId: 0x1002, arch: 'rdna3' }
+  for (const gpu of [amd, ampere]) {
+    for (const upscaler of ['fsr', 'xess', 'default', 'dlss']) {
+      const values = Object.freeze({ upscaler, upscaler_mode: 'native' })
+      const cfg = config()
+      const allowed = gpu === ampere && ['default', 'dlss'].includes(upscaler)
+      const quality = evaluateConfigFit(gpu, cfg, { upscaler, upscaler_mode: 'quality' })
+      const fit = evaluateConfigFit(gpu, cfg, values)
+      assert.equal(fit.estimated_gb > quality.estimated_gb, allowed)
+      if (!allowed) assert.deepEqual(fit, quality)
+      assert.deepEqual(evaluateConfigFit(gpu, { ...cfg, linux: { pins: values } }, {}), fit)
+    }
   }
 })
 
@@ -128,6 +146,30 @@ function fixture(storage = new Map()) {
   runInNewContext(script, app)
   return app
 }
+
+test('the over-budget warning appears once, moves into the meter on dismissal and keeps compute advice', () => {
+  const app = fixture()
+  app.values.ray_reconstruction = 'off'
+  const fit = app.currentFit()
+  assert.equal(fit.verdict, 'over')
+  assert.equal(fit.reasons[1].key, presetAdvice)
+  assert.match(app.renderFitBar(fit), /Try preset K/)
+  assert.doesNotMatch(app.renderFitBar(fit), /Likely too much/)
+  assert.match(app.renderFitHint(fit), /Likely too much/)
+  app.handleFitAction('dismiss-fit')
+  assert.equal(app.renderFitHint(), '')
+  assert.match(app.renderFitBar(app.currentFit()), /Likely too much.*Try preset K/s)
+})
+
+test('a partial trim leaves the warning in the meter and the confirmation with Undo in the hint', () => {
+  const app = fixture()
+  app.config = config({ cardBudget: 5000 })
+  app.values = { frame_generation: '2x' }
+  app.handleFitAction('trim-fit')
+  assert.match(app.renderFitBar(app.currentFit()), /Likely too much/)
+  assert.match(app.renderFitHint(), /Graphics settings trimmed\..*undo-fit/s)
+  assert.doesNotMatch(app.renderFitHint(), /Likely too much/)
+})
 
 test('only over shows a hint, dismissal survives restart and unrelated changes, then expires', () => {
   const storage = new Map()
@@ -375,7 +417,10 @@ test('Trim simulates whole profile and tier steps and restores both with one Und
     assert.notEqual(app.currentFit().verdict, 'over')
     assert.equal(app.config.launch.resolution, resolution)
     assert.equal(app.values.frame_generation, '2x')
-    app.undoGraphicsPreset()
+    assert.equal(app.presetHistory()?.undo, undefined)
+    assert.match(app.renderFitHint(), /Graphics settings trimmed\..*undo-fit/s)
+    app.handleFitAction('undo-fit')
+    assert.doesNotMatch(app.renderFitHint(), /undo-fit/)
     assert.equal(app.activeConsoleProfile(), 'ps5-pro')
     assert.equal(app.graphicsPresets().find(app.matchesPreset).id, 'quality')
     assert.equal(app.values.tree_tessellation_enabled, 'off')

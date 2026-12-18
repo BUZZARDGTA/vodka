@@ -70,6 +70,7 @@ import {
   launchProcess,
   mountShell,
   playBrandIntro,
+  redrawFilteredSettings,
   renderPane,
   runAction,
   selectTab, navigate, selectSub,
@@ -318,8 +319,7 @@ function wireEvents(): void {
       state.cacheEdit = { value: target.value }
     } else if (target.id === 'setting-search') {
       state.search = target.value
-      el('settings-content')?.scrollTo(0, 0)
-      drawSettingsTabContent()
+      redrawFilteredSettings()
     } else if (target.dataset.slider) {
       const key = target.dataset.slider
       const idx = Number.parseInt(target.value, 10)
@@ -403,8 +403,13 @@ function wireEvents(): void {
         el('settings-profile')?.focus()
         return
       }
-      if (navigate(event) || handleSettingsShortcut(event)) return
-      if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 'k') {
+      if (navigate(event)) return
+      const search = state.search
+      if (handleSettingsShortcut(event)) {
+        if (search && !state.search) el('settings-content')?.scrollTo(0, 0)
+        return
+      }
+      if ((event.ctrlKey || event.metaKey) && ['k', 'f'].includes(event.key.toLowerCase())) {
         event.preventDefault()
         if (state.tab !== 'Settings') selectTab('Settings')
         else drawSettingsTabContent()
@@ -633,7 +638,19 @@ async function detectHardware(): Promise<void> {
 
 state.runtimeAuto = createRuntimeAuto()
 void main().catch(error => {
+  if (el('notice')) setNotice(error, true)
+  else {
+    // Bootstrap can fail before the config needed by mountShell exists.
+    const notice = document.createElement('div')
+    notice.className = 'notice error'
+    notice.role = 'alert'
+    notice.textContent = String(error)
+    const close = document.createElement('button')
+    close.className = 'btn sm'
+    close.textContent = t('Close')
+    close.onclick = () => void runAction('win-close')
+    notice.append(close)
+    app.replaceChildren(notice)
+  }
   playBrandIntro()
-  if (!el('notice')) mountShell()
-  setNotice(error, true)
 })

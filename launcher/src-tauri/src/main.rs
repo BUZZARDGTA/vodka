@@ -895,6 +895,19 @@ fn startup_failure(app: &AppHandle, error: anyhow::Error) {
     platform::startup_error(app, message);
 }
 
+#[tauri::command]
+fn finish_close(
+    window: tauri::WebviewWindow,
+    state: tauri::State<'_, Launcher>,
+) -> Result<bool, String> {
+    if state.runner.busy() || !updater::begin_close() {
+        return Ok(false);
+    }
+    window_state::flush_window(&window.as_ref().window());
+    window.destroy().map_err(|error| error.to_string())?;
+    Ok(true)
+}
+
 fn setup_launcher(app: &AppHandle) -> Result<()> {
     let base = platform::base_dir(&shortcut::launcher_path(app)?, || Ok(app.path().app_config_dir()?))?;
     app.manage(Launcher::new(base));
@@ -946,7 +959,7 @@ fn main() {
         })
         .on_window_event(|window, event| {
             if let WindowEvent::CloseRequested { api, .. } = event
-                && (window.state::<Launcher>().runner.busy() || !updater::begin_close())
+                && (window.state::<Launcher>().runner.busy() || updater::busy())
             {
                 api.prevent_close();
             }
@@ -954,6 +967,7 @@ fn main() {
         })
         .invoke_handler(tauri::generate_handler![
             bootstrap,
+            finish_close,
             platform::check_setup,
             platform::install_compiler_ipc,
             platform::import_launcher_settings,

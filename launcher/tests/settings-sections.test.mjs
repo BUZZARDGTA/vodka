@@ -6,7 +6,7 @@ import { runInNewContext } from 'node:vm'
 import ts from 'typescript'
 import { launcherScript, statements } from './launcher-source.mjs'
 import {
-  dualsenseFields, friendlyDescriptions, launchFields, pathFields, percentageKeys, percentageSlider, segmentedTitleControls, sprintModeOptions,
+  autoPadLayoutControl, dualsenseFields, friendlyDescriptions, launchFields, pathFields, percentageKeys, percentageSlider, segmentedTitleControls, sprintModeOptions,
 } from '../src/controls.ts'
 import { LAUNCHER_LANGUAGES, setLanguage, t } from '../src/i18n.ts'
 import {
@@ -30,6 +30,33 @@ const definitions = [
   ...regular.map(([, key]) => ({ key, advanced: false })),
   ...raw.map(([, key]) => ({ key, advanced: true })),
 ]
+
+function runHandlers(context, ...names) {
+  const handlers = statements.filter(node => ts.isFunctionDeclaration(node) && names.includes(node.name?.text))
+  assert.equal(handlers.length, names.length)
+  runInNewContext(launcherScript(handlers.map(node => node.getText().replace(/^export /, '')).join('\n')), context)
+}
+
+test('Arabic VRAM ranges isolate both ends together while each value stays isolated', async () => {
+  globalThis.document = { documentElement: {} }
+  const key = 'About {0}-{1} GB of ~{2} GB'
+  try {
+    await setLanguage('ar', null)
+    const numbers = [9.4, 10, 12].map(n => n.toLocaleString('ar', { minimumFractionDigits: 1 }))
+    const range = t(key, ...numbers)
+    assert.ok(range.includes(`\u2066\u2068${numbers[0]}\u2069-\u2068${numbers[1]}\u2069\u2069`))
+  } finally {
+    await setLanguage('en', null)
+  }
+  assert.equal(t(key, '9.4', '10.0', '12.0'), 'About 9.4-10.0 GB of ~12.0 GB')
+})
+
+test('the search box advertises all three shortcuts', () => {
+  const s = { search: '', settingsTabs: [], config: {}, icons: {}, tx: String, esc: String,
+    profileLabel: String, renderProfileControls: () => '' }
+  runHandlers(s, 'renderSettings')
+  assert.match(s.renderSettings(), /id="setting-search"[^>]*aria-keyshortcuts="\/ Control\+k Control\+f"/)
+})
 
 test('each editable launcher, title, path and binding setting has exactly one section', () => {
   const sections = settingsSections(definitions)
@@ -175,6 +202,28 @@ test('binding row defaults exactly match Rust, with the non-editable enabled fla
   assert.notEqual(b.keys.A, defaultKeys.A)
 })
 
+test('aim sensitivity accepts its default and Controls and Keybinds both flag disabled native input', () => {
+  const s = {
+    bindingsState: { ...bindingDefaults, enabled: false, keys: {} },
+    boot: { singleKeyActions: [] }, bindingConflicts, keybindGroups: [], autoPadLayoutControl, icons: {},
+    t, tx: t, esc: String, renderSubviewLink: () => '', renderBindingSwitch: () => '', renderChoices: () => '',
+    autoCenterOptions: [], promptStyleOptions: [], sprintModeOptions,
+  }
+  runHandlers(s, 'renderKeybindsTab')
+  const controls = s.renderKeybindsTab(false)
+  const input = controls.match(/<input [^>]*id="kb-num-aimSensitivity"[^>]*>/)[0]
+  const { min, max, step, value } = Object.fromEntries([...input.matchAll(/(min|max|step|value)="([\d.]+)"/g)]
+    .map(([, key, value]) => [key, Number(value) * 1e6]))
+  assert.equal(value, 1500)
+  assert.ok(min <= value && value <= max && (value - min) % step === 0)
+  for (const html of [controls, s.renderKeybindsTab()]) {
+    assert.match(html, /role="note".*Keyboard and mouse.*Native input.*Off.*bindings\.ini.*Enabled = 0/s)
+  }
+  assert.equal(s.bindingsState.enabled, false)
+  s.bindingsState.enabled = true
+  assert.doesNotMatch(s.renderKeybindsTab(false) + s.renderKeybindsTab(), /Enabled = 0/)
+})
+
 test('#1564 Space and Shift stay available for on-foot prompts, with clashes on the same action context only', () => {
   assert.equal(bindingConflicts(defaultKeys, singles).size, 0)
   const conflicts = bindingConflicts({ ...defaultKeys, B: ['R', '0x20'], Sprint: ['RShift'] }, singles)
@@ -226,7 +275,7 @@ function resetFixture() {
     values: { frame_rate: '30', draw_scale: '85%', bvh_quality: 'high' }, pendingSettingWrites: { frame_rate: '60' },
     bindingDefaults, bindingChanged, bindingsState: { ...bindingDefaults, invertY: true, keys: defaultKeys },
     hasCustomTokenOverrides: () => false, detectActivePreset: () => 'ember', readUiScale: () => 'auto',
-    activeConsoleProfile: () => 'series-x', clearPresetHistory() {},
+    activeConsoleProfile: () => 'series-x', clearTrimUndo(all) { state.cleared = all },
     confirmSection: async () => false, saveConfig: () => calls.push('config'),
     flushSettingWrites: () => calls.push({ ...state.pendingSettingWrites }), drawSettingsTabContent() {},
   }
@@ -258,11 +307,23 @@ test('Graphics reset clears Pro detail with the tier and preserves Display edits
   }
   Object.assign(state.values, { bvh_quality: 'ultra', ray_reconstruction: 'on', reflex: 'boost' })
   await state.resetActiveSettingsTab({})
+  assert.equal(state.cleared, true)
   assert.deepEqual(calls, [
     { frame_rate: '60', bvh_quality: 'default', ray_reconstruction: 'default', reflex: 'default', draw_scale: 'default' }, 'config',
   ])
   assert.equal(state.config.launch.console, 'series-s')
   assert.deepEqual(state.values, { frame_rate: '30' })
+})
+
+test('confirmed Graphics reset invalidates both Undo paths even when console is unchanged', async () => {
+  const { state } = resetFixture()
+  state.config.launch.console = state.boot.defaultLaunch.console
+  await state.resetActiveSettingsTab({})
+  assert.equal(state.cleared, undefined)
+  state.confirmSection = async () => true
+  await state.resetActiveSettingsTab({})
+  assert.equal(state.cleared, true)
+  assert.equal(state.pendingSettingWrites.draw_scale, 'default')
 })
 
 test('section reset requires confirmation, cannot run through filters and only resets that section', async () => {
@@ -395,18 +456,27 @@ test('setting announcements include just the label and value while the visible d
   assert.match(source, /id="row-info"><\/div>/)
   assert.match(source, /id="row-announcement"[^>]*aria-live="polite"/)
   const fn = statements.find(node => ts.isFunctionDeclaration(node) && node.name?.text === 'showRow')
-  const info = {}, live = {}
+  const inspector = { dataset: {}, scrollTop: 100 }
+  const info = { closest: () => inspector }, live = {}
   const s = {
     el: id => id === 'row-info' ? info : live, document: { querySelector: () => null },
     settingCopy: { rain_fix: { description: 'Override active.' } }, getFieldDimState: () => ({}),
     t: String, esc: String, defaultText: () => '', choices: () => [{ textContent: 'Off' }], checked: () => true,
   }
   runInNewContext(launcherScript(fn.getText().replace(/^export /, '')), s)
-  s.showRow({ dataset: { rowKey: 'rain_fix' }, classList: { add() {}, contains: () => false },
+  const row = { dataset: { rowKey: 'rain_fix' }, classList: { add() {}, contains: () => false },
     querySelector: selector => selector === '.setting-label' ? { textContent: 'Rain fix override (F10)' } : null,
-    querySelectorAll: () => [] })
+    querySelectorAll: () => [] }
+  s.showRow(row)
   assert.equal(live.textContent, 'Rain fix override (F10) · Off')
   assert.match(info.innerHTML, /Override active/)
+  assert.equal(inspector.scrollTop, 0)
+  inspector.scrollTop = 50
+  s.showRow({ ...row })
+  assert.equal(inspector.scrollTop, 50)
+  s.settingCopy.rainFix = { description: 'Different row.' }
+  s.showRow({ ...row, dataset: { rowKey: 'rainFix' } })
+  assert.equal(inspector.scrollTop, 0)
 })
 
 test('frame generation disclaimers render in the right inspector instead of inline in the left list', () => {
@@ -421,7 +491,7 @@ test('frame generation disclaimers render in the right inspector instead of inli
   assert.doesNotMatch(cssSrc, /border-inline-start:\s*3px\s+solid\s+var\(--accent\)/)
 
   const fns = statements.filter(node => ts.isFunctionDeclaration(node) && ['frameGeneratorNotes', 'showRow'].includes(node.name?.text))
-  const info = {}, live = {}
+  const info = { closest: () => null }, live = {}
   const values = { frame_generation: '3x', frame_generator: 'fsr', frame_warp: 'on' }
   const s = {
     el: id => id === 'row-info' ? info : live,
@@ -487,12 +557,71 @@ test('renderInspectorNotes shows frame generation warnings and runtime callouts 
     '<div class="experimental-warning">openNR paused</div><div class="quick-runtime">Installing Streamline</div>')
 })
 
+test('settings redraw preserves the initial meter, then minimally scrolls a displaced selection into view', () => {
+  const row = top => ({ dataset: { rowKey: 'ray_reconstruction' }, getBoundingClientRect: () => ({ top, bottom: top + 40 }) })
+  let hadMeter = false, next = row(290)
+  const host = {
+    dataset: { viewKey: 'graphics|0|' }, scrollTop: 0, setAttribute() {}, addEventListener() {},
+    getBoundingClientRect: () => ({ top: 100, bottom: 300, height: 200 }),
+    querySelector: selector => selector === '.fit-meter' ? hadMeter : selector === '.setting-row.focused' ? row(250) : null,
+  }
+  const s = {
+    settingsTab: 'graphics', changedOnly: false, search: '', definitions: new Map(), parents,
+    el: id => id === 'settings-content' ? host : {}, searchTerms: () => [], settingsSections: () => [],
+    document: { createDocumentFragment: () => ({ childElementCount: 1 }) },
+    currentFit: () => ({}), replaceSettingsRows: () => next, syncSettingsCounts() {}, showRow() {},
+    renderInspectorNotes: () => '', focusRow() {}, updateSyncPill() {}, updateChrome() {},
+  }
+  runHandlers(s, 'drawSettingsTabContent')
+  s.drawSettingsTabContent()
+  assert.equal(host.scrollTop, 0, 'first mount keeps the VRAM summary visible')
+  hadMeter = true
+  next = row(260)
+  s.drawSettingsTabContent()
+  assert.equal(host.scrollTop, 0, 'still visible')
+  next = row(290)
+  s.drawSettingsTabContent()
+  assert.equal(host.scrollTop, 30, 'only the obscured portion moves')
+  s.drawSettingsTabContent()
+  assert.equal(host.scrollTop, 70, 'already scrolled views retain the relative row offset')
+})
+
+test('sliders keep pointer capture during input and restore focus when dependent rows refresh on commit', () => {
+  for (const key of ['draw_scale', 'traffic_density', 'crowd_density', 'upscaler_sharpening', 'hdr_paper_white']) {
+    let renders = 0, counts = 0, focused
+    const slider = () => ({
+      id: 'setting-' + key, dataset: { slider: key }, setAttribute() {}, style: { setProperty() {} },
+      classList: { toggle() {} }, closest: () => null,
+      focus(options) { assert.equal(options.preventScroll, true); focused = this },
+    })
+    const initial = slider()
+    let current = initial
+    const host = { contains: node => node === current, replaceChildren() { current = slider() } }
+    const s = {
+      tab: 'Settings', changedOnly: true, CSS: { escape: String }, HTMLElement: Object,
+      document: { querySelector: () => current, activeElement: initial },
+      el: id => id === current.id ? current : null, settingValue: () => 'default',
+      formatSliderReadout: () => ({ index: 3, text: 'Auto', isDefault: true, pct: 30 }),
+      syncSettingsCounts() { counts++ },
+      drawSettingsTabContent() { renders++; s.replaceContent(host, {}) },
+    }
+    runHandlers(s, 'syncSliderInPlace', 'refreshSettingsViewPreservingFocus', 'replaceContent')
+    s.syncSliderInPlace(key)
+    s.syncSliderInPlace(key)
+    assert.equal(renders, 0)
+    assert.equal(counts, 2)
+    assert.equal(current, initial)
+    initial.onchange()
+    assert.equal(renders, 1)
+    assert.notEqual(current, initial)
+    assert.equal(focused, current)
+  }
+})
+
 test('index.html avoids inline <style> tags and Tauri CSP explicitly allows style-src-attr so VRAM bar inline styles always apply', () => {
   const html = rust('../index.html')
   const tauriConf = JSON.parse(rust('../src-tauri/tauri.conf.json'))
-  const settingsSrc = rust('../src/pages/settings.ts')
   assert.doesNotMatch(html, /<style[\s>]/i)
   assert.match(html, /<link\s+rel="stylesheet"\s+href="\/boot-splash\.css"/)
   assert.match(tauriConf.app.security.csp, /style-src-attr\s+'unsafe-inline'/)
-  assert.match(settingsSrc, /if \(prevScrollTop > 0 && selected && prevRowKey/)
 })

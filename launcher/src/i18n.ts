@@ -82,7 +82,7 @@ export function t(source: string, ...args: (string | number)[]): string {
   // Keep the two operands together in an RTL sentence. The inner isolates
   // still protect each operand (including Arabic digits and localized units).
   const template = language === 'ar'
-    ? text.replace(/\{\d+\}\s*\/\s*\{\d+\}/g, '\u2066$&\u2069')
+    ? text.replace(/\{\d+\}\s*[/-]\s*\{\d+\}/g, '\u2066$&\u2069')
     : text
   const formatted = template.replace(/\{(\d+)\}/g, (key, index) => {
     const value = args[Number(index)]
