@@ -711,12 +711,20 @@ mod tests {
         assert_eq!(segment_stamp(revision + 1, 127), None);
         assert_eq!(segment_stamp(revision + 2, 127), None);
         assert_eq!(segment_stamp(revision + EMA_WRITE_DONE + 1, 127), None);
-        assert_eq!(segment_stamp((1 << 27) * EMA_WRITE_DONE, 127), None);
         let cached = stamp << 30 | 120 << 23 | 127 << 16 | 2500;
         assert_eq!(segment_prefix_bound(cached, stamp, 123), Some(2500));
         for next in [segment_stamp(revision, 0), segment_stamp(revision + EMA_WRITE_DONE, 127)] {
             assert_eq!(segment_prefix_bound(cached, next.unwrap(), 123), None);
         }
+    }
+
+    #[test]
+    fn segment_stamp_wraps_after_27_bits_of_completed_updates() {
+        let wrap = (1 << 27) * EMA_WRITE_DONE;
+        assert_eq!(segment_stamp(wrap - EMA_WRITE_DONE, 127), Some((1 << 34) - 1));
+        assert_eq!(segment_stamp(wrap, 127), Some(127));
+        assert_eq!(segment_stamp(wrap + 1, 127), None);
+        assert_eq!(segment_stamp(wrap + EMA_WRITE_DONE, 127), Some(255));
     }
 
     #[test]
@@ -2211,9 +2219,11 @@ fn pop_credit(pop_idx: u32, initial: u32, workers: u32, active: u32, count: usiz
 
 // The low 16 bits count concurrent EMA writers. The packed bound has
 // room for 27 bits of completed updates and the 7-bit queue tail.
+// Each wave clears SEGMENT_BOUND, so a wrapped stamp cannot reuse an old bound.
 fn segment_stamp(revision: u64, write_idx: u32) -> Option<u64> {
-    let stamp = (revision / EMA_WRITE_DONE) << 7 | u64::from(write_idx & 127);
-    (revision.is_multiple_of(EMA_WRITE_DONE) && stamp < (1 << 34)).then_some(stamp)
+    let completed = (revision / EMA_WRITE_DONE) & ((1 << 27) - 1);
+    let stamp = completed << 7 | u64::from(write_idx & 127);
+    revision.is_multiple_of(EMA_WRITE_DONE).then_some(stamp)
 }
 
 fn segment_prefix_bound(cached: u64, wave: u64, head: usize) -> Option<u32> {

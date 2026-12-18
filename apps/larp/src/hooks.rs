@@ -1528,7 +1528,11 @@ fn global_table_bound<const N: usize>(context: u64, block: u64) -> u64 {
             index < GLOBAL_TABLE_WRITTEN[1].load(Ordering::Acquire)
                 // SAFETY: this build's byte per block, protected against
                 // both bind functions by the stripe or the writer lock.
-                && unsafe { ((GLOBAL_TABLE_WRITTEN[0].load(Ordering::Relaxed) + index) as *const u8).read() } & 1 != 0
+                // The title clears the byte between frames, so read it anew on each check.
+                && unsafe {
+                    let address = GLOBAL_TABLE_WRITTEN[0].load(Ordering::Relaxed) + index;
+                    (address as *const u8).read_volatile()
+                } & 1 != 0
         },
         larp_hle::thin_drain,
         || original(context, block),

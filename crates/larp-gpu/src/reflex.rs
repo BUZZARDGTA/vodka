@@ -892,23 +892,32 @@ pub(crate) fn frame_load(load: Load) {
     CPU_BOUND.store(if change == Change::Begins { watch.generation } else { 0 }, Relaxed);
     // Now, not at the next tick: a busy card has its low latency mode back
     // for the frames already on their way.
-    pace_now(api);
+    let (_, sleeps) = pace_now(api);
     let reading = watch.reading;
     let present_us = watch.bound.present_us();
-    match change {
-        Change::Begins => tracing::info!(
+    let need = watch.bound.need;
+    drop(watch);
+    match (change, sleeps) {
+        (Change::Begins, false) => tracing::info!(
             ?reading,
             present_us,
             "Reflex: the processor limits the frame rate; low latency mode paused, game ticks go without the driver's sleep"
         ),
-        Change::Ends(why) => tracing::info!(
+        (Change::Ends(why), true) => tracing::info!(
             ?why,
             ?reading,
             present_us,
             gpu_wait_us = load.gpu_wait_us,
             paced_us = load.paced_us,
-            next = watch.bound.need,
+            next = need,
             "Reflex: low latency mode resumed, the driver's sleep is back before each game tick"
+        ),
+        _ => tracing::warn!(
+            ?change,
+            sleeps,
+            ?reading,
+            present_us,
+            "Reflex: the driver refused the low latency mode transition, retrying next tick"
         ),
     }
 }

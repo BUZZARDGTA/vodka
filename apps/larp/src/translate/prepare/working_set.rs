@@ -56,24 +56,35 @@ impl Recovery {
     fn recover(
         &mut self,
         limit: impl FnOnce() -> Option<MemoryLimit>,
-        sample: impl FnOnce() -> Option<Counters>,
+        mut sample: impl FnMut() -> Option<Counters>,
         trim: impl FnOnce() -> bool,
     ) -> bool {
         if self.attempted || limit() != Some(MemoryLimit::Ram) {
             return false;
         }
-        let Some(c) = sample() else { return false };
+        let Some(before) = sample() else { return false };
         // The OS can evict hot private pages too. Require at least 2 GiB
         // of non-private residency and at least a 3:1 advantage over private
         // commit. Never repeat the trim if pages fault back in or it fails.
-        if c.private == 0
-            || c.private > c.working_set / 4
-            || c.working_set.saturating_sub(c.private) < 2 << 30
+        if before.private == 0
+            || before.private > before.working_set / 4
+            || before.working_set.saturating_sub(before.private) < 2 << 30
         {
             return false;
         }
         self.attempted = true;
-        trim()
+        let success = trim();
+        let after = sample();
+        let describe = |c: &Counters| {
+            format!("working set {} MiB, private {} MiB", c.working_set >> 20, c.private >> 20)
+        };
+        eprintln!(
+            "Pipeline preparation: working set trim {} (before: {}, after: {})",
+            if success { "succeeded" } else { "failed" },
+            describe(&before),
+            after.as_ref().map_or_else(|| "unavailable".to_owned(), describe),
+        );
+        success
     }
 }
 
@@ -102,14 +113,14 @@ mod tests {
             assert!(!recovery.recover(|| limit, || unreachable!(), || unreachable!()));
         }
         let ram = || Some(MemoryLimit::Ram);
-        for sample in [
+        for mut sample in [
             None,
             counters(4096, 0),
             counters(512, 1024),
             counters(2559, 512),
             counters(4096, 1025),
         ] {
-            assert!(!recovery.recover(ram, || sample, || unreachable!()));
+            assert!(!recovery.recover(ram, || sample.take(), || unreachable!()));
         }
         assert!(recovery.recover(ram, || counters(2560, 512), || true));
     }
@@ -119,10 +130,9 @@ mod tests {
         for success in [false, true] {
             let mut recovery = Recovery::default();
             let ram = || Some(MemoryLimit::Ram);
-            assert_eq!(
-                recovery.recover(ram, || counters(15514, 723), || success),
-                success
-            );
+            let mut samples = [counters(15514, 723), counters(1024, 723)].into_iter();
+            assert_eq!(recovery.recover(ram, || samples.next().unwrap(), || success), success);
+            assert_eq!(samples.len(), 0);
             assert!(!recovery.recover(ram, || unreachable!(), || unreachable!()));
         }
     }
