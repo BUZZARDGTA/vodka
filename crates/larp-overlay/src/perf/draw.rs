@@ -4,8 +4,8 @@ use crate::text::{Face, TextStyle, baseline, fit, measure};
 use crate::{Canvas, Picture, Point, Rect, Rgb, Theme, widgets};
 
 impl Layout<'_> {
-    pub fn draw(self, t: &Theme, scale: f32) -> Picture {
-        let mut canvas = Canvas::new(self.size, scale, t.bg);
+    pub fn draw(self, t: &Theme, scale: f32, opacity: u32) -> Picture {
+        let mut canvas = Canvas::panel(self.size, scale, t.bg, opacity);
         for (r, block) in self.blocks {
             let y = r.center().y;
             match block {
@@ -21,7 +21,7 @@ impl Layout<'_> {
                 Block::Graph(view) => graph::draw(&mut canvas, t, r, view),
                 Block::Lows(lows) => trio(&mut canvas, t, r, lows),
                 Block::Limiter { heading, tip, urgent } => {
-                    canvas.fill(r, t.surface);
+                    canvas.surface(r, 0.0, t.surface);
                     let mut middle = r.y + 9.0 + ROW / 2.0;
                     for line in heading {
                         left(&mut canvas, PAD, middle, &line, TITLE, if urgent { t.warn } else { t.fg });

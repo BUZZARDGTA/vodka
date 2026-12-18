@@ -38,7 +38,7 @@ struct Slot {
     presented: Option<Arc<Job>>,
 }
 
-struct Job {
+pub(super) struct Job {
     scene: Arc<Scene>,
     output: Output,
     room: Room,
@@ -92,7 +92,7 @@ impl Place {
         drop(previous);
     }
 
-    pub(super) fn panel(self, host: &Host, output: Output, room: Room) -> Option<Arc<Prepared>> {
+    pub(super) fn panel(self, host: &Host, output: Output, room: Room) -> Option<(Arc<Prepared>, Arc<Job>)> {
         let mut guard = self.slot();
         let slot = guard.as_mut()?;
         let room = if matches!(self, Self::Top | Self::Alert) { room } else { Room::default() };
@@ -110,28 +110,26 @@ impl Place {
                     });
                 guard = self.slot();
                 // Another present may have replaced this request while we
-                // were unlocked. Never copy its result into this back buffer.
+                // were unlocked. Never draw its result into this back buffer.
                 if !guard.as_mut()?.finish(job, result) {
                     return None;
                 }
             }
         }
-        let slot = guard.as_mut()?;
-        let drawn = slot.drawn.as_ref()?;
-        let panel = drawn.panel.clone()?;
-        if self == Self::Middle {
-            slot.presented = Some(drawn.job.clone());
-        }
-        Some(panel)
+        let drawn = guard.as_ref()?.drawn.as_ref()?;
+        Some((drawn.panel.clone()?, drawn.job.clone()))
     }
 }
 
 impl Slot {
     fn request(&mut self, output: Output, room: Room) -> Option<Arc<Job>> {
         let current = |job: &Job| job.output == output && job.room == room;
-        if self.pending.as_ref().is_some_and(|job| current(job)) {
-            // Let a drag make visible progress even if another poll arrived
-            // during rasterization. The next present takes the latest view.
+        // While dragging a slider, let one in-flight raster finish. Keep
+        // the last visible panel until its replacement is ready, including
+        // its exact pointer transform. Never reuse it across a resize or move.
+        let compatible = |job: &Job| job.output.size == output.size
+            && job.output.position == output.position && job.room == room;
+        if self.pending.as_ref().is_some_and(|job| compatible(job)) {
             return None;
         }
         self.pending = None;
@@ -139,9 +137,7 @@ impl Slot {
             if current(&drawn.job) && Arc::ptr_eq(&self.scene, &drawn.job.scene) {
                 return None;
             }
-            if !drawn.job.output.compatible(output) || drawn.job.room != room
-                || matches!(&*self.scene, Scene::Notice(_))
-            {
+            if !compatible(&drawn.job) || matches!(&*self.scene, Scene::Notice(_)) {
                 self.drawn = None;
                 self.presented = None;
             }
@@ -152,7 +148,7 @@ impl Slot {
     }
 
     fn finish(&mut self, job: Arc<Job>, result: Result<Option<Arc<Prepared>>, ()>) -> bool {
-        // Never publish an upload from a previous session, resize or HDR mode.
+        // Never publish an upload from a previous session, resize or corner.
         if self.pending.as_ref().is_none_or(|pending| !Arc::ptr_eq(pending, &job)) {
             return false;
         }
@@ -166,21 +162,30 @@ impl Slot {
 }
 
 impl Job {
+    /// A frame-generation list rejected by cadence never moves hit targets.
+    pub fn presented(self: Arc<Self>) {
+        if let Some(slot) = Place::Middle.slot().as_mut()
+            && Arc::ptr_eq(&slot.pool, &self.pool)
+        {
+            slot.presented = Some(self);
+        }
+    }
+
     /// A failure to fit or a caught panic is cached. Transient failures retry next present.
     fn draw(&self, host: &Host) -> Result<Option<Arc<Prepared>>, ()> {
         let size = self.output.size;
         let fit = match &*self.scene {
-            Scene::Settings(_) => fit::settings(size),
-            Scene::Perf(view) => fit::corner(size, view.size(), self.output.percent.unwrap_or(100)),
+            Scene::Settings(_) => fit::settings(size, self.output.percent),
+            Scene::Perf(view) => fit::corner(size, view.size(), self.output.percent, self.output.position),
             Scene::Notice(view) => fit::notice(size, self.room, view),
         };
         let Some(fit) = fit else { return Ok(None) };
         static THEME: OnceLock<Theme> = OnceLock::new();
         let theme = THEME.get_or_init(|| Theme::parse(&std::env::var("LARP_OVERLAY_THEME").unwrap_or_default()));
         let picture = match &*self.scene {
-            Scene::Settings(view) => view.draw(theme, fit.scale),
-            Scene::Perf(view) => view.draw(theme, fit.scale),
-            Scene::Notice(view) => view.draw(theme, fit.scale, fit.most),
+            Scene::Settings(view) => view.draw_with_opacity(theme, fit.scale, self.output.opacity),
+            Scene::Perf(view) => view.draw_with_opacity(theme, fit.scale, self.output.opacity),
+            Scene::Notice(view) => view.draw_with_opacity(theme, fit.scale, fit.most, self.output.opacity),
         };
         copy::prepare(host, &self.pool, self.output, &picture, fit).map(Some).ok_or(())
     }
@@ -222,11 +227,26 @@ pub fn show_settings(view: SettingsView) {
     Place::Middle.show(Scene::Settings(view));
 }
 
-/// Convert normalized client coordinates using the output last recorded,
-/// which the game stretches into that client.
+/// A drag can retain the transform from its press even as F10 resizes.
+#[derive(Clone, Copy)]
+pub struct SettingsTransform {
+    size: (u32, u32),
+    fit: fit::Fit,
+}
+
+impl SettingsTransform {
+    pub fn point(self, cursor: [f32; 2]) -> Point {
+        self.fit.point(self.size, cursor)
+    }
+}
+
+pub fn settings_transform() -> Option<SettingsTransform> {
+    let output = Place::Middle.slot().as_ref()?.presented.as_ref()?.output;
+    Some(SettingsTransform { size: output.size, fit: fit::settings(output.size, output.percent)? })
+}
+
 pub fn settings_point(cursor: [f32; 2]) -> Option<Point> {
-    let size = Place::Middle.slot().as_ref()?.presented.as_ref()?.output.size;
-    Some(fit::settings(size)?.point(size, cursor))
+    Some(settings_transform()?.point(cursor))
 }
 
 /// Whether the latest view has the same control at `point` as the picture on
@@ -310,7 +330,7 @@ pub(crate) fn shown() -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R8G8B8A8_UNORM;
+    use crate::overlay::PanelPosition;
 
     #[test]
     fn points_follow_the_last_recorded_picture_and_notice_replaced_controls() {
@@ -324,9 +344,9 @@ mod tests {
             info: Default::default(), status: None, hints: vec![], hover: None,
         };
         let output = Output {
-            size: (1901, 1067), format: DXGI_FORMAT_R8G8B8A8_UNORM, percent: None, pq_white: None,
+            size: (1901, 1067), percent: 85, opacity: 80, position: PanelPosition::TopLeft,
         };
-        let fit = fit::settings(output.size).unwrap();
+        let fit = fit::settings(output.size, output.percent).unwrap();
         let cursor = |p: Point| [
             (fit.x as f32 + p.x * fit.scale) / output.size.0 as f32,
             (fit.y as f32 + p.y * fit.scale) / output.size.1 as f32,
@@ -340,6 +360,7 @@ mod tests {
             let slot = guard.as_mut().unwrap();
             slot.presented = slot.request(output, Room::default());
         }
+        let press = settings_transform().unwrap();
         let p = settings_point(cursor(at)).unwrap();
         assert_eq!(view.target(p), Some(Target::Row(0)));
         view.hover = Some(Target::Row(0));
@@ -350,6 +371,16 @@ mod tests {
         show_settings(view);
         assert!(!settings_point_is_current(p));
         assert_eq!(settings_point(cursor(at)), Some(p), "a drag or the wheel goes on");
+        let resized = {
+            let mut guard = Place::Middle.slot();
+            let slot = guard.as_mut().unwrap();
+            slot.pending = None;
+            slot.request(Output { percent: 115, ..output }, Room::default()).unwrap()
+        };
+        assert_eq!(settings_point(cursor(at)), Some(p));
+        resized.presented();
+        assert_ne!(settings_point(cursor(at)), Some(p));
+        assert_eq!(press.point(cursor(at)), p, "the original track stays captured");
         hide();
         assert!(settings_point(cursor(at)).is_none());
         assert!(!settings_point_is_current(p));
@@ -362,7 +393,7 @@ mod tests {
             scene: scene(), pool: Arc::default(), pending: None, drawn: None, presented: None,
         };
         let small = Output {
-            size: (160, 90), format: DXGI_FORMAT_R8G8B8A8_UNORM, percent: Some(100), pq_white: None,
+            size: (160, 90), percent: 100, opacity: 80, position: PanelPosition::TopLeft,
         };
         let room = Room::default();
         let first = slot.request(small, room).unwrap();
@@ -381,5 +412,23 @@ mod tests {
         let retry = slot.request(large, changed).unwrap();
         slot.finish(retry, Err(()));
         assert!(slot.request(large, changed).is_some());
+    }
+
+    #[test]
+    fn redraws_coalesce_live_edits_without_starving_the_worker() {
+        let mut slot = Slot {
+            scene: Arc::new(Scene::Perf(PerfView::default())), pool: Arc::default(),
+            pending: None, drawn: None, presented: None,
+        };
+        let room = Room::default();
+        let base = Output { size: (1920, 1080), percent: 100, opacity: 80, position: PanelPosition::TopLeft };
+        for output in [base, Output { percent: 75, ..base }, Output { opacity: 40, ..base },
+            Output { position: PanelPosition::TopRight, ..base }]
+        {
+            let job = slot.request(output, room).unwrap();
+            assert!(slot.request(Output { percent: 115, ..output }, room).is_none());
+            assert!(slot.finish(job, Ok(None)));
+            assert!(slot.request(output, room).is_none());
+        }
     }
 }

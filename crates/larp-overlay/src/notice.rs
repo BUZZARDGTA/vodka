@@ -25,9 +25,13 @@ impl Notice {
     }
 
     pub fn draw(&self, theme: &Theme, scale: f32, most: f32) -> Picture {
+        self.draw_with_opacity(theme, scale, most, 100)
+    }
+
+    pub fn draw_with_opacity(&self, theme: &Theme, scale: f32, most: f32, opacity: u32) -> Picture {
         let layout = self.layout(most);
         let Size { width, height } = layout.size;
-        let mut canvas = Canvas::new(layout.size, scale, theme.bg);
+        let mut canvas = Canvas::panel(layout.size, scale, theme.bg, opacity);
         canvas.outline(Rect::new(0.0, 0.0, width, height), 10.0, 1.0, theme.line);
         if matches!(self, Self::Warning { .. }) {
             warning_icon(&mut canvas, theme, height);

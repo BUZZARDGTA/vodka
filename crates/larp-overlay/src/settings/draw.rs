@@ -4,8 +4,8 @@ use crate::text::{baseline, fit, measure, Face, TextStyle};
 use crate::widgets::{self, ButtonLook, Stepper};
 use crate::{Canvas, Picture, Point, Rect, Rgb, Theme, Vram};
 
-pub(super) fn panel(view: &SettingsView, theme: &Theme, scale: f32) -> Picture {
-    let mut canvas = Canvas::new(SIZE, scale, theme.bg);
+pub(super) fn panel(view: &SettingsView, theme: &Theme, scale: f32, opacity: u32) -> Picture {
+    let mut canvas = Canvas::panel(SIZE, scale, theme.bg, opacity);
     header(&mut canvas, theme, view);
     lead(&mut canvas, theme, view);
     list(&mut canvas, theme, view);
@@ -124,7 +124,7 @@ fn list(c: &mut Canvas, t: &Theme, view: &SettingsView) {
 fn row(c: &mut Canvas, t: &Theme, view: &SettingsView, i: usize, rect: Rect, setting: &Setting) {
     let selected = view.selected == i;
     if selected {
-        c.rounded(rect, 8.0, t.surface);
+        c.surface(rect, 8.0, t.surface);
     }
     let y = rect.center().y;
     let control = control_rect(&setting.control, y);
@@ -178,7 +178,7 @@ fn row(c: &mut Canvas, t: &Theme, view: &SettingsView, i: usize, rect: Rect, set
 }
 
 fn card(c: &mut Canvas, t: &Theme, rect: Rect) {
-    c.rounded(rect, 10.0, t.panel);
+    c.surface(rect, 10.0, t.panel);
     c.outline(rect, 10.0, 1.0, t.line);
 }
 
@@ -226,7 +226,7 @@ fn info(c: &mut Canvas, t: &Theme, view: &SettingsView) {
 }
 
 fn footer(c: &mut Canvas, t: &Theme, view: &SettingsView) {
-    c.fill(FOOT, t.panel);
+    c.surface(FOOT, 0.0, t.panel);
     c.fill(rule(FOOT.x, FOOT.y, FOOT.right()), t.line);
     let style = TextStyle::new(Face::SemiBold, 14.0);
     let y = FOOT.center().y;

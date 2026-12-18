@@ -1587,18 +1587,17 @@ impl Presenting {
                     }
                 }
                 if crate::overlay::shown() {
-                    to(&mut state, D3D12_RESOURCE_STATE_COPY_DEST);
+                    to(&mut state, D3D12_RESOURCE_STATE_RENDER_TARGET);
                     panel = crate::overlay::record(host, list, &back, format, size[0], size[1]);
                 }
                 to(&mut state, D3D12_RESOURCE_STATE_PRESENT);
             }
         }, |cadence| shown == Shown::Kept || cadence.permit(Instant::now(), false));
-        if let Some(panel) = panel {
-            // Until that list has run (or at once, if it did not).
-            self.retire(Box::new(panel));
-        }
         if !ran {
             return Show::NotSubmitted;
+        }
+        if let Some(panel) = panel {
+            self.retire(Box::new(panel.submitted()));
         }
         let _zone = larp_tracy::zone!("frame generation: swap chain Present");
         let (sync_interval, flags) = crate::host::present_params();

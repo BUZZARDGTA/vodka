@@ -105,7 +105,7 @@ fn caption(c: &mut Canvas, t: &Theme, r: Rect, view: &PerfView) {
 }
 
 pub(super) fn draw(c: &mut Canvas, t: &Theme, r: Rect, view: &PerfView) {
-    c.fill(r, t.panel);
+    c.surface(r, 0.0, t.panel);
     caption(c, t, r, view);
     let axis = if view.full.is_some() { AXIS } else { 0.0 };
     let plot = Rect::new(r.x + axis, r.y + CAPTION, r.width - axis, r.height - CAPTION);

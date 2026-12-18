@@ -7,7 +7,7 @@ use pointer::Pointer;
 
 #[derive(Clone, Copy)]
 pub(super) enum Drag {
-    Slider(Item),
+    Slider(Item, Option<overlay::SettingsTransform>),
     Scrollbar,
 }
 
@@ -16,12 +16,21 @@ pub(super) fn poll(s: &mut State, pointer: Option<Pointer>, now: Instant) -> boo
     if !p.pressed && !p.moved && !p.released && p.wheel == 0 && (p.down || s.menu.drag.is_none()) {
         return false;
     }
-    let Some(at) = overlay::settings_point(p.at) else { return lost(s, now) };
+    // A slider that resizes its own track must keep the press transform.
+    // Otherwise an unmoved cursor can change the value again on release.
+    let transform = match s.menu.drag {
+        Some(Drag::Slider(_, Some(transform))) => transform,
+        _ => match overlay::settings_transform() {
+            Some(transform) => transform,
+            None => return lost(s, now),
+        },
+    };
+    let at = transform.point(p.at);
     // The wheel and a drag keep their target while the list is redrawn.
     if s.menu.drag.is_none() && p.wheel == 0 && !overlay::settings_point_is_current(at) {
         return lost(s, now);
     }
-    handle(s, p, at, now)
+    handle_at(s, p, at, now, Some(transform))
 }
 
 fn lost(s: &mut State, now: Instant) -> bool {
@@ -32,11 +41,16 @@ fn lost(s: &mut State, now: Instant) -> bool {
     dirty
 }
 
+#[cfg(test)]
 pub(super) fn handle(s: &mut State, p: Pointer, at: Point, now: Instant) -> bool {
+    handle_at(s, p, at, now, None)
+}
+
+fn handle_at(s: &mut State, p: Pointer, at: Point, now: Instant, transform: Option<overlay::SettingsTransform>) -> bool {
     let Some(view) = &s.menu.shown else { return false };
     if let Some(drag) = s.menu.drag {
         let action = match drag {
-            Drag::Slider(item) => {
+            Drag::Slider(item, _) => {
                 if s.menu.selected() != Some(item) {
                     return lost(s, now);
                 }
@@ -89,7 +103,7 @@ pub(super) fn handle(s: &mut State, p: Pointer, at: Point, now: Instant) -> bool
         Target::Press(_) | Target::Switch(_) => Action::Press,
         Target::Reset => Action::Reset,
         Target::Slider(_, fraction) => {
-            s.menu.drag = s.menu.selected().map(Drag::Slider);
+            s.menu.drag = s.menu.selected().map(|item| Drag::Slider(item, transform));
             Action::Fraction(fraction)
         }
         Target::Scrollbar(scroll) => {

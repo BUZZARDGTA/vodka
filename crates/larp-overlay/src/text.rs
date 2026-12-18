@@ -222,6 +222,16 @@ impl Mask {
         if self.width == 0 {
             return;
         }
+        if canvas.translucent() {
+            for (dy, row) in self.coverage.chunks_exact(self.width).enumerate() {
+                let row_y = y.saturating_add(self.top + dy as i32);
+                for (dx, &alpha) in row.iter().enumerate() {
+                    if alpha != 0 {
+                        canvas.back_glyph(x + self.left + dx as i32, row_y, alpha);
+                    }
+                }
+            }
+        }
         for (dy, row) in self.coverage.chunks_exact(self.width).enumerate() {
             let row_y = y.saturating_add(self.top + dy as i32);
             for (dx, &alpha) in row.iter().enumerate() {

@@ -18845,14 +18845,13 @@ impl Host {
             let scene_capture = (diagnostic_capture && !diagnostic_composed)
                 .then(|| crate::capture::read_back(&self.device, list, texture))
                 .flatten();
-            // The layer's panel over the frame, if one shows (expects and leaves `back` in COPY_DEST).
-            // When the overlay is hidden, skip the redundant `state -> COPY_DEST` barrier and
-            // transition directly `state -> PRESENT` below.
+            // This presenter always submits the list below before another
+            // present can use the panel. Frame generation can still cancel.
             let overlay = if crate::overlay::shown() {
-                if state != D3D12_RESOURCE_STATE_COPY_DEST {
-                    to(&mut state, D3D12_RESOURCE_STATE_COPY_DEST);
+                if state != D3D12_RESOURCE_STATE_RENDER_TARGET {
+                    to(&mut state, D3D12_RESOURCE_STATE_RENDER_TARGET);
                 }
-                crate::overlay::record(self, list, &back, format, width, height)
+                crate::overlay::record(self, list, &back, format, width, height).map(|batch| batch.submitted())
             } else {
                 None
             };

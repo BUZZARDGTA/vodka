@@ -21,7 +21,7 @@ pub(super) fn default_value(s: &State, opt: &Opt) -> Option<f64> {
             let on = std::env::var("LARP_RAIN_FIX").is_ok_and(|v| matches!(v.trim(), "1" | "on" | "true"));
             Some(if on { 1.0 } else { 0.0 })
         }
-        target => target.layer_default()
+        _ => crate::settings::layer_default(def)
             .and_then(|text| def.choices.iter().find(|c| c.text == text))
             .map(|c| c.value)
             .or_else(|| Some(scaled_default(def.key, opt.title?, draw_scale_value(&s.opts)))),
@@ -75,6 +75,10 @@ impl Steps {
     }
 }
 
+fn previews(def: &Setting) -> bool {
+    matches!(def.target, Target::FirstPersonFov | Target::PanelScale)
+}
+
 pub(super) fn edit(s: &mut State, item: Item, action: Action, now: Instant) -> bool {
     if let Item::Control(id) = item {
         if controls::fixed(id).is_some() {
@@ -123,9 +127,9 @@ pub(super) fn edit(s: &mut State, item: Item, action: Action, now: Instant) -> b
     }
     let Some(index) = steps.next(action, switch) else { return false };
     if let Item::Option(key) = item && let Some(o) = option(s, key)
-        && o.def.target == Target::FirstPersonFov
+        && previews(o.def)
     {
-        ours(o.def.target, Some(o.def.choices[index].value));
+        ours(o.def, Some(o.def.choices[index].value));
     }
     s.menu.pending = Some(Pending { item, index, due: now + PAUSE });
     s.menu.status = None;
@@ -167,18 +171,17 @@ pub(super) fn change(s: &mut State, o: usize, to: Pick) {
     }
     s.menu.status = None;
     if opt.wanted == to {
-        if opt.def.target == Target::FirstPersonFov {
-            ours(opt.def.target, opt.written());
+        if previews(opt.def) {
+            ours(opt.def, opt.written());
         }
         return;
     }
     let (was, def) = (opt.text(opt.wanted), opt.def);
     let text = to.map_or("default", |i| def.choices[i].text);
     if let Err(e) = save_choice(&s.path, &mut s.file, def, text) {
-        // The FOV slider previews before confirmation. All other choices
-        // remain unapplied until the save succeeds, so retry stays possible.
-        if def.target == Target::FirstPersonFov {
-            ours(def.target, opt.written());
+        // Roll back any live preview to the last saved choice.
+        if previews(def) {
+            ours(def, opt.written());
         }
         s.menu.report(Err("Could not save settings.ini. Check file access and try again.".into()), "");
         tracing::warn!(path = %s.path.display(), %e, "settings: menu choice not saved");
@@ -194,7 +197,7 @@ pub(super) fn change(s: &mut State, o: usize, to: Pick) {
     let when = match opt.when(s.live) {
         w @ (When::Now | When::Reset) if !def.target.in_block() => {
             opt.running = to;
-            ours(def.target, to.map(|i| def.choices[i].value));
+            ours(def, to.map(|i| def.choices[i].value));
             if w == When::Now {
                 "at once, by the layer"
             } else {

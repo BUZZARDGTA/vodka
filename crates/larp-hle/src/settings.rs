@@ -28,6 +28,7 @@
 
 mod file;
 mod menu;
+mod panels;
 
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -65,6 +66,18 @@ struct Opt {
     /// The environment's value, when a variable fixes the option: its text
     /// and the number.
     env: Option<(String, f64)>,
+}
+
+fn definitions() -> impl Iterator<Item = &'static Setting> {
+    SETTINGS.iter().chain(panels::EXTRA)
+}
+
+fn layer_default(def: &Setting) -> Option<&'static str> {
+    match def.key {
+        "panel_position" => Some("top-left"),
+        "overlay_opacity" => Some("80%"),
+        _ => def.target.layer_default(),
+    }
 }
 
 impl Opt {
@@ -115,7 +128,7 @@ impl Opt {
                 let scale = larp_gpu::dlss::default_scale(crate::console::current());
                 format!("default ({})", self.number(f64::from(scale)))
             }
-            None if let Some(ours) = self.def.target.layer_default() => format!("default ({ours})"),
+            None if let Some(ours) = layer_default(self.def) => format!("default ({ours})"),
             None => match self.title {
                 Some(v) => format!("title ({})", self.number(v)),
                 None => "title".to_owned(),
@@ -207,16 +220,15 @@ fn parse(s: &Setting, value: &str) -> Option<Pick> {
         .map(Some)
 }
 
-/// LARP_PANEL_SCALE accepts either a percentage (120 or 120%) or the
-/// equivalent factor (1.2). A bare percentage is unique to this setting.
-fn parse_panel_scale_env(text: &str) -> Option<f64> {
+/// Overlay percentages accept 85, 85% and the equivalent factor 0.85.
+fn parse_panel_scale_env(text: &str, min: u32, max: u32) -> Option<f64> {
     let text = text.trim();
     if let Ok(percent) = text.parse::<f64>()
-        && (75.0..=200.0).contains(&percent)
+        && (f64::from(min)..=f64::from(max)).contains(&percent)
     {
         return Some(percent / 100.0);
     }
-    parse_scale_env(text, 0.75, 2.0)
+    parse_scale_env(text, f64::from(min) / 100.0, f64::from(max) / 100.0)
 }
 
 fn parse_scale_env(text: &str, min: f64, max: f64) -> Option<f64> {
@@ -320,7 +332,12 @@ fn env(s: &Setting) -> Option<(String, f64)> {
         | Target::PerfAlerts => None,
         Target::DrawScale => parse_scale_env(&text, 0.20, 1.50),
         Target::CrowdDensity | Target::TrafficDensity => parse_scale_env(&text, 0.0, 1.50),
-        Target::PanelScale => parse_panel_scale_env(&text),
+        Target::PanelScale => match s.key {
+            "panel_position" => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(text.trim())).map(|c| c.value),
+            "menu_scale" => parse_panel_scale_env(&text, 75, 115),
+            "overlay_opacity" => parse_panel_scale_env(&text, 40, 100),
+            _ => parse_panel_scale_env(&text, 75, 200),
+        },
         Target::HdrPaperWhite => larp_gpu::hdr::parse_paper_white(&text).map(f64::from),
     };
     match value {
@@ -347,10 +364,10 @@ fn note_frame_cap(fps: Option<f64>) {
 
 /// Gives the layer the value of one of its own options that takes effect
 /// while the title runs (`None`: its default); nothing for the others.
-fn ours(target: Target, value: Option<f64>) {
+fn ours(def: &Setting, value: Option<f64>) {
     use crate::modules::gameinput::sticks;
     use larp_gpu::reflex::{self, Mode};
-    match target {
+    match def.target {
         Target::Reflex => reflex::set(match value {
             Some(0.0) => Mode::Off,
             Some(2.0) => Mode::Boost,
@@ -393,7 +410,7 @@ fn ours(target: Target, value: Option<f64>) {
         Target::CrowdDensity => crate::population::set_crowd(value.map(|v| v as f32)),
         Target::TrafficDensity => crate::population::set_traffic(value.map(|v| v as f32)),
         Target::RainFix => RAIN_FIX.store(value.map_or(0, |v| if v == 0.0 { 1 } else { 2 }), Ordering::Relaxed),
-        Target::PanelScale => larp_gpu::overlay::ask_panel_scale((value.unwrap_or(1.0) * 100.0).round() as u32),
+        Target::PanelScale => panels::apply(def, value),
         Target::StickSensitivity(stick) => sticks::set_sensitivity(stick, value.unwrap_or(1.0)),
         Target::StickCurve(stick) => sticks::set_quadratic(stick, value == Some(1.0)),
         Target::PerfAlerts => {
@@ -518,7 +535,7 @@ pub fn prepare_screen_effects(path: &Path) {
     let file = file::File::parse(text.as_deref().unwrap_or_default());
     for o in options(path, &file) {
         if matches!(o.def.target, Target::ScreenEffect(_)) {
-            ours(o.def.target, o.written());
+            ours(o.def, o.written());
         }
     }
 }
@@ -554,7 +571,7 @@ pub fn load(path: PathBuf) {
     let file = file::File::parse(&text);
     let opts = options(&path, &file);
     for o in &opts {
-        ours(o.def.target, o.written());
+        ours(o.def, o.written());
         if o.def.key == "frame_rate" {
             larp_gpu::frame::configure_fps(o.written().map(|v| v.round() as u32));
             note_frame_cap(o.written());
@@ -578,8 +595,7 @@ fn vram_choices() -> Option<std::collections::BTreeMap<&'static str, String>> {
 /// The last valid file choice wins, with environment overrides taking
 /// precedence through `Opt::written` on both startup paths.
 fn options(path: &Path, file: &file::File) -> Vec<Opt> {
-    let mut opts: Vec<Opt> = SETTINGS
-        .iter()
+    let mut opts: Vec<Opt> = definitions()
         .map(|def| Opt {
             def,
             wanted: None,
@@ -1791,10 +1807,10 @@ mod tests {
             ("120", 1.2), ("120%", 1.2), ("1.2", 1.2), (" 75 % ", 0.75),
             ("0.75", 0.75), ("200", 2.0), ("2", 2.0), ("200%", 2.0),
         ] {
-            assert_eq!(parse_panel_scale_env(text), Some(factor), "{text}");
+            assert_eq!(parse_panel_scale_env(text, 75, 200), Some(factor), "{text}");
         }
         for text in ["50", "74.99%", "200.01", "0.5", "3", "1.2%", "big", "", "NaN", "inf"] {
-            assert_eq!(parse_panel_scale_env(text), None, "{text}");
+            assert_eq!(parse_panel_scale_env(text, 75, 200), None, "{text}");
         }
     }
 
@@ -1907,7 +1923,10 @@ mod tests {
         press(TOGGLE);
         press(NEXT_PAGE);
         press(UP);
-        press(UP); // Performance overlay size sits just above alerts on Display.
+        press(UP); // Overlay opacity
+        press(UP); // Settings menu size
+        press(UP); // Performance overlay position
+        press(UP); // Performance overlay size
         if case == "50" {
             // An invalid override leaves the saved choice editable.
             assert_eq!(panel_scale(), 75);
@@ -1946,7 +1965,7 @@ mod tests {
         }
         for (text, nits) in [("203", 203.0), ("80", 80.0), ("default", 150.0)] {
             let pick = parse(def, text).unwrap();
-            ours(def.target, pick.map(|i| def.choices[i].value));
+            ours(def, pick.map(|i| def.choices[i].value));
             assert_eq!(larp_gpu::hdr::paper_white(), nits, "{text}");
         }
     }
@@ -2133,7 +2152,7 @@ mod tests {
             live: false,
             applied: false,
         });
-        ours(def.target, Some(0.0));
+        ours(def, Some(0.0));
 
         let press = |action| {
             assert!(input(action, true));

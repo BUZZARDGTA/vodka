@@ -101,7 +101,11 @@ pub enum Target {
 
 impl SettingsView {
     pub fn draw(&self, theme: &Theme, scale: f32) -> Picture {
-        draw::panel(self, theme, scale)
+        self.draw_with_opacity(theme, scale, 100)
+    }
+
+    pub fn draw_with_opacity(&self, theme: &Theme, scale: f32, opacity: u32) -> Picture {
+        draw::panel(self, theme, scale, opacity)
     }
 
     /// What is at `at`, in design units from the panel's top left corner.

@@ -486,7 +486,7 @@ fn neural_rendering_round_trips_launcher_and_f10_choices() {
         let opt = &s.opts[index];
 
         assert_eq!(opt.when(false), When::Now);
-        crate::settings::ours(opt.def.target, opt.written());
+        crate::settings::ours(opt.def, opt.written());
     }
     assert!(!nr::asked());
     assert_eq!(nr::scale(), 0.75);
@@ -818,4 +818,104 @@ fn choosing_xess_frame_generation_waits_for_the_next_start() {
     assert!(matches!(opt.when(false), When::Start(_)));
     opt.wanted = fsr;
     assert_eq!(opt.when(false), When::Now);
+}
+
+#[test]
+fn panel_edits_preview_before_save_round_trip_and_reset() {
+    if !isolated(&[]) { return }
+    use overlay::PanelPosition::*;
+    let mut s = menu_with_options();
+    s.path = std::env::temp_dir().join(format!("larp-overlays-{}.ini", std::process::id()));
+    let text = "[picture]\n; keep\npanel_position = default\nmenu_scale = default\noverlay_opacity = default\n";
+    std::fs::write(&s.path, text).unwrap();
+    let state = || (overlay::panel_position(), overlay::menu_scale(), overlay::overlay_opacity());
+    let defaults = (TopLeft, 100, 80);
+    assert_eq!(state(), defaults);
+    let now = Instant::now();
+    for (key, action, saved, expected) in [
+        ("panel_position", Action::Step(1), "top-right", (TopRight, 100, 80)),
+        ("panel_position", Action::Fraction(1.0), "bottom-right", (BottomRight, 100, 80)),
+        ("menu_scale", Action::Fraction(0.125), "80%", (TopLeft, 80, 80)),
+        ("menu_scale", Action::Fraction(1.0), "115%", (TopLeft, 115, 80)),
+        ("overlay_opacity", Action::Fraction(0.0), "40%", (TopLeft, 100, 40)),
+        ("overlay_opacity", Action::Step(1), "85%", (TopLeft, 100, 85)),
+    ] {
+        assert!(file::default_text().contains(&format!("{key} = default\n")));
+        select(&mut s, Tab::Display, Item::Option(key));
+        assert!(act(&mut s, action, now));
+        assert_eq!(state(), expected);
+        assert_eq!(std::fs::read_to_string(&s.path).unwrap(), text);
+        assert!(act(&mut s, Action::Release, now));
+        let changed = std::fs::read_to_string(&s.path).unwrap();
+        assert_eq!(changed, text.replace(&format!("{key} = default"), &format!("{key} = {saved}")));
+        let opts = crate::settings::options(&s.path, &file::File::parse(&changed));
+        let opt = opts.iter().find(|o| o.def.key == key).unwrap();
+        assert_eq!(opt.def.choices[opt.running.unwrap()].text, saved);
+        assert!(act(&mut s, Action::Reset, now));
+        assert_eq!(state(), defaults);
+        assert_eq!(std::fs::read_to_string(&s.path).unwrap(), text);
+        assert!(!QUEUED.load(std::sync::atomic::Ordering::Acquire));
+    }
+    let path = s.path.clone();
+    s.path = path.join("settings.ini");
+    assert!(act(&mut s, Action::Fraction(0.0), now));
+    assert_eq!(overlay::overlay_opacity(), 40);
+    assert!(!change::flush(&mut s));
+    assert_eq!(state(), defaults);
+    std::fs::remove_file(path).unwrap();
+}
+
+#[test]
+fn overlay_environment_overrides_are_fixed_and_leave_the_file_alone() {
+    if !isolated(&[
+        ("LARP_PANEL_POSITION", "BOTTOM-LEFT"), ("LARP_MENU_SCALE", "0.85"), ("LARP_OVERLAY_OPACITY", "55%"),
+    ]) { return }
+    let mut s = open_menu();
+    let text = "[picture]\npanel_position = top-right\nmenu_scale = 110%\noverlay_opacity = 95%\n";
+    s.file = file::File::parse(text);
+    s.opts = crate::settings::options(&s.path, &s.file);
+    for (key, label) in [("panel_position", "Bottom left"), ("menu_scale", "85%"), ("overlay_opacity", "55%")] {
+        let opt = option(&s, key).unwrap();
+        crate::settings::ours(opt.def, opt.written());
+        select(&mut s, Tab::Display, Item::Option(key));
+        let v = s.menu.shown.as_ref().unwrap();
+        let Row::Setting(row) = &v.rows[v.selected] else { panic!() };
+        assert_eq!(row.control, Control::Fixed(label.into()));
+        assert!(!act(&mut s, Action::Reset, Instant::now()));
+        assert!(!act(&mut s, Action::Step(1), Instant::now()));
+    }
+    assert_eq!(overlay::panel_position(), overlay::PanelPosition::BottomLeft);
+    assert_eq!(overlay::menu_scale(), 85);
+    assert_eq!(overlay::overlay_opacity(), 55);
+    assert_eq!(s.file.text(), text);
+}
+
+#[test]
+fn dragging_menu_size_keeps_the_row_captured_through_redraw_and_release() {
+    if !isolated(&[]) { return }
+    let mut s = menu_with_options();
+    s.path = std::env::temp_dir().join(format!("larp-resize-menu-{}.ini", std::process::id()));
+    let text = "[picture]\nmenu_scale = default\n";
+    std::fs::write(&s.path, text).unwrap();
+    let item = Item::Option("menu_scale");
+    select(&mut s, Tab::Display, item);
+    let v = s.menu.shown.as_ref().unwrap();
+    let at = (0..640).map(|y| Point::new(560.0, y as f32))
+        .find(|&p| matches!(v.target(p), Some(Target::Slider(i, _)) if i == v.selected)).unwrap();
+    let now = Instant::now();
+    let down = Pointer { down: true, moved: true, ..Pointer::default() };
+    assert!(mouse::handle(&mut s, Pointer { pressed: true, ..down }, at, now));
+    for (x, size) in [(0.0, 75), (2000.0, 115), (0.0, 75)] {
+        s.menu.shown = Some(view::build(&mut s));
+        mouse::handle(&mut s, down, Point::new(x, -20.0), now);
+        assert_eq!(s.menu.selected(), Some(item));
+        assert!(s.menu.drag.is_some());
+        assert_eq!(overlay::menu_scale(), size);
+        assert_eq!(std::fs::read_to_string(&s.path).unwrap(), text);
+    }
+    let up = Pointer { released: true, ..Pointer::default() };
+    assert!(mouse::handle(&mut s, up, Point::new(0.0, -20.0), now));
+    assert!(s.menu.drag.is_none() && s.menu.pending.is_none());
+    assert_eq!(std::fs::read_to_string(&s.path).unwrap(), text.replace("default", "75%"));
+    std::fs::remove_file(s.path).unwrap();
 }

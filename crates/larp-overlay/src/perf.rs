@@ -91,7 +91,11 @@ impl PerfView {
     }
 
     pub fn draw(&self, theme: &Theme, scale: f32) -> Picture {
-        Layout::new(self).draw(theme, scale)
+        self.draw_with_opacity(theme, scale, 100)
+    }
+
+    pub fn draw_with_opacity(&self, theme: &Theme, scale: f32, opacity: u32) -> Picture {
+        Layout::new(self).draw(theme, scale, opacity)
     }
 }
 

@@ -1,7 +1,8 @@
 //! The rows in F10. The game definitions own the values and how they apply.
 use std::borrow::Cow;
 
-use larp_game::settings::{Setting, SETTINGS};
+use larp_game::settings::Setting;
+use crate::settings::definitions;
 
 use crate::modules::gameinput::mnk;
 
@@ -265,6 +266,12 @@ options! {
     OVERLAYS("Overlays") {
         "panel_scale" => row("Performance overlay size",
             "Size of the F9 overlay. Large sizes shrink to fit your screen.").slider(),
+        "panel_position" => row("Performance overlay position",
+            "Choose which corner of the screen shows F9."),
+        "menu_scale" => row("Settings menu size",
+            "Resize the F10 menu and its text. The menu stays centered.").slider(),
+        "overlay_opacity" => row("Overlay opacity",
+            "Lower values show more of the game behind F9, F10 and notices. Text stays solid.").slider(),
         "perf_alerts" => row("Performance alerts",
             "Auto warns you when VRAM, memory or shader compilation lowers your FPS. \
              Always shows what is holding your FPS back at the top of the screen."),
@@ -430,7 +437,7 @@ pub(super) fn words(key: &str) -> Words {
     if let Some(e) = entry(key) {
         return e.words;
     }
-    match SETTINGS.iter().find(|s| s.key == key) {
+    match definitions().find(|s| s.key == key) {
         Some(s) => Words { label: s.label, about: s.about },
         None => Words { label: "", about: "" },
     }
@@ -438,6 +445,10 @@ pub(super) fn words(key: &str) -> Words {
 
 pub(super) fn choice(key: &str, text: &'static str) -> Cow<'static, str> {
     Cow::Borrowed(match (key, text) {
+        ("panel_position", "top-left") => "Top left",
+        ("panel_position", "top-right") => "Top right",
+        ("panel_position", "bottom-left") => "Bottom left",
+        ("panel_position", "bottom-right") => "Bottom right",
         ("upscaler", "off") => "TAAU",
         ("upscaler_sharpening", "1") => "1.0",
         ("texture_detail", "1 level down") => "Half",
@@ -515,7 +526,7 @@ mod tests {
 
     #[test]
     fn every_setting_and_control_appears_once_with_short_distinct_copy() {
-        let mut expected: Vec<_> = SETTINGS.iter()
+        let mut expected: Vec<_> = definitions()
             .filter(|s| (!s.at_launch() && !s.ini_only()) || s.key == "resolution")
             .map(|s| Item::Option(s.key))
             .collect();
@@ -549,14 +560,14 @@ mod tests {
 
     #[test]
     fn controls_match_the_actual_ranges() {
-        for def in SETTINGS {
+        for def in definitions() {
             if let [off, on] = def.choices && (off.text, on.text) == ("off", "on") {
                 assert_eq!(kind(def), Kind::Switch, "{}", def.key);
             } else if def.choices.iter().all(|c| c.text.ends_with('%')) {
                 assert_eq!(kind(def), Kind::Slider, "{}", def.key);
             }
         }
-        let control = |key: &str| kind(SETTINGS.iter().find(|s| s.key == key).unwrap());
+        let control = |key: &str| kind(definitions().find(|s| s.key == key).unwrap());
         assert_eq!(control("resolution"), Kind::Fixed);
         assert_eq!(control("rt_directional_shadows"), Kind::Stepper);
         assert_eq!(control("first_person_fov"), Kind::Slider);
@@ -567,13 +578,13 @@ mod tests {
 
     #[test]
     fn all_choices_are_reachable_and_right_increases_detail() {
-        for def in SETTINGS {
+        for def in definitions() {
             let mut indices = order(def);
             indices.sort_unstable();
             assert_eq!(indices, (0..def.choices.len()).collect::<Vec<_>>(), "{}", def.key);
         }
         let steps = |key: &str| {
-            let def = SETTINGS.iter().find(|s| s.key == key).unwrap();
+            let def = definitions().find(|s| s.key == key).unwrap();
             order(def).into_iter().map(|i| choice(key, def.choices[i].text)).collect::<Vec<_>>()
         };
         assert_eq!(steps("texture_detail"), ["Quarter", "Half", "Full"]);
