@@ -24,6 +24,7 @@
 - Correct Format 26 (`R11G11B10_FLOAT`) alias-pool accounting to prevent blue or cyan artifacts. Check overlapping tiled resources and synchronize reads and writes when textures share memory across formats (recompdev/tequila, ka1qux/Clancy and nerofrizzy).
 - Resolve FSR inputs and finish mask copies before transitioning resources. Restore their previous states even when a dispatch fails or is skipped. Thanks to VGLALALA (@ddxsuperman) for [#3606](https://github.com/skuza-oss/vodka/pull/3606).
 - Keep hair shadow sampling local to each NVIDIA Wave32 half while preserving the final reductions (motixo [#1850](https://github.com/skuza-oss/vodka/pull/1850)).
+- Apply the AMD plain-branch rewrite (`br i1 (xor i1 c, true)` → swapped targets) across all AMD shaders to fix black terrain and stretched mud/ground geometry on RDNA GPUs while leaving NVIDIA unchanged (@silverspell03 [#3969](https://github.com/skuza-oss/vodka/pull/3969)).
 
 ### DLSS 5 (openNR) and Frame Generation
 - Restore openNR with native 2× DLSS Frame Generation on RTX 40. The guard checks the requested and active frame counts. With MFGUnlocker at 3× or 4×, openNR stays paused to avoid a known GPU hang (@HombaGay420 [#3790](https://github.com/skuza-oss/vodka/pull/3790), [#2435](https://github.com/skuza-oss/vodka/issues/2435) and [#3756](https://github.com/skuza-oss/vodka/issues/3756)). Return `nr/timing.rs` GPU timing logs to `DEBUG`.
