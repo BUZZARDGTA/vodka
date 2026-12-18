@@ -586,14 +586,14 @@ pub(crate) fn card_dirty(sent_as: u64) -> Vec<(Arc<Shadow>, Vec<(usize, usize)>)
 /// Ranges in order, those that overlap or touch as one.
 pub(crate) fn joined(mut ranges: Vec<(usize, usize)>) -> Vec<(usize, usize)> {
     ranges.sort_unstable();
-    let mut out: Vec<(usize, usize)> = Vec::with_capacity(ranges.len());
-    for (from, to) in ranges {
-        match out.last_mut() {
-            Some(last) if from <= last.1 => last.1 = last.1.max(to),
-            _ => out.push((from, to)),
+    ranges.dedup_by(|next, prev| {
+        if next.0 > prev.1 {
+            return false;
         }
-    }
-    out
+        prev.1 = prev.1.max(next.1);
+        true
+    });
+    ranges
 }
 
 /// A declared range of a copy in the card's memory, as the compare on the
@@ -991,8 +991,11 @@ fn cold_skip_log(frames: f64) {
     );
 }
 
+// A single contiguous span is common even when many pages changed.
+type CopyRuns = smallvec::SmallVec<[(usize, usize); 4]>;
+
 struct StalePlan {
-    runs: Vec<(usize, usize)>,
+    runs: CopyRuns,
     #[cfg(feature = "diagnostics")]
     why: Vec<(usize, usize, bool)>,
     walked: usize,
@@ -1006,7 +1009,7 @@ enum PiecePage {
     Sub(u16),
 }
 
-fn push_contiguous_run(runs: &mut Vec<(usize, usize)>, a: usize, b: usize) {
+fn push_contiguous_run(runs: &mut CopyRuns, a: usize, b: usize) {
     if a >= b {
         return;
     }
@@ -1042,7 +1045,7 @@ fn plan_stale_spans(
         .map(|(marks, v)| cold_skip::Chunks::new(v, pages, marks));
     let mut writes = written.iter().peekable();
     let mut sub_iter = subs.iter().peekable();
-    let (mut runs, mut run): (Vec<(usize, usize)>, Option<usize>) = (Vec::new(), None);
+    let (mut runs, mut run) = (CopyRuns::new(), None::<usize>);
     #[cfg(feature = "diagnostics")]
     let mut why = Vec::new();
     let (mut walked, mut passed) = (0usize, 0usize);
@@ -1145,7 +1148,7 @@ fn plan_stale_piece_spans(
     now: u64,
     written: &[(usize, u64)],
     subs: &[(usize, u64, u64, u16)],
-) -> (Vec<(usize, usize)>, Vec<(usize, usize, bool)>) {
+) -> (CopyRuns, Vec<(usize, usize, bool)>) {
     const KERNEL_PAGE: usize = 4096;
     const SUB_PAGES: usize = PAGE / KERNEL_PAGE;
     let base = start / PAGE;
@@ -1154,7 +1157,7 @@ fn plan_stale_piece_spans(
     let last = (pieces[pieces.len() - 1].1 - 1) / PAGE;
     let mut writes = written.iter().skip_while(|&&(p, _)| p < first).peekable();
     let mut sub_iter = subs.iter().skip_while(|s| s.0 < first).peekable();
-    let mut stale: Vec<(PiecePage, bool)> = Vec::with_capacity(last + 1 - first);
+    let mut stale = smallvec::SmallVec::<[(PiecePage, bool); 8]>::with_capacity(last + 1 - first);
     for page in first..=last {
         let write = match writes.peek() {
             Some(&&(p, w)) if p == page => {
@@ -1191,7 +1194,7 @@ fn plan_stale_piece_spans(
             stale.push((PiecePage::Clean, false));
         }
     }
-    let mut runs = Vec::new();
+    let mut runs = CopyRuns::new();
     let mut why = Vec::new();
     for &(a, b) in pieces {
         let mut run: Option<usize> = None;
@@ -3492,61 +3495,45 @@ impl Shadow {
         if from >= to {
             return 0;
         }
-        let mut busy: Vec<(usize, usize)> = if self.has_pending.load(Ordering::Acquire) {
-            self.pending
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .iter()
-                .copied()
-                .filter(|&(a, e)| a < to && e > from)
-                .collect()
+        let busy = self.busy(from, to);
+        let has_busy = !busy.is_empty();
+        let whole = [(from, to)];
+        let gaps;
+        let free = if !has_busy {
+            &whole[..]
         } else {
-            Vec::new()
+            gaps = outside(from, to, busy);
+            gaps.as_slice()
         };
         // Diagnostics: the bytes left alone under shader writes
         // (`crate::askwhy`).
         #[cfg(feature = "diagnostics")]
-        if !busy.is_empty() && crate::askwhy::on() {
-            let left: usize = outside(from, to, busy.clone()).iter().map(|r| r.1 - r.0).sum();
+        if has_busy && crate::askwhy::on() {
+            let left: usize = free.iter().map(|r| r.1 - r.0).sum();
             crate::askwhy::busy(to - from - left);
         }
         // Diagnostics: the write-combined heap's bytes asked about, by
         // class (`crate::wcheap`).
         #[cfg(feature = "diagnostics")]
         if crate::regions::meets_wc_heap(from, to - from) {
-            crate::wcheap::refresh(&self.held, &outside(from, to, busy.clone()));
+            crate::wcheap::refresh(&self.held, free);
         }
         // Final ranges there (`crate::finals`): taken once per generation,
         // never asked about; the rest as below.
-        if crate::finals::touches(from, to) {
-            if let Some(bytes) = self.update_final(&outside(from, to, busy.clone())) {
-                return bytes;
-            }
+        if crate::finals::touches(from, to)
+            && let Some(bytes) = self.update_final(free)
+        {
+            return bytes;
         }
-        if !busy.is_empty() {
-            // Around ranges shaders are writing: the gaps, each as below
-            // (in the world most submissions have such ranges; copying the
-            // gaps whole cost ~1 s per frame).
-            busy.sort_unstable();
-            let mut gaps = Vec::new();
-            let mut at = from;
-            for (a, e) in busy {
-                if a > at {
-                    gaps.push((at, a));
-                }
-                at = at.max(e);
-            }
-            if at < to {
-                gaps.push((at, to));
-            }
-            #[cfg(feature = "diagnostics")]
-            {
-                GAPS[0].fetch_add(1, Ordering::Relaxed);
-                GAPS[1].fetch_add(gaps.len() as u64, Ordering::Relaxed);
-            }
-            return gaps.into_iter().map(|(a, e)| self.update_free(a, e)).sum();
+        if !has_busy {
+            return self.update_free(from, to);
         }
-        self.update_free(from, to)
+        #[cfg(feature = "diagnostics")]
+        {
+            GAPS[0].fetch_add(1, Ordering::Relaxed);
+            GAPS[1].fetch_add(free.len() as u64, Ordering::Relaxed);
+        }
+        free.iter().map(|&(a, e)| self.update_free(a, e)).sum()
     }
 
     /// [`Shadow::update`] of `gaps` (in order, apart; where no shader
@@ -3560,7 +3547,7 @@ impl Shadow {
         let mut any = false;
         let mut bytes = 0;
         // The parts outside final ranges, each with its gap.
-        let mut pieces: Vec<(usize, usize, (usize, usize))> = Vec::new();
+        let mut pieces = smallvec::SmallVec::<[(usize, usize, (usize, usize)); 4]>::new();
         for &(from, to) in gaps {
             let once = |a: usize, b: usize| {
                 #[cfg(feature = "diagnostics")]
@@ -3605,7 +3592,7 @@ impl Shadow {
             while k < pieces.len() && pieces[k].2 == span && pieces[k].0 / PAGE <= (pieces[k - 1].1 - 1) / PAGE + 1 {
                 k += 1;
             }
-            let group: Vec<(usize, usize)> = pieces[i..k].iter().map(|&(a, b, _)| (a, b)).collect();
+            let group: CopyRuns = pieces[i..k].iter().map(|&(a, b, _)| (a, b)).collect();
             i = k;
             let (first, last) = (group[0].0, group[group.len() - 1].1);
             if self.watched.load(Ordering::Relaxed) != NOT_WATCHED {
@@ -3954,36 +3941,47 @@ impl Shadow {
         if self.owned {
             return (0, 0, 0);
         }
-        let ranges = self.cut(ranges);
+        // A single in-bounds view is already sorted and clipped.
+        let cut;
+        let ranges = match ranges {
+            &[(a, b)] if a < b && a >= self.start as usize && b <= (self.start + self.len) as usize => ranges,
+            _ => {
+                cut = self.cut(ranges);
+                cut.as_slice()
+            }
+        };
         let (Some(&(from, _)), Some(&(_, to))) = (ranges.first(), ranges.last()) else {
             return (0, 0, 0);
         };
         let count = ranges.len();
-        let asked: usize = ranges.iter().map(|r| r.1 - r.0).sum();
         let busy = self.busy(from, to);
-        let free = if busy.is_empty() { ranges } else { outside_ranges(&ranges, busy) };
+        let gaps;
+        let (free, skipped) = if busy.is_empty() {
+            (ranges, 0)
+        } else {
+            gaps = outside_ranges(ranges, busy);
+            let asked: usize = ranges.iter().map(|r| r.1 - r.0).sum();
+            let free: usize = gaps.iter().map(|r| r.1 - r.0).sum();
+            (gaps.as_slice(), asked - free)
+        };
         let mut copied = 0;
-        for &(lo, hi) in &free {
+        for &(lo, hi) in free {
             // Final ranges there (`crate::finals`): taken once per
             // generation, then left alone.
             let once = |a: usize, b: usize| {
                 crate::regions::why(a, b, crate::regions::Why::Final);
                 self.copy(a, b)
             };
-            let plain = match crate::finals::refresh(&self.held, lo, hi, crate::finals::Path::BySize, once) {
-                Some((plain, bytes)) => {
-                    copied += bytes;
-                    plain
-                }
-                None => vec![(lo, hi)],
-            };
-            for (a, b) in plain {
+            let plain = |(a, b)| {
                 crate::regions::why(a, b, crate::regions::Why::BySize);
-                copied += self.copy(a, b);
-            }
+                self.copy(a, b)
+            };
+            copied += match crate::finals::refresh(&self.held, lo, hi, crate::finals::Path::BySize, once) {
+                Some((ranges, bytes)) => bytes + ranges.into_iter().map(plain).sum::<usize>(),
+                None => plain((lo, hi)),
+            };
         }
-        let free_bytes: usize = free.iter().map(|r| r.1 - r.0).sum();
-        (count, copied, asked - free_bytes)
+        (count, copied, skipped)
     }
 
     /// `ranges` of title memory cut to the buffer, in order, those that
@@ -4586,10 +4584,12 @@ pub(crate) fn object_written(object: &Arc<crate::bufobj::Object>) -> crate::bufo
     let start = object.start as u64;
     let shadow = {
         let map = buffers();
-        map.range((start, 0)..=(start, usize::MAX))
+        map.range((start, 0)..)
+            .take_while(|(key, _)| key.0 == start)
             .find(|(_, e)| e.object.as_ref().is_some_and(|o| Arc::ptr_eq(o, object)))
-            .and_then(|(_, e)| e.shadow.clone())
+            .and_then(|(_, e)| e.shadow.as_ref())
             .filter(|s| s.uploaded.is_some())
+            .cloned()
     };
     match shadow {
         Some(shadow) => {
@@ -4608,10 +4608,12 @@ pub(crate) fn object_written(object: &Arc<crate::bufobj::Object>) -> crate::bufo
 pub(crate) fn taken_written(start: u64) -> Option<bool> {
     // Its copy made, as at most closes: found with the table left as it is.
     let made = buffers()
-        .range((start, 0)..=(start, usize::MAX))
+        .range((start, 0)..)
+        .take_while(|(key, _)| key.0 == start)
         .map(|(_, e)| e)
         .find(|e| e.taken)
-        .and_then(|e| e.shadow.clone().filter(|s| s.taken));
+        .and_then(|e| e.shadow.as_ref().filter(|s| s.taken))
+        .cloned();
     if let Some(shadow) = made {
         owned_upload(shadow, Upload::Written);
         return Some(true);
@@ -4639,10 +4641,12 @@ pub(crate) fn readback_written(start: u64) -> bool {
     // Already materialized in the common case: avoid taking `BUFFERS.write()`
     // and bumping `OPENED` (matching `taken_written`).
     let made = buffers()
-        .range((start, 0)..=(start, usize::MAX))
+        .range((start, 0)..)
+        .take_while(|(key, _)| key.0 == start)
         .map(|(_, e)| e)
         .find(|e| e.taken)
-        .and_then(|e| e.shadow.clone().filter(|s| s.readback.is_some()));
+        .and_then(|e| e.shadow.as_ref().filter(|s| s.readback.is_some()))
+        .cloned();
     if let Some(shadow) = made {
         owned_upload(shadow, Upload::Readback);
         return true;
@@ -7118,6 +7122,15 @@ mod taken_memory_tests {
     }
 
     #[test]
+    fn joined_reuses_storage_and_preserves_nested_and_touching_ranges() {
+        let ranges = vec![(40, 50), (12, 15), (10, 22), (22, 30), (15, 16), (40, 50)];
+        let ptr = ranges.as_ptr();
+        let merged = super::joined(ranges);
+        assert_eq!(merged, [(10, 30), (40, 50)]);
+        assert_eq!(merged.as_ptr(), ptr);
+    }
+
+    #[test]
     fn outside_ranges_keeps_writes_across_gaps_and_skips_nested_writes() {
         let ranges = [(2, 5), (8, 10), (12, 20), (21, 24), (30, 36)];
         let busy = vec![(31, 33), (8, 9), (3, 14), (20, 21), (15, 17), (16, 19), (23, 30), (0, 2)];
@@ -7282,7 +7295,7 @@ mod wide_pool_tests {
             &[(base_page, 10, 0, 0x0002)],
             None,
         );
-        assert_eq!(p0.runs, vec![(start, start + len)]);
+        assert_eq!(p0.runs.as_slice(), &[(start, start + len)]);
         assert_eq!(copied, vec![10, 10]);
 
         // Sparse dirty 4 KiB bits (1, 2 coalesced -> 8 KiB; 5 -> 4 KiB) with prev_ask <= taken.
@@ -7300,8 +7313,8 @@ mod wide_pool_tests {
             None,
         );
         assert_eq!(
-            p1.runs,
-            vec![
+            p1.runs.as_slice(),
+            &[
                 (start + KERNEL_PAGE, start + 3 * KERNEL_PAGE),
                 (start + 5 * KERNEL_PAGE, start + 6 * KERNEL_PAGE),
             ]
@@ -7322,8 +7335,8 @@ mod wide_pool_tests {
             None,
         );
         assert_eq!(
-            p2.runs,
-            vec![(start + 15 * KERNEL_PAGE, start + 17 * KERNEL_PAGE)]
+            p2.runs.as_slice(),
+            &[(start + 15 * KERNEL_PAGE, start + 17 * KERNEL_PAGE)]
         );
 
         // prev_ask > taken -> conservatively falls back to full 64 KiB page.
@@ -7339,7 +7352,7 @@ mod wide_pool_tests {
             &[(base_page, 40, 35, 1u16 << 1)],
             None,
         );
-        assert_eq!(p3.runs, vec![(start, start + PAGE)]);
+        assert_eq!(p3.runs.as_slice(), &[(start, start + PAGE)]);
 
         // Promoted u16::MAX (e.g. guard/manual write) -> conservatively copies full 64 KiB page.
         let p4 = super::plan_stale_spans(
@@ -7354,7 +7367,7 @@ mod wide_pool_tests {
             &[(base_page, 50, 40, u16::MAX)],
             None,
         );
-        assert_eq!(p4.runs, vec![(start, start + PAGE)]);
+        assert_eq!(p4.runs.as_slice(), &[(start, start + PAGE)]);
 
         // Empty `subs` (guarded view / disabled 4k mode) -> conservatively copies full 64 KiB page.
         let p5 = super::plan_stale_spans(
@@ -7369,7 +7382,7 @@ mod wide_pool_tests {
             &[],
             None,
         );
-        assert_eq!(p5.runs, vec![(start + PAGE, start + 2 * PAGE)]);
+        assert_eq!(p5.runs.as_slice(), &[(start + PAGE, start + 2 * PAGE)]);
     }
 
     #[test]
@@ -7399,8 +7412,8 @@ mod wide_pool_tests {
             ],
         );
         assert_eq!(
-            runs,
-            vec![
+            runs.as_slice(),
+            &[
                 (start + 3 * KERNEL_PAGE, start + 5 * KERNEL_PAGE),
                 (start + 12 * KERNEL_PAGE, start + 13 * KERNEL_PAGE),
                 (start + 17 * KERNEL_PAGE, start + 18 * KERNEL_PAGE),
@@ -7419,8 +7432,8 @@ mod wide_pool_tests {
             &[(base_page, 30, 20, u16::MAX)],
         );
         assert_eq!(
-            fallback,
-            vec![
+            fallback.as_slice(),
+            &[
                 (start + 2 * KERNEL_PAGE, start + 7 * KERNEL_PAGE),
                 (start + 12 * KERNEL_PAGE, start + PAGE),
             ]
@@ -7458,7 +7471,7 @@ mod wide_pool_tests {
             &[],
             Some(&marks),
         );
-        assert_eq!(p1.runs, vec![(start, start + len)]);
+        assert_eq!(p1.runs.as_slice(), &[(start, start + len)]);
         assert_eq!(p1.walked, 64);
         assert_eq!(p1.passed, 0);
 
@@ -7502,7 +7515,7 @@ mod wide_pool_tests {
         );
         assert_eq!(p3.passed, 32);
         assert_eq!(p3.walked, 32);
-        assert_eq!(p3.runs, vec![(dirty_page * PAGE, (dirty_page + 1) * PAGE)]);
+        assert_eq!(p3.runs.as_slice(), &[(dirty_page * PAGE, (dirty_page + 1) * PAGE)]);
     }
 }
 

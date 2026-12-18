@@ -1036,13 +1036,11 @@ impl Lanes {
         // A full worker probe must never transfer one request's wait to a
         // different lane. Serve fronts at the bypass bound first, breaking
         // ties by the same weighted order as ordinary work.
-        let mut waiting = 0;
         let ((can_bypass, _), winner, bytes) = self
             .lanes
             .iter()
             .filter_map(|(&id, l)| {
                 let (seq, req, ..) = l.reads.front()?;
-                waiting += l.reads.len();
                 let order = (l.bypasses < MAX_HOL_BYPASS, key(l, *seq));
                 Some((order, id, staging_bytes(req)))
             })
@@ -1100,7 +1098,9 @@ impl Lanes {
         self.clock[class] += size * COST[class];
         self.lane_now[class] = lane.clock;
         lane.clock += size;
-        let (_, stream_yield) = self.publish_pressure();
+        // No other lane can change under the scheduler lock. The queue
+        // depth before this pop is exactly one above the published depth.
+        let (remaining, stream_yield) = self.publish_pressure();
         Some(Job {
             lane: id,
             seq,
@@ -1109,7 +1109,7 @@ impl Lanes {
             into,
             staging,
             queued: submitted.stamp,
-            boost: ReadBoost::for_read(burst, waiting, class, submitted.at.elapsed(), stream_yield, guard),
+            boost: ReadBoost::for_read(burst, remaining + 1, class, submitted.at.elapsed(), stream_yield, guard),
         })
     }
 
@@ -1133,12 +1133,12 @@ impl Lanes {
     }
 
     /// Moves a queue's enqueued commands to the workers (on the title's
-    /// Submit, or because the queue fills). Returns the reads it added
-    /// (status entries are not reads: [`Lane::flush`] writes them here or
-    /// a finishing read does).
-    fn submit(&mut self, id: u64) -> usize {
+    /// Submit, or because the queue fills). Returns whether any lane has
+    /// reads waiting, including the ones just added. Status entries are
+    /// completed here or by a finishing read.
+    fn submit(&mut self, id: u64) -> bool {
         let Some(class) = self.lanes.get(&id).map(|l| l.class) else {
-            return 0;
+            return self.reads_waiting();
         };
         // A class that had nothing waiting starts from now, not from the
         // credit it left behind.
@@ -1150,12 +1150,11 @@ impl Lanes {
             self.clock[class] = self.clock[class].max(self.now);
         }
         let Some(lane) = self.lanes.get_mut(&id) else {
-            return 0;
+            return self.reads_waiting();
         };
         if lane.reads.is_empty() {
             lane.clock = lane.clock.max(self.lane_now[class]);
         }
-        let before = lane.reads.len();
         let submitted = Submission {
             stamp: Stamp::now(),
             at: Instant::now(),
@@ -1180,10 +1179,10 @@ impl Lanes {
         batch.destinations.clear();
         batch.limit = lane.room();
         drop(batch);
-        let added = lane.reads.len() - before;
         lane.flush();
-        stats::depth(self.publish_pressure().0);
-        added
+        let (waiting, _) = self.publish_pressure();
+        stats::depth(waiting);
+        waiting != 0
     }
 
     /// Whether any lane has a submitted read no worker has started: work a
@@ -1639,8 +1638,7 @@ impl Scheduler {
     /// its own wakes. A backlog keeps the broadcast.
     fn submit_explicit(&self, id: u64) -> bool {
         let mut lanes = self.lock();
-        let added = lanes.submit(id);
-        let wake = submit_wakes(added, lanes.reads_waiting());
+        let wake = lanes.submit(id);
         // Workers recheck the lane predicate under this lock. Release it first
         // so a woken worker can start a read without contending with Submit.
         drop(lanes);
@@ -1649,12 +1647,6 @@ impl Scheduler {
         }
         wake
     }
-}
-
-/// Whether an explicit Submit wakes the workers: it added reads, or reads
-/// still wait (a backlog a worker may now take).
-fn submit_wakes(added_reads: usize, reads_waiting: bool) -> bool {
-    added_reads > 0 || reads_waiting
 }
 
 /// Ends the queue whatever its reference count: what was not started never
@@ -1792,6 +1784,17 @@ fn execute(request: &Request, into: Option<&Destination>) -> Result<Served, HRES
     let source = unpacked_source(request, bc)?;
     if let Some(miss) = miss {
         let entry = miss.serve(request, source)?;
+        if let inflate_cache::Entry::Decoded(bytes) = &entry {
+            // The RAM cache already owns the verified prefix. Give the
+            // disk writer a share only after the destination succeeded.
+            let result = write_decoded(request, into, None, |out| entry.fill(request, out))?;
+            if let Some(store) = wanted
+                && let Some(kept) = stats::timed(Phase::Store, || store.keep_shared(bytes))
+            {
+                store.put(kept);
+            }
+            return Ok(result);
+        }
         return write_decoded(request, into, wanted, |out| entry.fill(request, out));
     }
     write_decoded(request, into, wanted, |out| unpack(request, bc, tables, &source, out))
@@ -3528,11 +3531,21 @@ mod queue_tests {
     }
 
     #[test]
-    fn explicit_submit_wakes_only_for_reads_added_or_waiting() {
-        assert!(!submit_wakes(0, false));
-        assert!(submit_wakes(0, true));
-        assert!(submit_wakes(1, false));
-        assert!(submit_wakes(3, true));
+    fn closed_queue_submit_still_wakes_for_another_lanes_backlog() {
+        let mut lanes = test_lanes(STAGING);
+        lanes.lanes.insert(1, Lane::new(0, 8));
+        let s = test_scheduler(lanes);
+        assert!(!s.submit_explicit(2));
+        s.lock().lanes[&1]
+            .unsubmitted
+            .lock()
+            .unwrap()
+            .push(Command::Read(QueuedRequest::new(test_req(64, 0)), None));
+        assert!(s.submit_explicit(1));
+        assert!(s.submit_explicit(2));
+        let job = s.lock().start().unwrap();
+        assert!(!s.submit_explicit(2));
+        s.lock().finish(&job, Ok(()));
     }
 
     fn test_status_array() -> Array {

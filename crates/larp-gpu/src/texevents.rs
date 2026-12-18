@@ -312,14 +312,14 @@ pub(crate) fn handle_shape(key: &[u32; 14], first: u32) -> Option<Arc<Shape>> {
 /// they meet.
 fn union(mut all: Vec<(u64, u64)>) -> Vec<(u64, u64)> {
     all.sort_unstable();
-    let mut out: Vec<(u64, u64)> = Vec::with_capacity(all.len());
-    for (at, len) in all {
-        match out.last_mut() {
-            Some((a, l)) if *a + *l >= at => *l = (*l).max(at + len - *a),
-            _ => out.push((at, len)),
+    all.dedup_by(|next, prev| {
+        if prev.0 + prev.1 < next.0 {
+            return false;
         }
-    }
-    out
+        prev.1 = prev.1.max(next.0 + next.1 - prev.0);
+        true
+    });
+    all
 }
 
 /// The hash of the runs of `bytes`: of all of them as one when they are a
@@ -3746,7 +3746,7 @@ struct Filled {
 /// was worked out for.
 struct Fed {
     host: std::sync::Weak<crate::resource::HostTexture>,
-    layout: larp_formats::texture::Layout,
+    layout: Arc<larp_formats::texture::Layout>,
     /// By the first level uploaded (0: all).
     footprints: Vec<(u32, Arc<Footprints>)>,
 }
@@ -3756,7 +3756,7 @@ struct Fed {
 /// have written.
 #[derive(Default)]
 struct Open {
-    maps: Vec<u64>,
+    maps: smallvec::SmallVec<[u64; 2]>,
     written: bool,
     /// A lock among them stated a mode that may write (an Unmap with no
     /// mode is taken as a write for a texture the title fills only).
@@ -3990,16 +3990,16 @@ pub(crate) fn object_unmapped(resource: crate::object::This) {
     let Some((memory, desc)) = crate::resource::texture_memory(resource) else { return };
     add(UNMAPS_WRITTEN, 1);
     let address = memory as u64;
-    let upload = |found| feed(address, found, Fill::Unmap, &UNMAP_COUNTS, 0);
     let uploaded = if crate::resource::addressed(resource) {
-        crate::resource::with_textures_at(address, upload)
+        crate::resource::with_textures_at(address, |found| feed(address, found, Fill::Unmap, &UNMAP_COUNTS, 0))
     } else {
-        upload(vec![crate::resource::AtAddress {
+        let t = crate::resource::AtAddress {
             resource,
             placed: false,
             desc,
             host: crate::resource::host_copy_made(resource),
-        }])
+        };
+        feed(address, [t], Fill::Unmap, &UNMAP_COUNTS, 0)
     };
     if uploaded == 0 {
         add(UNMAP_NO_HOST, 1);
@@ -4107,7 +4107,7 @@ fn lock_written(resource: crate::object::This, mode: u8, flagged: bool, wrote: b
         return;
     };
     let t = crate::resource::AtAddress { resource, placed: false, desc, host: Some(host) };
-    feed(address, vec![t], Fill::Unmap, &LOCK_COUNTS, 0);
+    feed(address, [t], Fill::Unmap, &LOCK_COUNTS, 0);
 }
 
 /// The host copy `host` of texture `resource`, whose contents come from the
@@ -4136,7 +4136,7 @@ pub(crate) fn object_made(resource: crate::object::This, host: &Arc<crate::resou
         desc,
         host: Some(host.clone()),
     };
-    feed(memory as u64, vec![t], Fill::Made, &MADE_COUNTS, from);
+    feed(memory as u64, [t], Fill::Made, &MADE_COUNTS, from);
     crate::descriptor::stage::note_published();
 }
 
@@ -4178,7 +4178,13 @@ const LOCK_COUNTS: Counts = Counts { textures: LOCK_TEXTURES, bytes: LOCK_BYTES,
 /// recorded and with no lock of the objects' held: its making fills it from
 /// the statement ([`object_made`]) and notes it made, so the next submission
 /// makes those slots and then sends the fill, both ahead of its lists.
-fn feed(address: u64, found: Vec<crate::resource::AtAddress>, fill: Fill, counts: &Counts, from: u32) -> usize {
+fn feed(
+    address: u64,
+    found: impl IntoIterator<Item = crate::resource::AtAddress>,
+    fill: Fill,
+    counts: &Counts,
+    from: u32,
+) -> usize {
     let mut unmade = Vec::new();
     let uploaded = feed_made(address, found, fill, counts, from, &mut unmade);
     for resource in unmade {
@@ -4194,13 +4200,14 @@ fn feed(address: u64, found: Vec<crate::resource::AtAddress>, fill: Fill, counts
 /// have none.
 fn feed_made(
     address: u64,
-    found: Vec<crate::resource::AtAddress>,
+    found: impl IntoIterator<Item = crate::resource::AtAddress>,
     fill: Fill,
     counts: &Counts,
     from: u32,
     unmade: &mut Vec<crate::object::This>,
 ) -> usize {
-    let mut jobs = Vec::with_capacity(found.len());
+    let mut jobs = smallvec::SmallVec::<[_; 1]>::new();
+    let mut all_runs = Vec::new();
     for t in found {
         let kind = usize::from(!t.placed);
         let Some(host) = t.host else {
@@ -4215,22 +4222,31 @@ fn feed_made(
             continue;
         }
         let key = t.resource as usize;
+        // Get both pieces of immutable metadata while checking the host
+        // identity once. Never clone the mip vector under the global lock.
         let known = with_objects(|o| {
-            o.fed.get(&key).filter(|f| std::ptr::eq(f.host.as_ptr(), Arc::as_ptr(&host))).map(|f| f.layout.clone())
-        });
-        let layout = known.or_else(|| {
-            let layout = crate::resource::texture_layout(&t.desc)?.planes.first()?.layout.clone();
-            if layout.desc.swizzle.xor() {
+            let fed = o.fed.get(&key)?;
+            if !std::ptr::eq(fed.host.as_ptr(), Arc::as_ptr(&host)) {
                 return None;
             }
+            let cached = fed.footprints.iter().find(|(at, _)| *at == from).map(|(_, f)| f.clone());
+            Some((fed.layout.clone(), cached))
+        });
+        let (layout, cached) = if let Some(known) = known {
+            known
+        } else {
+            let Some(plane) = crate::resource::texture_layout(&t.desc)
+                .and_then(|texture| texture.planes.into_iter().next())
+                .filter(|p| !p.layout.desc.swizzle.xor())
+            else {
+                add(counts.left + kind, 1);
+                continue;
+            };
+            let layout = Arc::new(plane.layout);
             with_objects(|o| {
                 o.fed.insert(key, Fed { host: Arc::downgrade(&host), layout: layout.clone(), footprints: Vec::new() })
             });
-            Some(layout)
-        });
-        let Some(layout) = layout else {
-            add(counts.left + kind, 1);
-            continue;
+            (layout, None)
         };
         if from >= layout.desc.mips {
             add(counts.left + kind, 1);
@@ -4242,14 +4258,20 @@ fn feed_made(
             Some(r) => (from, r),
             None => (0, vec![(0, layout.size)]),
         };
-        let cached = with_objects(|o| {
-            o.fed.get(&key).and_then(|f| f.footprints.iter().find(|(at, _)| *at == first).map(|(_, f)| f.clone()))
-        });
+        // Non-title slices fall back to a whole upload (first = 0).
+        let cached = if first == from {
+            cached
+        } else {
+            with_objects(|o| {
+                let fed = o.fed.get(&key).filter(|f| Arc::ptr_eq(&f.layout, &layout))?;
+                fed.footprints.iter().find(|(at, _)| *at == first).map(|(_, f)| f.clone())
+            })
+        };
         let footprints = cached.or_else(|| {
             // SAFETY: a live resource.
             let f = Arc::new(footprints(&unsafe { host.texture.GetDesc() }, first, 0)?);
             with_objects(|o| {
-                if let Some(fed) = o.fed.get_mut(&key) {
+                if let Some(fed) = o.fed.get_mut(&key).filter(|f| Arc::ptr_eq(&f.layout, &layout)) {
                     fed.footprints.push((first, f.clone()));
                 }
             });
@@ -4259,21 +4281,26 @@ fn feed_made(
             add(counts.left + kind, 1);
             continue;
         };
-        jobs.push((t.resource, kind, host, layout, footprints, runs));
+        if all_runs.is_empty() {
+            all_runs = runs;
+        } else {
+            all_runs.extend(runs);
+        }
+        jobs.push((t.resource, kind, host, layout, footprints));
     }
     if jobs.is_empty() {
         stated(address, fill, from);
         return 0;
     }
-    let size = jobs.iter().map(|(_, _, _, layout, _, _)| layout.size as usize).max().unwrap_or(0);
-    let runs = union(jobs.iter().flat_map(|(.., runs)| runs.iter().copied()).collect());
+    let size = jobs.iter().map(|(_, _, _, layout, _)| layout.size as usize).max().unwrap_or(0);
+    let runs = union(all_runs);
     let mut hash = None;
-    let mut fed = Vec::with_capacity(jobs.len());
+    let mut fed = smallvec::SmallVec::<[_; 1]>::with_capacity(jobs.len());
     let ((), _missing) = with_runs(address, size, &runs, Reader::Object, |tiled| {
         if check_on() {
             hash = Some(hash_runs(tiled, &runs));
         }
-        for (resource, kind, host, layout, f, _) in jobs {
+        for (resource, kind, host, layout, f) in jobs {
             // A host copy fed already that misses an event keeps the last
             // one's contents: counted apart.
             let Some((buffer, offset, data)) = upload_then(f.total, |_| true, |_, cut| cut) else {
@@ -6930,6 +6957,15 @@ mod filled_tests {
     use super::shown_from_levels;
     use super::{NEVER_READ, NONE_THERE, Watches, first_complete, make_shape, placed_mip_changed, retry_needed, scan_watches, watch_batch};
     use std::time::Duration;
+
+    #[test]
+    fn texture_run_union_reuses_storage_and_merges_overlapping_slices() {
+        let runs = vec![(100, 8), (4, 3), (0, 8), (8, 5), (98, 4), (4, 1)];
+        let ptr = runs.as_ptr();
+        let merged = super::union(runs);
+        assert_eq!(merged, [(0, 13), (98, 10)]);
+        assert_eq!(merged.as_ptr(), ptr);
+    }
 
     #[test]
     fn filled_reads_share_one_invalidation_at_drain() {

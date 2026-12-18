@@ -303,12 +303,14 @@ fn submit_cut(this: This, lists: &[This], sent: usize) {
         crate::submitahead::push_lists(ahead, began);
         return;
     }
-    let held = lock(&queue(this).held);
+    // A pipelined prefix still owns the queue order guard. Its tail
+    // needs held only when appending the detached parts below.
+    let held = (sent == 0).then(|| lock(&queue(this).held));
     let first = if sent != 0 {
         // The immediate group was already detached, and the suffix
         // starts at the confirmed memory wait. Never rescan or replay it.
         sent
-    } else if held.is_empty() {
+    } else if held.as_ref().is_some_and(|q| q.is_empty()) {
         lists
             .iter()
             .position(|&l| crate::list::cut_list(l))
@@ -331,19 +333,19 @@ fn submit_cut(this: This, lists: &[This], sent: usize) {
             first < lists.len()
         )
     });
-    if sent == 0 && first > 0 && crate::host::late() {
-        send_late(host, &lists[..first], queue(this).kind, held);
-    } else {
-        drop(held);
-    }
-    if sent == 0 && first > 0 && !crate::host::late() {
-        execute_borrowed(host, &lists[..first]);
-        // They have run: their descriptor tables' slots are free again, as
-        // on the path without cuts ([`execute`]). This path replaced that
-        // one without the call, so the lists that run at once kept their
-        // slots until the title's reset and the ring ran out as before
-        // (one run: 3,143 of 15,942 tables refused in one frame).
-        crate::list::tables_done(&lists[..first]);
+    if let Some(held) = held.filter(|_| first > 0) {
+        if crate::host::late() {
+            send_late(host, &lists[..first], queue(this).kind, held);
+        } else {
+            drop(held);
+            execute_borrowed(host, &lists[..first]);
+            // They have run: their descriptor tables' slots are free again, as
+            // on the path without cuts ([`execute`]). This path replaced that
+            // one without the call, so the lists that run at once kept their
+            // slots until the title's reset and the ring ran out as before
+            // (one run: 3,143 of 15,942 tables refused in one frame).
+            crate::list::tables_done(&lists[..first]);
+        }
     }
     // An upscaler dispatch among them is the one the next present's frame
     // generation goes by, whether its list runs now or is held at a wait:
@@ -477,9 +479,8 @@ pub(crate) fn release_held(all: bool, by: Releaser) {
     if WAITING_LEN.load(Ordering::Acquire) == 0 {
         return;
     }
-    if lock(&WAITING).is_empty() {
-        return;
-    }
+    // drain_held takes its snapshot under WAITING after acquiring
+    // RELEASING. A second check here would race the same removals.
     let _zones = crate::submitzones::enter(crate::submitzones::Place::Release);
     // `LARP_OPT_RELEASE_HELD`: passes that do not wait for another.
     if crate::renderopt::release_held() {
@@ -547,7 +548,7 @@ fn drain_held(all: bool) {
     let mut at_value;
     loop {
         at_value = false;
-        let queues = lock(&WAITING).clone();
+        let queues = smallvec::SmallVec::<[usize; 4]>::from_slice(&lock(&WAITING));
         let mut moved = false;
         for q in queues {
             // SAFETY: a live queue: one is freed and taken off the list
@@ -635,7 +636,7 @@ fn drain_held(all: bool) {
                         } else {
                             let _ = after;
                             let ran = {
-                                let runs: Vec<&crate::host::HostList> =
+                                let runs: smallvec::SmallVec<[&crate::host::HostList; 16]> =
                                     order.iter().map(|&i| lists[i].host()).collect();
                                 match crate::host::host() {
                                     Some(host) => {
