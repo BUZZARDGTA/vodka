@@ -3,7 +3,7 @@
 //! A theme may also be a full launcher theme string. The same scale applies to every view.
 
 use larp_overlay::perf::{Cpu, FrameGeneration, FrameWarp, Full, Lows, Pipelines};
-use larp_overlay::settings::{Control, Info, Row, Setting};
+use larp_overlay::settings::{Control, Info, Row, Setting, Status, Tag};
 use larp_overlay::{KeyHint, Limiter, Notice, PerfView, Picture, Pool, SettingsView, Theme, Vram};
 use std::error::Error;
 use std::fs::{self, File};
@@ -127,7 +127,36 @@ fn main() -> Result<(), Box<dyn Error>> {
         let file = format!("f10-{}", name.to_lowercase().replace(' ', "-"));
         save(&file, settings(tab).draw(&theme, scale))?;
     }
+    save("f10-graphics-blocked", blocked_frame_generation().draw(&theme, scale))?;
     Ok(())
+}
+
+/// DLSS frame generation picked in a session that did not load it, with the
+/// longest advice F10 gives.
+fn blocked_frame_generation() -> SettingsView {
+    let mut view = settings(0);
+    let selected = view.rows.iter()
+        .position(|row| matches!(row, Row::Setting(s) if s.label == "Frame generation")).unwrap();
+    view.rows.insert(selected + 1, step("Frame generation type", "DLSS", 1, 4));
+    for (row, value) in [(selected, "4x"), (selected + 1, "DLSS")] {
+        let Row::Setting(setting) = &mut view.rows[row] else { unreachable!() };
+        setting.control = Control::Stepper { value: value.into(), index: 1, count: 4 };
+        setting.changed = true;
+        setting.tag = Some(Tag { text: "Restart required".into(), warn: true });
+    }
+    view.selected = selected + 1;
+    view.info = Info {
+        title: "Frame generation type".into(),
+        notice: Some("DLSS was not loaded when the game started. On RTX 20 and 30, turn on Unlock frame generation \
+                      or DLSS INT8 in the launcher, then restart the game. To use frame generation now, pick FSR.".into()),
+        about: "DLSS works on RTX 40 and 50. On RTX 20 and 30 it needs Unlock frame generation or DLSS INT8 in the \
+                launcher. FSR and XeSS give 2x on NVIDIA and AMD GPUs. XeSS applies after a restart.".into(),
+        facts: [("Applies", "After a restart"), ("Generating now", "Off"), ("Ready now", "FSR"), ("Default", "Auto (FSR)")]
+            .map(|(name, value)| (name.into(), value.into())).into(),
+        reset: true,
+    };
+    view.status = Some(Status { text: "Frame generation is not running.".into(), problem: true });
+    view
 }
 
 fn hint(keys: &[&str], action: &str) -> KeyHint {
@@ -331,6 +360,7 @@ fn settings(tab: usize) -> SettingsView {
     let Row::Setting(first) = &rows[1] else { unreachable!() };
     let info = Info {
         title: first.label.clone(),
+        notice: None,
         about: about.into(),
         facts: vec![("Applies".into(), applies.into()), ("Default".into(), default.into())],
         reset: false,

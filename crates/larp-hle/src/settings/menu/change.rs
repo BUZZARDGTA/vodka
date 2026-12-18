@@ -13,10 +13,9 @@ pub(super) fn default_value(s: &State, opt: &Opt) -> Option<f64> {
     match def.target {
         Target::Upscaler => Some(f64::from(larp_gpu::dlss::default_upscaler())),
         Target::UpscalerScale => Some(f64::from(larp_gpu::dlss::default_scale(crate::console::current()))),
-        Target::FrameGenerator => Some(match larp_gpu::dlssfg::default_generator() {
-            larp_gpu::dlssfg::Generator::Dlss => 1.0,
-            larp_gpu::dlssfg::Generator::Fsr => 2.0,
-        }),
+        Target::FrameGenerator => {
+            Some(s.menu.frame_gen.auto.unwrap_or(larp_gpu::dlssfg::Backend::Dlss).setting())
+        }
         Target::RainFix => {
             let on = std::env::var("LARP_RAIN_FIX").is_ok_and(|v| matches!(v.trim(), "1" | "on" | "true"));
             Some(if on { 1.0 } else { 0.0 })
@@ -188,10 +187,16 @@ pub(super) fn change(s: &mut State, o: usize, to: Pick) {
         return;
     }
     opt.wanted = to;
+    let report = framegen::report(s, def.key);
+    let opt = &mut s.opts[o];
     let label = catalog::words(def.key).label;
     let value = to.map_or_else(|| "Default".into(), |i| catalog::choice(def.key, def.choices[i].text));
     let later = matches!(opt.when(s.live), When::Start(_)) && to != opt.running;
-    let suffix = if later { ", from the next start" } else { "" };
+    let suffix = match &report.tag {
+        Some(tag) => format!(" ({tag})"),
+        None if later => ", from the next start".into(),
+        None => String::new(),
+    };
     s.menu.report(Ok(()), &format!("{label}: {value}{suffix}"));
     let saved = format!("written to {}", s.path.display());
     let when = match opt.when(s.live) {

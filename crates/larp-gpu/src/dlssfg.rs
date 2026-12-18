@@ -93,6 +93,10 @@ use windows::core::Interface;
 use crate::host::{Host, HostList, transition};
 use crate::object::This;
 
+mod live;
+pub use live::{Backend, Blocked, Cap, DlssStack, Live, live};
+use live::Refusal;
+
 /// The most frames generated to one of the title's (a 4x rate).
 const MOST_GENERATED: u32 = 3;
 
@@ -152,7 +156,7 @@ static ASKED_GENERATOR: AtomicU32 = AtomicU32::new(0);
 
 /// [`prepare`]'s findings by generator: the most frames it generates to one
 /// of the title's, or why it is not there.
-static OFFERED: [OnceLock<Result<u32, String>>; 2] = [OnceLock::new(), OnceLock::new()];
+static OFFERED: [OnceLock<Result<u32, Refusal>>; 2] = [OnceLock::new(), OnceLock::new()];
 
 /// The versions of FSR frame generation AMD's runtime offers on the card,
 /// newest first; and the one it runs for the last context made.
@@ -182,8 +186,7 @@ fn offered_by(generator: Generator) -> Result<u32, String> {
     }
     OFFERED[generator.index()]
         .get()
-        .cloned()
-        .unwrap_or_else(|| Err(NO_UPSCALER.to_owned()))
+        .map_or_else(|| Err(NO_UPSCALER.to_owned()), |found| found.clone().map_err(|refusal| refusal.why))
         .map(|most| most_now(generator, most))
 }
 
@@ -193,6 +196,10 @@ fn offered_by(generator: Generator) -> Result<u32, String> {
 /// know. Only ever raised ([`raise_most`]), while an explicit driver step-down
 /// cap (`streamline::stepped_down_max`) acts as a hard ceiling.
 static DLSS_MOST: AtomicU32 = AtomicU32::new(0);
+
+/// [`DLSS_MOST`] was said with frames generated, so it is the card's answer
+/// and not the 1 Streamline can say before it has started.
+static DLSS_MOST_SETTLED: AtomicBool = AtomicBool::new(false);
 
 /// Takes `most`, a count Streamline just said, into `known` only where it
 /// is more: a transient 1 (or 0) on resume or on a first poll never lowers
@@ -466,7 +473,7 @@ pub fn prepare() -> Vec<String> {
                     Generator::Fsr => format!("; versions {}", FSR_VERSIONS.get().map_or(String::new(), |v| v.join(", "))),
                 }
             ),
-            Err(why) => format!("frame generation by {name} not there: {why}"),
+            Err(refusal) => format!("frame generation by {name} not there: {}", refusal.why),
         });
     }
     let ((generator, start), asked) = (wanted(), asked());
@@ -485,12 +492,13 @@ pub fn prepare() -> Vec<String> {
 /// The most frames DLSS generates to one of the title's, or why it is not
 /// there: Streamline with its frame generation, which it loads only on a
 /// card and driver that support it.
-fn available_dlss() -> Result<u32, String> {
+fn available_dlss() -> Result<u32, Refusal> {
     if !crate::streamline::active() {
-        return Err(crate::streamline::status().unwrap_or_else(|| "Streamline is not set up".to_owned()));
+        let why = crate::streamline::status().unwrap_or_else(|| "Streamline is not set up".to_owned());
+        return Err(Refusal { blocked: live::dlss_blocked(), why });
     }
     if CAMERA_SOURCE.get().is_none() {
-        return Err(NO_CAMERA_HOOK.to_owned());
+        return Err(Refusal { blocked: Blocked::GameBuild, why: NO_CAMERA_HOOK.to_owned() });
     }
     // The MFG Unlocker generates up to 4x whatever Streamline reports (#198).
     if crate::streamline::mfg_unlocker_loaded() {
@@ -502,14 +510,20 @@ fn available_dlss() -> Result<u32, String> {
 
 /// The most frames FSR generates to one of the title's, or why it is not
 /// there: AMD's runtime, and a version of its frame generation for the card.
-fn available_fsr() -> Result<u32, String> {
-    crate::ffx::prepare().map_err(|why| format!("AMD's FidelityFX runtime is not there: {why}"))?;
+fn available_fsr() -> Result<u32, Refusal> {
+    crate::ffx::prepare().map_err(|why| Refusal {
+        blocked: Blocked::NotInstalled,
+        why: format!("AMD's FidelityFX runtime is not there: {why}"),
+    })?;
     if CAMERA_SOURCE.get().is_none() {
-        return Err(NO_CAMERA_HOOK.to_owned());
+        return Err(Refusal { blocked: Blocked::GameBuild, why: NO_CAMERA_HOOK.to_owned() });
     }
     let versions: Vec<String> = crate::ffx::versions(crate::ffx::CREATE_FRAMEGENERATION).into_iter().map(|(_, name)| name).collect();
     if versions.is_empty() {
-        return Err("AMD's FidelityFX runtime offers no frame generation on this card".to_owned());
+        return Err(Refusal {
+            blocked: Blocked::Unsupported("FSR frame generation is not supported on this GPU."),
+            why: "AMD's FidelityFX runtime offers no frame generation on this card".to_owned(),
+        });
     }
     let _ = FSR_VERSIONS.set(versions);
     Ok(FSR_MOST)
@@ -2654,6 +2668,9 @@ fn streamline_frame(
         // What the menu offers and a count asked for is held to (monotonic: a
         // transient 1 on resume never downgrades an offered 4x).
         raise_most(&DLSS_MOST, most);
+        if presented >= 2 {
+            DLSS_MOST_SETTLED.store(true, Relaxed);
+        }
         static STATUS: AtomicU32 = AtomicU32::new(0);
         if STATUS.swap(status, Relaxed) != status {
             tracing::warn!(

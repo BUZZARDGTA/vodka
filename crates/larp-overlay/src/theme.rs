@@ -415,6 +415,7 @@ mod tests {
             assert!(theme.on_warn.contrast(theme.warn) >= 4.5, "{name}");
             for surface in [theme.bg, theme.panel, theme.surface, theme.hover] {
                 assert!(theme.muted.contrast(surface) >= 4.5, "{name} on {surface:?}");
+                assert!(theme.warn.contrast(surface) >= 4.5, "{name} warning on {surface:?}");
             }
         }
     }

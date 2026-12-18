@@ -216,6 +216,19 @@ fn startup() -> Startup {
     phase(on(), STARTUP.load(Acquire))
 }
 
+/// Intel's swap chain was asked for in this run and could not be made.
+pub(crate) fn failed() -> bool {
+    startup() == Startup::PlainFallback
+}
+
+/// Intel's two libraries are in the folder a start would load them from.
+pub(crate) fn installed() -> bool {
+    static FOUND: OnceLock<bool> = OnceLock::new();
+    *FOUND.get_or_init(|| {
+        resolve_xess_dir().is_ok_and(|dir| ["libxess_fg.dll", "libxell.dll"].iter().all(|f| dir.join(f).is_file()))
+    })
+}
+
 pub(crate) fn reserves_latency() -> bool {
     matches!(startup(), Startup::Pending | Startup::Active)
 }

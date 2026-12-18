@@ -49,7 +49,21 @@ pub struct Setting {
     /// Differs from its default.
     pub changed: bool,
     /// "Next start", "Environment".
-    pub tag: Option<String>,
+    pub tag: Option<Tag>,
+}
+
+/// A short note beside a setting's label.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Tag {
+    pub text: String,
+    /// The choice does not do what it says, shown in the warning colour.
+    pub warn: bool,
+}
+
+impl From<&str> for Tag {
+    fn from(text: &str) -> Self {
+        Tag { text: text.into(), warn: false }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -66,6 +80,8 @@ pub enum Control {
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct Info {
     pub title: String,
+    /// What to do about a choice that does not work, above the description.
+    pub notice: Option<String>,
     pub about: String,
     /// "Applies" "Now", "Default" "On".
     pub facts: Vec<(String, String)>,

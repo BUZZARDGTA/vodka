@@ -4,6 +4,7 @@
 mod catalog;
 mod change;
 mod controls;
+mod framegen;
 mod input;
 mod mouse;
 pub(crate) mod pointer;
@@ -109,6 +110,8 @@ pub(super) struct Menu {
     limiter_seen: u64,
     sampled: Option<Instant>,
     stats: (Option<f32>, Option<Vram>),
+    /// How each frame generator stands, sampled with `stats`.
+    frame_gen: larp_gpu::dlssfg::Live,
 }
 
 impl Menu {

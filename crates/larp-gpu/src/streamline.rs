@@ -330,7 +330,34 @@ struct Api {
 unsafe impl Send for Api {}
 unsafe impl Sync for Api {}
 
-static API: OnceLock<Result<Api, String>> = OnceLock::new();
+/// What kept Streamline from being set up, for the advice in F10.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Cause {
+    /// Its files are not in the folder.
+    Files,
+    /// `slIsFeatureSupported` refused DLSS-G with this result.
+    Unsupported(i32),
+    Other,
+}
+
+struct Refused {
+    cause: Cause,
+    why: String,
+}
+
+impl From<String> for Refused {
+    fn from(why: String) -> Self {
+        Refused { cause: Cause::Other, why }
+    }
+}
+
+impl From<&str> for Refused {
+    fn from(why: &str) -> Self {
+        why.to_owned().into()
+    }
+}
+
+static API: OnceLock<Result<Api, Refused>> = OnceLock::new();
 
 /// Whether Streamline is set up: the swap chain is its proxy, Reflex goes
 /// through it and DLSS frame generation is there.
@@ -360,9 +387,15 @@ fn api() -> Option<&'static Api> {
 /// is not.
 pub fn status() -> Option<String> {
     match API.get() {
-        Some(Err(why)) => Some(why.clone()),
+        Some(Err(refused)) => Some(refused.why.clone()),
         _ => None,
     }
+}
+
+/// The cause behind [`status`]. `None` while Streamline is set up, or was
+/// not tried in this run.
+pub(crate) fn refused() -> Option<Cause> {
+    API.get()?.as_ref().err().map(|refused| refused.cause)
 }
 
 /// Sets Streamline up for `device`: right after the host device is made,
@@ -375,7 +408,7 @@ pub(crate) fn init(device: &ID3D12Device) {
         Ok(_) => tracing::info!(
             "Streamline: on; DLSS frame generation and Reflex go through it, the swap chain is its proxy"
         ),
-        Err(why) => tracing::info!(
+        Err(Refused { why, .. }) => tracing::info!(
             "Streamline: not set up ({why}); no DLSS frame generation, Reflex is the driver's own, the swap chain \
              the system's"
         ),
@@ -611,12 +644,12 @@ pub(crate) fn support_error(result: i32) -> String {
     format!("{SUPPORT_RESULT}{result} - {advice}")
 }
 
-fn load(device: &ID3D12Device) -> Result<Api, String> {
+fn load(device: &ID3D12Device) -> Result<Api, Refused> {
     use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
     let dir = folder().ok_or("no folder for its files")?;
     let interposer = dir.join("sl.interposer.dll");
     if !interposer.is_file() {
-        return Err(format!("no {}", interposer.display()));
+        return Err(Refused { cause: Cause::Files, why: format!("no {}", interposer.display()) });
     }
     verify_signature(&interposer)?;
     if !crate::host::on_wine() {
@@ -638,7 +671,7 @@ fn load(device: &ID3D12Device) -> Result<Api, String> {
     // SAFETY: a terminated full path to a signed library.
     let module = unsafe { LoadLibraryW(path.as_ptr()) };
     if module.is_null() {
-        return Err(format!("{} would not load", interposer.display()));
+        return Err(format!("{} would not load", interposer.display()).into());
     }
     let export = |name: &CStr| {
         // SAFETY: a loaded module and a terminated name.
@@ -705,11 +738,11 @@ fn load(device: &ID3D12Device) -> Result<Api, String> {
     // pointers for the run).
     let result = unsafe { sl_init(&preferences, SDK_VERSION) };
     if result != 0 {
-        return Err(format!("slInit: result {result} (sl_result.h)"));
+        return Err(format!("slInit: result {result} (sl_result.h)").into());
     }
     // From here Streamline is initialised: all of it is there, or it is
     // shut down again and the run goes on without it.
-    let set_up = || -> Result<Api, String> {
+    let set_up = || -> Result<Api, Refused> {
         // Frame generation on this card, system and driver, before anything
         // is made for it: the card the host device is on.
         // SAFETY: the host device.
@@ -723,12 +756,12 @@ fn load(device: &ID3D12Device) -> Result<Api, String> {
         // SAFETY: an adapter description of the SDK's layout, alive for the call.
         let result = unsafe { supported(FEATURE_DLSS_G, &adapter) };
         if result != 0 {
-            return Err(support_error(result));
+            return Err(Refused { cause: Cause::Unsupported(result), why: support_error(result) });
         }
         // SAFETY: the host device, which lives as long as the process.
         let result = unsafe { set_device(device.as_raw()) };
         if result != 0 {
-            return Err(format!("slSetD3DDevice: result {result}"));
+            return Err(format!("slSetD3DDevice: result {result}").into());
         }
         let function = |feature: u32, name: &CStr| {
             let mut f = std::ptr::null_mut();

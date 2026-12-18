@@ -35,6 +35,7 @@ fn page() -> SettingsView {
         scroll: 0.0,
         info: Info {
             title: "Neural Rendering resolution".into(),
+            notice: None,
             about: "A long description of how the picture changes. ".repeat(12),
             facts: vec![("Applies".into(), "Next start".into()), ("Default".into(), "On".into())],
             reset: true,
@@ -110,6 +111,40 @@ fn long_values_leave_room_for_the_label_tag_and_dot() {
         s.control = Control::Slider { value: "400 nits".into(), fraction: 0.0 };
     }
     assert_eq!(control(&view, 3), track);
+}
+
+#[test]
+fn a_notice_stays_whole_and_never_pushes_the_facts_or_reset_out() {
+    let mut view = page();
+    let notice = "DLSS was not loaded when the game started. On RTX 20 and 30, turn on Unlock frame generation or DLSS \
+                  INT8 in the launcher, then restart the game. To use frame generation now, pick FSR.";
+    view.info.title = "Frame generation type".into();
+    view.info.notice = Some(notice.into());
+    view.info.facts = ["Applies", "Generating now", "Ready now", "Default"].map(|f| (f.into(), "FSR".into())).into();
+    for (about, shown) in [("Short.".to_owned(), true), ("A long description. ".repeat(12), false)] {
+        view.info.about = about;
+        let card = InfoCard::new(&view);
+        assert_eq!(card.notice.join(" "), notice);
+        assert_eq!(!card.about.is_empty(), shown);
+        assert_eq!(card.fact_count, 4);
+        let notice_end = card.notice_y + card.notice.len() as f32 * NOTE_HEIGHT;
+        assert!(card.about_y >= notice_end && card.facts_y > card.about_y);
+        assert!(card.rect.bottom() < FOOT.y && card.rect.contains(card.reset.unwrap().center()));
+        assert_eq!(view.target(card.reset.unwrap().center()), Some(Target::Reset));
+    }
+    // A warning tag uses the warning colour, and only then.
+    let theme = Theme::EMBER;
+    view.info = Info::default();
+    let inked = |view: &SettingsView| {
+        let p = view.draw(&theme, 1.0);
+        p.pixels.contains(&theme.warn.0)
+    };
+    for warn in [false, true] {
+        if let Row::Setting(s) = &mut view.rows[1] {
+            s.tag = Some(Tag { text: "Restart required".into(), warn });
+        }
+        assert_eq!(inked(&view), warn);
+    }
 }
 
 #[test]

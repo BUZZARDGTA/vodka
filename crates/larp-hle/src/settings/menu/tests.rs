@@ -535,7 +535,7 @@ fn pad_settings_and_f7_still_work_without_mouse_and_keyboard() {
     let v = s.menu.shown.as_ref().unwrap();
     let Row::Setting(row) = &v.rows[v.selected] else { panic!() };
     assert_eq!(row.control, Control::Fixed("PlayStation".into()));
-    assert_eq!(row.tag.as_deref(), Some("Environment"));
+    assert_eq!(row.tag, Some("Environment".into()));
     assert!(!v.info.reset && v.info.about.contains("LARP_PROMPTS"));
     for action in [Action::Step(-1), Action::Reset] {
         assert!(!act(&mut s, action, Instant::now()));
@@ -590,7 +590,7 @@ fn dependent_rows_follow_the_preview_and_environment_pins_block_edits() {
     s.opts.iter_mut().find(|o| o.def.key == "hdr").unwrap().env = Some(("on".into(), 1.0));
     let v = view::build(&mut s);
     let Row::Setting(row) = &v.rows[v.selected] else { panic!() };
-    assert_eq!(row.tag.as_deref(), Some("Environment"));
+    assert_eq!(row.tag, Some("Environment".into()));
     assert_eq!(row.control, Control::Fixed("On".into()));
     assert!(!v.info.reset && v.info.about.contains("LARP_HDR"));
     for key in [CONFIRM, LEFT, RESET] {
@@ -918,4 +918,114 @@ fn dragging_menu_size_keeps_the_row_captured_through_redraw_and_release() {
     assert!(s.menu.drag.is_none() && s.menu.pending.is_none());
     assert_eq!(std::fs::read_to_string(&s.path).unwrap(), text.replace("default", "75%"));
     std::fs::remove_file(s.path).unwrap();
+}
+
+/// The reported RTX 3070 session: frame generation off at launch, DLSS not
+/// loaded, then DLSS and 2x to 4x picked while the game runs.
+#[test]
+fn f10_never_shows_unloaded_dlss_frame_generation_as_active() {
+    use larp_gpu::dlssfg::{Blocked, Cap, Live};
+    if !isolated(&[]) { return }
+    let mut s = menu_with_options();
+    s.path = std::env::temp_dir().join(format!("larp-frame-gen-{}.ini", std::process::id()));
+    std::fs::write(&s.path, "[picture]\nframe_generation = default\nframe_generator = default\n").unwrap();
+    let two = Cap { most: 2, known: true };
+    s.menu.frame_gen = Live {
+        generators: [Err(Blocked::NeedsUnlock), Ok(two), Err(Blocked::Startup)],
+        auto: Some(larp_gpu::dlssfg::Backend::Fsr),
+        upscaling: true,
+        ..Live::default()
+    };
+    let now = Instant::now();
+    let (rate, kind) = (Item::Option("frame_generation"), Item::Option("frame_generator"));
+    let shown = |s: &State| {
+        let v = s.menu.shown.as_ref().unwrap();
+        let Row::Setting(row) = &v.rows[v.selected] else { panic!() };
+        let value = match &row.control {
+            Control::Stepper { value, .. } => value.clone(),
+            other => panic!("{other:?}"),
+        };
+        let fact = |name: &str| v.info.facts.iter().find(|(k, _)| k == name).unwrap().1.clone();
+        (value, row.tag.clone(), v.info.notice.clone(), fact("Applies"), fact("Ready now"), v.status.clone())
+    };
+
+    select(&mut s, Tab::Graphics, rate);
+    let (value, tag, notice, applies, ready, _) = shown(&s);
+    assert_eq!((value.as_str(), tag, notice, applies.as_str(), ready.as_str()), ("Off", None, None, "Now", "FSR"));
+
+    // Auto works at once, through the generator that is there.
+    assert!(act(&mut s, Action::Step(1), now));
+    assert!(act(&mut s, Action::Release, now));
+    select(&mut s, Tab::Graphics, kind);
+    let (value, tag, notice, applies, ..) = shown(&s);
+    assert_eq!((value.as_str(), tag, notice, applies.as_str()), ("Auto (FSR)", None, None, "Now"));
+
+    // DLSS warns as soon as it shows, before and after it is saved.
+    assert!(act(&mut s, Action::Step(-1), now));
+    for saved in [false, true] {
+        if saved {
+            assert!(act(&mut s, Action::Release, now));
+            let said = s.menu.status.take().unwrap();
+            assert!(said.text.contains("DLSS") && said.text.contains("Restart required"), "{}", said.text);
+        }
+        for (item, name) in [(kind, "DLSS"), (rate, "2x")] {
+            if !saved && item == rate { continue }
+            select(&mut s, Tab::Graphics, item);
+            let (value, tag, notice, applies, _, status) = shown(&s);
+            assert_eq!(value, name);
+            let tag = tag.unwrap();
+            assert_eq!((tag.text.as_str(), tag.warn), ("Restart required", true));
+            assert_eq!(applies, "After a restart");
+            let notice = notice.unwrap();
+            assert!(notice.contains("Unlock frame generation") && notice.contains("pick FSR"), "{notice}");
+            assert!(status.unwrap().problem);
+        }
+    }
+
+    // FSR brings it back at once. Above its rate, the row says what runs.
+    select(&mut s, Tab::Graphics, kind);
+    assert!(act(&mut s, Action::Step(1), now));
+    assert!(act(&mut s, Action::Release, now));
+    select(&mut s, Tab::Graphics, rate);
+    assert_eq!(shown(&s).1, None);
+    assert!(act(&mut s, Action::Fraction(1.0), now));
+    assert!(act(&mut s, Action::Release, now));
+    s.menu.frame_gen.running = Some((larp_gpu::dlssfg::Backend::Fsr, 2));
+    select(&mut s, Tab::Graphics, rate);
+    let (value, tag, notice, applies, ..) = shown(&s);
+    assert_eq!((value.as_str(), tag.unwrap().text.as_str(), applies.as_str()), ("4x", "2x maximum", "Now"));
+    assert_eq!(notice.unwrap(), "Active at 2x. FSR supports up to 2x.");
+    let saved = std::fs::read_to_string(&s.path).unwrap();
+    assert!(saved.contains("frame_generation = 4x") && saved.contains("frame_generator = fsr"), "{saved}");
+
+    // Back on Auto, with the unlocker loaded at launch, 4x just works.
+    select(&mut s, Tab::Graphics, kind);
+    assert!(act(&mut s, Action::Reset, now));
+    s.menu.frame_gen.generators[0] = Ok(Cap { most: 4, known: true });
+    s.menu.frame_gen.auto = Some(larp_gpu::dlssfg::Backend::Dlss);
+    for (item, name) in [(kind, "Auto (DLSS)"), (rate, "4x")] {
+        select(&mut s, Tab::Graphics, item);
+        let (value, tag, notice, applies, ready, _) = shown(&s);
+        assert_eq!((value.as_str(), tag, notice, applies.as_str(), ready.as_str()), (name, None, None, "Now", "DLSS, FSR"));
+    }
+    std::fs::remove_file(s.path).unwrap();
+}
+
+/// An environment pin hides "Applies", but not that nothing runs.
+#[test]
+fn a_pinned_generator_still_warns_when_it_is_not_loaded() {
+    use larp_gpu::dlssfg::{Blocked, Live};
+    if !isolated(&[("LARP_FRAME_GENERATOR", "dlss"), ("LARP_FRAME_GENERATION", "2x")]) { return }
+    let mut s = open_menu();
+    s.opts = crate::settings::options(&s.path, &s.file);
+    s.menu.frame_gen = Live { upscaling: true, ..Live::default() };
+    s.menu.frame_gen.generators[0] = Err(Blocked::NotInstalled);
+    for (key, label) in [("frame_generator", "DLSS"), ("frame_generation", "2x")] {
+        select(&mut s, Tab::Graphics, Item::Option(key));
+        let v = s.menu.shown.as_ref().unwrap();
+        let Row::Setting(row) = &v.rows[v.selected] else { panic!() };
+        assert_eq!(row.control, Control::Fixed(label.into()));
+        assert_eq!(row.tag.as_ref().unwrap().text, "Not installed");
+        assert!(v.info.notice.as_ref().unwrap().contains("not installed"));
+    }
 }

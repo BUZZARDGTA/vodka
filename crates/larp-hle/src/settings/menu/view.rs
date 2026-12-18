@@ -4,7 +4,7 @@ use super::*;
 use catalog::Kind;
 use change::{Steps, default_value, effective};
 use larp_game::settings::{Target as OptionTarget, When};
-use larp_overlay::{KeyHint, settings::{Control, Info, Row, Setting}};
+use larp_overlay::{KeyHint, settings::{Control, Info, Row, Setting, Tag}};
 
 pub(super) fn refresh(s: &mut State, now: Instant, mut dirty: bool) {
     let generation = overlay::advisor::generation();
@@ -12,6 +12,9 @@ pub(super) fn refresh(s: &mut State, now: Instant, mut dirty: bool) {
         let stats = overlay::settings_stats();
         dirty |= stats != s.menu.stats;
         s.menu.stats = stats;
+        let frame_gen = larp_gpu::dlssfg::live();
+        dirty |= frame_gen != s.menu.frame_gen;
+        s.menu.frame_gen = frame_gen;
         s.menu.sampled = Some(now);
     }
     if !dirty && generation == s.menu.limiter_seen {
@@ -108,6 +111,10 @@ fn value(opt: &Opt, number: Option<f64>) -> String {
     opt.number(v).replace('x', "×")
 }
 
+fn shown_value(s: &State, opt: &Opt, number: Option<f64>) -> String {
+    if framegen::is_auto(s, opt) { framegen::auto_label(&s.menu.frame_gen) } else { value(opt, number) }
+}
+
 fn setting(s: &State, item: Item) -> Setting {
     let pending = s.menu.shown_index(item);
     match item {
@@ -119,7 +126,7 @@ fn setting(s: &State, item: Item) -> Setting {
                 let (w, h) = output();
                 Control::Fixed(if w == 0 { value(opt, current) } else { format!("{w}×{h}") })
             } else if opt.env.is_some() {
-                Control::Fixed(value(opt, current))
+                Control::Fixed(shown_value(s, opt, current))
             } else {
                 let steps = Steps::option(s, opt);
                 let index = steps.at.unwrap_or_default();
@@ -131,11 +138,13 @@ fn setting(s: &State, item: Item) -> Setting {
                         value: value(opt, current),
                         fraction: index as f32 / count.saturating_sub(1).max(1) as f32,
                     },
-                    Kind::Stepper => Control::Stepper { value: value(opt, current), index, count },
+                    Kind::Stepper => Control::Stepper { value: shown_value(s, opt, current), index, count },
                 }
             };
             let saved = pending.or(opt.wanted);
-            let tag = if opt.env.is_some() && !def.at_launch() {
+            let tag = if let Some(text) = framegen::report(s, key).tag {
+                Some(Tag { text, warn: true })
+            } else if opt.env.is_some() && !def.at_launch() {
                 Some("Environment".into())
             } else if matches!(opt.when(s.live), When::Start(_)) && saved != opt.running {
                 Some("Next start".into())
@@ -178,6 +187,11 @@ fn fixed_info(title: &str, about: &str, var: &str) -> Info {
 }
 
 fn info(s: &State, item: Item) -> Info {
+    let report = match item {
+        Item::Option(key) => framegen::report(s, key),
+        Item::Control(_) => Default::default(),
+    };
+    let mut facts = Vec::new();
     let (title, about, applies, default, reset) = match item {
         Item::Option(key) => {
             let opt = option(s, key).unwrap();
@@ -186,15 +200,22 @@ fn info(s: &State, item: Item) -> Info {
                 return Info { title: words.label.into(), about: words.about.into(), ..Info::default() };
             }
             if opt.env.is_some() && let Some(var) = opt.def.env {
-                return fixed_info(words.label, words.about, var);
+                let facts = framegen::facts(s, key);
+                return Info { notice: report.notice, facts, ..fixed_info(words.label, words.about, var) };
             }
             let applies = match opt.when(s.live) {
                 When::Now => "Now",
                 When::Reset => "Now, the picture resets once",
                 When::Start(_) => "Next start",
             };
+            facts = framegen::facts(s, key);
+            let default = if key == framegen::GENERATOR {
+                framegen::auto_label(&s.menu.frame_gen)
+            } else {
+                value(opt, default_value(s, opt))
+            };
             let reset = s.menu.shown_index(item).or(opt.wanted).is_some();
-            (words.label, words.about.to_owned(), applies, value(opt, default_value(s, opt)), reset)
+            (words.label, words.about.to_owned(), report.applies.unwrap_or(applies), default, reset)
         }
         Item::Control(id) => {
             let (label, about) = controls::words(id);
@@ -209,12 +230,9 @@ fn info(s: &State, item: Item) -> Info {
             (label, about.into(), applies, controls::default_text(id), reset)
         }
     };
-    Info {
-        title: title.into(),
-        about,
-        facts: vec![("Applies".into(), applies.into()), ("Default".into(), default)],
-        reset,
-    }
+    facts.insert(0, ("Applies".into(), applies.into()));
+    facts.push(("Default".into(), default));
+    Info { title: title.into(), notice: report.notice, about, facts, reset }
 }
 
 fn status(s: &State, item: Item) -> Option<Status> {
@@ -228,6 +246,9 @@ fn status(s: &State, item: Item) -> Option<Status> {
                     text: "This game build cannot apply this setting.".into(),
                     problem: true,
                 });
+            }
+            if framegen::report(s, key).blocked && s.menu.frame_gen.running.is_none() {
+                return Some(Status { text: "Frame generation is not running.".into(), problem: true });
             }
             if matches!(opt.when(s.live), When::Start(_)) && opt.running != opt.wanted {
                 let running = opt.running.map(|i| opt.def.choices[i].value).or_else(|| default_value(s, opt));

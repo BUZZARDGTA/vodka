@@ -131,8 +131,9 @@ fn row(c: &mut Canvas, t: &Theme, view: &SettingsView, i: usize, rect: Rect, set
     let label = label(setting, control);
     text(c, LABEL_X, y, &label.text, LABEL, t.fg);
     if let (Some(tag), Some(bounds)) = (&setting.tag, label.tag) {
-        c.outline(bounds, 5.0, 1.0, t.line_strong);
-        centred(c, bounds.inset(4.0), tag, TAG, t.muted);
+        let (line, ink) = if tag.warn { (t.warn, t.warn) } else { (t.line_strong, t.muted) };
+        c.outline(bounds, 5.0, 1.0, line);
+        centred(c, bounds.inset(4.0), &tag.text, TAG, ink);
     }
     if let Some(dot) = label.dot {
         c.circle(dot, DOT_RADIUS, t.accent);
@@ -205,6 +206,11 @@ fn info(c: &mut Canvas, t: &Theme, view: &SettingsView) {
     for title in &layout.title {
         text(c, x, y, title, TITLE, t.fg);
         y += TITLE_HEIGHT;
+    }
+    y = layout.notice_y + NOTE_HEIGHT / 2.0;
+    for line in &layout.notice {
+        text(c, x, y, line, BODY, t.warn);
+        y += NOTE_HEIGHT;
     }
     y = layout.about_y + NOTE_HEIGHT / 2.0;
     for line in &layout.about {

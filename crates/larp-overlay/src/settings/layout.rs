@@ -175,7 +175,7 @@ pub(super) struct Label {
 pub(super) fn label(setting: &Setting, control: Rect) -> Label {
     const TAG_GAP: f32 = 10.0;
     const DOT_GAP: f32 = 9.0;
-    let tag_width = setting.tag.as_ref().map(|s| (measure(s, TAG) + 14.0).min(150.0));
+    let tag_width = setting.tag.as_ref().map(|s| (measure(&s.text, TAG) + 14.0).min(150.0));
     let extra = tag_width.map_or(0.0, |w| w + TAG_GAP)
         + if setting.changed { DOT_GAP + 2.0 * DOT_RADIUS } else { 0.0 };
     let text = fit(&setting.label, LABEL, control.x - LABEL_X - 16.0 - extra);
@@ -246,8 +246,10 @@ pub(super) const FACT_HEIGHT: f32 = 23.0;
 pub(super) struct InfoCard {
     pub rect: Rect,
     pub title: Vec<String>,
+    pub notice: Vec<String>,
     pub about: Vec<String>,
     pub title_y: f32,
+    pub notice_y: f32,
     pub about_y: f32,
     pub facts_y: f32,
     pub fact_count: usize,
@@ -258,23 +260,33 @@ impl InfoCard {
     pub fn new(view: &SettingsView) -> Self {
         const BOTTOM: f32 = 15.0;
         const BEFORE_FACTS: f32 = 11.0;
+        const AFTER_NOTICE: f32 = 8.0;
         const FACT_MARGINS: f32 = BEFORE_FACTS + 12.0 - (FACT_HEIGHT - NOTE_HEIGHT);
-        let Info { title, about, facts, reset } = &view.info;
+        let Info { title, notice, about, facts, reset } = &view.info;
         let y = if view.vram.is_some() { VRAM.bottom() + 10.0 } else { VRAM.y };
         let title = wrap(title, TITLE, INNER, 2);
         let title_y = y + 14.0;
-        let about_y = title_y + title.len() as f32 * TITLE_HEIGHT + 5.0;
+        let notice_y = title_y + title.len() as f32 * TITLE_HEIGHT + 5.0;
         let reset_height = if *reset { BUTTON_HEIGHT } else { 0.0 };
-        let available = FOOT.y - 16.0 - BOTTOM - reset_height - about_y;
+        let available = FOOT.y - 16.0 - BOTTOM - reset_height - notice_y;
         // Reserve space for the facts and reset before wrapping the description.
         let fact_count = facts.len().min(((available - FACT_MARGINS - NOTE_HEIGHT) / FACT_HEIGHT) as usize);
         let facts_height = if fact_count > 0 { FACT_MARGINS + fact_count as f32 * FACT_HEIGHT } else { 0.0 };
         let lines = ((available - facts_height) / NOTE_HEIGHT) as usize;
-        let about = wrap(about, BODY, INNER, lines.min(8));
+        let notice = wrap(notice.as_deref().unwrap_or_default(), BODY, INNER, lines);
+        let (about_y, about) = if notice.is_empty() {
+            (notice_y, wrap(about, BODY, INNER, lines.min(8)))
+        } else {
+            // The notice matters more. Keep the description only where all of it fits.
+            let end = notice_y + notice.len() as f32 * NOTE_HEIGHT;
+            let lines = ((available - facts_height - (end - notice_y) - AFTER_NOTICE) / NOTE_HEIGHT).max(0.0) as usize;
+            let whole = wrap(about, BODY, INNER, lines + 1);
+            if whole.is_empty() || whole.len() > lines { (end, Vec::new()) } else { (end + AFTER_NOTICE, whole) }
+        };
         let end = about_y + about.len() as f32 * NOTE_HEIGHT;
         let facts_y = end + BEFORE_FACTS;
         let reset = reset.then(|| Rect::new(SIDE + INSET, end + facts_height, button_width(RESET), BUTTON_HEIGHT));
         let rect = Rect::new(SIDE, y, CARD_WIDTH, end + facts_height + reset_height + BOTTOM - y);
-        Self { rect, title, about, title_y, about_y, facts_y, fact_count, reset }
+        Self { rect, title, notice, about, title_y, notice_y, about_y, facts_y, fact_count, reset }
     }
 }

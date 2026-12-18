@@ -419,6 +419,17 @@ pub(crate) fn policy() -> &'static HostPolicy {
     HOST.get().unwrap_or_else(|| &UNSELECTED)
 }
 
+/// For wording only: the host device is on an NVIDIA GPU.
+pub(crate) fn nvidia() -> bool {
+    policy().vendor == Vendor::Nvidia
+}
+
+/// For wording only: the host device is on an RTX 50 GPU, which has every
+/// DLSS frame generation rate natively.
+pub(crate) fn blackwell_gpu() -> bool {
+    policy().family == GpuFamily::NvidiaBlackwell
+}
+
 /// Before any worker, heap probe or cache key (vodka-rdna 830c64b, 48f5910).
 pub(crate) fn init(
     vendor_id: u32,
