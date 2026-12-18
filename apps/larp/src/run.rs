@@ -295,8 +295,6 @@ pub fn run(
     bvh_builder(&image, &hash)?;
     crate::hooks::constant_uploads(&hash, image.base());
     crate::hooks::fence_wait(&hash, image.base());
-    // SAFETY: the image matches this hash and no title thread is running yet.
-    unsafe { larp_hle::job_events::install(&hash, image.base()) };
     crate::hooks::spatial_audio_init(&hash, image.base());
     // SAFETY: the image matches the original hash and the title has not started.
     unsafe { crate::hooks::audio_mix_unlock(&hash, image.base()) };

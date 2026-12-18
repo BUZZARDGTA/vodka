@@ -13,7 +13,6 @@
 
 pub mod firstperson;
 mod host;
-pub mod job_events;
 pub mod modules;
 pub mod mouselook;
 pub mod native_actions;
