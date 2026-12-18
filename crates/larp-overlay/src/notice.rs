@@ -5,7 +5,7 @@ use crate::canvas::{Canvas, Picture, SLANT};
 use crate::geometry::{Point, Rect, Size};
 use crate::text::{self, Face, TextStyle};
 use crate::theme::Theme;
-use crate::{KeyHint, Limiter, widgets};
+use crate::{KeyHint, Limiter, count, widgets};
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Notice {
@@ -172,16 +172,6 @@ fn limiter(limit: &Limiter, most: f32) -> Layout<'_> {
     }
     layout.size = Size::new((x + 16.0).min(most), 38.0);
     layout
-}
-
-fn count(value: u64) -> String {
-    let mut digits = value.to_string();
-    let mut end = digits.len();
-    while end > 3 {
-        end -= 3;
-        digits.insert(end, ',');
-    }
-    digits
 }
 
 fn progress(headline: &str, detail: Option<&str>, done: Option<(u64, u64)>, warning: Option<&str>) -> Layout<'static> {

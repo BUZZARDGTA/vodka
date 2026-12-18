@@ -551,7 +551,7 @@ impl Diagnosis {
             }
             Self::CompilingShaders { left } => (
                 "Preparing shaders".into(),
-                Some(format!("{left} left")),
+                Some(format!("{} left", larp_overlay::count(left))),
                 "Stutters should ease when this finishes",
             ),
             Self::FrameCap { cap } => {
@@ -797,7 +797,7 @@ impl Cause {
                 "The game may stutter or crash. Close background apps.".into(),
             ),
             Self::Shaders { left } => (
-                format!("Preparing shaders, {left} left"),
+                format!("Preparing shaders, {} left", larp_overlay::count(left)),
                 "The game may stutter or show objects late until the shaders are ready.".into(),
             ),
         };
@@ -950,7 +950,9 @@ fn tick(now: Instant, fps: Option<f32>) {
     let mut state = STATE.lock().unwrap_or_else(|e| e.into_inner());
     let previous = state.alerts.shown;
     state.alerts.step_sample(now, &sample, mode);
-    let banner = state.alerts.banner(mode, &diagnosis);
+    // The bar would repeat the progress card right above it.
+    let told = matches!(diagnosis, Diagnosis::CompilingShaders { .. }) && super::top_shown();
+    let banner = state.alerts.banner(mode, &diagnosis).filter(|b| !(told && matches!(b, Notice::Limiter(_))));
     if banner == state.drawn {
         return;
     }

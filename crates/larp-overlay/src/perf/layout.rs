@@ -1,6 +1,6 @@
 use super::{Cpu, FrameGeneration, FrameWarp, Full, Lows, PerfView, Pipelines, Vram};
 use crate::text::{self, Face, TextStyle};
-use crate::{Rect, Size};
+use crate::{Rect, Size, count};
 
 pub(super) const PAD: f32 = 16.0;
 pub(super) const ROW: f32 = 19.0;
@@ -189,14 +189,4 @@ pub(super) fn gb(bytes: u64) -> f64 {
 
 fn percent(value: f32) -> String {
     format!("{:.0}%", value.clamp(0.0, 100.0))
-}
-
-fn count(n: u64) -> String {
-    let mut value = n.to_string();
-    let mut end = value.len();
-    while end > 3 {
-        end -= 3;
-        value.insert(end, ',');
-    }
-    value
 }

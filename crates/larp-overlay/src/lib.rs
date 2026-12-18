@@ -26,6 +26,17 @@ pub use perf::PerfView;
 pub use settings::SettingsView;
 pub use theme::{Rgb, Theme};
 
+/// A number with its thousands separated: "3,798".
+pub fn count(value: u64) -> String {
+    let mut digits = value.to_string();
+    let mut end = digits.len();
+    while end > 3 {
+        end -= 3;
+        digits.insert(end, ',');
+    }
+    digits
+}
+
 /// What holds the frame rate back, in words, and what helps.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Limiter {

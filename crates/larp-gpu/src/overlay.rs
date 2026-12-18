@@ -13,7 +13,7 @@ mod places;
 pub use perf::settings_stats;
 pub use places::{hide, settings_point, settings_point_is_current, show_settings};
 pub(crate) use copy::record;
-pub(crate) use places::{hide_alert, hide_corner, hide_top, menu_shown, show_notice, show_perf, show_progress, shown};
+pub(crate) use places::{hide_alert, hide_corner, hide_top, menu_shown, show_notice, show_perf, show_progress, shown, top_shown};
 
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU32, Ordering};

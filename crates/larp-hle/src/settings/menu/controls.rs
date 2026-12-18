@@ -298,7 +298,7 @@ pub(super) fn waits_for_start(id: Id, shown: Option<usize>) -> bool {
 }
 
 pub(super) fn active() -> Result<(), &'static str> {
-    mnk::enabled().then_some(()).ok_or("Mouse and keyboard controls are off or bindings.ini could not be loaded.")
+    mnk::enabled().then_some(()).ok_or("Keyboard and mouse controls are off.")
 }
 
 fn save(id: Id, edit: impl FnOnce() -> Save) -> Result<(), String> {

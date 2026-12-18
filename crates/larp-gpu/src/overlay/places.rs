@@ -290,6 +290,11 @@ pub(crate) fn hide_alert() {
     Place::Alert.hide();
 }
 
+/// The progress card is at the top of the picture.
+pub(crate) fn top_shown() -> bool {
+    SHOWN.load(Ordering::Acquire) & (1 << Place::Top as u32) != 0
+}
+
 pub(crate) fn menu_shown() -> bool {
     SHOWN.load(Ordering::Acquire) & (1 << Place::Middle as u32) != 0
 }
