@@ -12,7 +12,7 @@ disagree between the launcher manifests and CHANGELOG.md.
 Cargo output directory. Defaults to CARGO_TARGET_DIR, then the checkout's target directory.
 The launcher is built into <TargetDir>\launcher.
 .PARAMETER PgoProfdata
-Merged LLVM profile for vodka.exe only. Use a profile compatible with the runtime toolchain.
+Merged LLVM profile for vodka.exe only. The runtime toolchain needs llvm-tools to verify it.
 .PARAMETER Toolchain
 Optional rustup toolchain for vodka.exe only (for example, stable).
 .PARAMETER SkipBuild
@@ -69,12 +69,72 @@ if ($SkipBuild -and ($PSBoundParameters.ContainsKey('Toolchain') -or $PSBoundPar
 if ($PSBoundParameters.ContainsKey('Toolchain') -and $Toolchain -cnotmatch '\A[A-Za-z0-9._-]+\z') {
     throw 'Invalid -Toolchain. Use only letters, digits, dots, underscores and hyphens.'
 }
+
+function Find-LlvmProfdata([string]$Sysroot) {
+    $rustlib = Join-Path $Sysroot 'lib\rustlib'
+    foreach ($dir in (Get-ChildItem -LiteralPath $rustlib -Directory -ErrorAction SilentlyContinue)) {
+        $tool = Join-Path $dir.FullName 'bin\llvm-profdata.exe'
+        if ([IO.File]::Exists($tool)) { return $tool }
+    }
+}
+
+function Assert-PgoProfdataCompatible([string]$ProfilePath, [string]$Toolchain) {
+    $selector = @(if ($Toolchain) { "+$Toolchain" })
+    # Match Cargo's working directory so rustup sees the checkout's override.
+    Push-Location -LiteralPath $repo
+    try {
+        $sysroot = & rustc @selector --print sysroot
+        if ($LASTEXITCODE -ne 0 -or -not $sysroot) { throw 'Could not determine the runtime rustc sysroot.' }
+        $effective = if ($Toolchain) { $Toolchain } else { Split-Path -Leaf $sysroot }
+        $llvmProfdata = Find-LlvmProfdata $sysroot
+        if (-not $llvmProfdata) {
+            throw "Missing llvm-profdata.exe for $effective. Run: rustup component add llvm-tools --toolchain $effective"
+        }
+
+        # Windows PowerShell treats redirected native stderr as errors under Stop.
+        $ErrorActionPreference = 'Continue'
+        $global:LASTEXITCODE = $null
+        $output = & $llvmProfdata show $ProfilePath 2>&1
+        if ($LASTEXITCODE -eq 0) {
+            $count = if (($output -join "`n") -match '(?m)^Total functions:\s*(\d+)') {
+                ' ({0:N0} functions)' -f [long]$Matches[1]
+            }
+            Write-Host "Verified PGO profile with $effective$count."
+            return
+        }
+
+        $version = & rustc @selector --version
+        $message = "Cannot use -PgoProfdata with $effective ($version).`n$($output -join "`n")"
+        if (-not (Get-Command rustup -ErrorAction SilentlyContinue)) { throw $message }
+        # Verbose listing includes sysroots, even for toolchains without llvm-tools.
+        foreach ($line in (& rustup toolchain list --verbose 2>$null)) {
+            if ($line -notmatch '^([A-Za-z0-9._-]+)\s+(?:\([^)]+\)\s+)?(.+)$') { continue }
+            $name = $Matches[1]
+            $root = $Matches[2]
+            if ($root -eq $sysroot) { continue }
+            $candidate = Find-LlvmProfdata $root
+            if (-not $candidate) { continue }
+            $global:LASTEXITCODE = $null
+            & $candidate show $ProfilePath *> $null
+            if ($LASTEXITCODE -eq 0) {
+                $name = $name -replace '-x86_64-pc-windows-msvc$', ''
+                $message += "`nRe-run with -Toolchain $name"
+            }
+        }
+        throw $message
+    } finally {
+        Pop-Location
+    }
+}
+
+$repo = (Get-Item -LiteralPath (Join-Path $PSScriptRoot '..')).FullName
 if ($PSBoundParameters.ContainsKey('PgoProfdata')) {
     $profileArgument = $PgoProfdata
     $profilePath = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($PgoProfdata)
     if (-not [IO.File]::Exists($profilePath)) {
         throw "Missing -PgoProfdata file '$PgoProfdata'."
     }
+    Assert-PgoProfdataCompatible -ProfilePath $profilePath -Toolchain $Toolchain
     $PgoProfdata = $profilePath.Replace('\', '/')
 }
 
@@ -184,7 +244,6 @@ function Invoke-Build([string]$Dir, [hashtable]$Env, [scriptblock]$Command) {
     }
 }
 
-$repo = (Get-Item -LiteralPath (Join-Path $PSScriptRoot '..')).FullName
 if (-not $TargetDir) { $TargetDir = Join-Path $repo 'target' }
 $TargetDir = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($TargetDir)
 $launcherTargetDir = Join-Path $TargetDir 'launcher'

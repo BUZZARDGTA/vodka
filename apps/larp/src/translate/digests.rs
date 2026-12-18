@@ -1,6 +1,6 @@
 //! Independent observations of original, unstripped translations. The manifest
 //! framework is adapted from ka1qux / Clancy. No translation cache, device or replacements.
-use super::{Fingerprints, load_fingerprints, lock, pool, save_fingerprints};
+use super::{Fingerprints, load_fingerprint_set, lock, pool, save_fingerprint_set};
 use crate::shader::{MAX_FILE, Source, sources};
 use anyhow::{Context, Result, ensure};
 use larp_shader::{
@@ -118,11 +118,12 @@ pub(crate) fn sidecar(path: &Path, suffix: &str) -> PathBuf {
     name.push(suffix);
     name.into()
 }
-fn validation_scope(validator_hash: &str) -> blake3::Hash {
-    let mut hash = blake3::Hasher::new();
-    hash.update(b"manifest-validation-v1");
-    hash.update(validator_hash.as_bytes());
-    hash.finalize()
+// VDXV0001 | BLAKE3(dxil.dll) | sorted BLAKE3(DXIL) entries | BLAKE3 checksum.
+fn validation_header(validator_hash: &str) -> Result<[u8; 40]> {
+    let mut header = [0; 40];
+    header[..8].copy_from_slice(b"VDXV0001");
+    header[8..].copy_from_slice(blake3::Hash::from_hex(validator_hash)?.as_bytes());
+    Ok(header)
 }
 
 impl Inventory {
@@ -145,9 +146,17 @@ impl Inventory {
         let count = new.len();
         if let Some(path) = path {
             let dll = &self.meta.facts["validator"];
-            ensure!(!dll.is_empty(), "missing validator fingerprint");
             prior.extend(new);
-            save_fingerprints(path, validation_scope(dll), &prior)?;
+            // Across builds, obsolete outputs can fill the bounded file. Start
+            // a fresh generation with this profile's checked outputs then.
+            if prior.len() > super::MAX_FINGERPRINTS {
+                prior.clear();
+                prior.extend(self.rows.iter().filter_map(|row| row.dxil));
+            }
+            let mut sorted: Vec<_> = prior.iter().collect();
+            sorted.sort_unstable();
+            save_fingerprint_set(path, &validation_header(dll)?, sorted.into_iter())
+                .with_context(|| format!("saving DXIL validation cache {}", path.display()))?;
         }
         Ok((count, reused))
     }
@@ -293,9 +302,13 @@ pub(crate) fn collect_with(paths: &[PathBuf], options: CollectOptions) -> Result
         .transpose()?;
     // Fingerprint before loading the validator. Refuse a changed DLL after measurement.
     let validator_hash = dll.as_deref().map(file_hash).transpose()?.unwrap_or_default();
-    let prior_validation = validated_cache
-        .map(|path| load_fingerprints(path, validation_scope(&validator_hash)))
-        .unwrap_or_default();
+    let prior_validation = if let Some(path) = validated_cache {
+        let prior = load_fingerprint_set(path, &validation_header(&validator_hash)?);
+        tracing::info!("loaded {} DXIL validation fingerprints from {}", prior.len(), path.display());
+        prior
+    } else {
+        Fingerprints::new()
+    };
     let mut rows = Vec::new();
     let mut meta = Metadata::default();
     let counts = Mutex::new(BTreeMap::<[u8; 32], u64>::new());
@@ -459,7 +472,9 @@ mod tests {
         let dxil = b"shader";
         let digest = *blake3::hash(dxil).as_bytes();
         let mut meta = Metadata::default();
-        meta.facts.insert("validator".into(), "dll-1".into());
+        let dll = blake3::hash(b"dll-1");
+        let header = validation_header(&dll.to_string()).unwrap();
+        meta.facts.insert("validator".into(), dll.to_string());
         let row = Observation {
             full: [1; 32],
             stage: Some(HwStage::Cs),
@@ -474,13 +489,15 @@ mod tests {
         let mut inventory = Inventory { rows: vec![row], meta, prior_validation: Fingerprints::new() };
         let finish = |i: &mut Inventory| i.finish_validation(Some(&path)).unwrap();
         assert_eq!(finish(&mut inventory), (1, 0));
-        let prior = load_fingerprints(&path, validation_scope("dll-1"));
+        let prior = load_fingerprint_set(&path, &header);
         validate_dxil(&prior, &digest, dxil, |_| panic!("unexpected validator call")).unwrap();
         let changed = b"shadeR";
         let other = *blake3::hash(changed).as_bytes();
         let reject = |_: &mut [u8]| Err(String::from("called"));
         assert_eq!(validate_dxil(&prior, &other, changed, reject).unwrap_err(), "called");
-        let mismatch = load_fingerprints(&path, validation_scope("dll-2"));
+        let other_header = validation_header(&blake3::hash(b"dll-2").to_string()).unwrap();
+        let mismatch = load_fingerprint_set(&path, &other_header);
+        assert!(mismatch.is_empty());
         assert_eq!(validate_dxil(&mismatch, &digest, dxil, reject).unwrap_err(), "called");
 
         inventory.prior_validation = prior;
@@ -489,13 +506,53 @@ mod tests {
         second.validation = Validation::Fail;
         inventory.rows.push(second);
         assert!(inventory.finish_validation(Some(&path)).is_err());
-        let prior = load_fingerprints(&path, validation_scope("dll-1"));
+        let prior = load_fingerprint_set(&path, &header);
         assert!(!prior.contains(&other));
         inventory.prior_validation = prior;
         inventory.rows[1].validation = Validation::Pass;
         assert_eq!(finish(&mut inventory), (1, 1));
-        assert_eq!(load_fingerprints(&path, validation_scope("dll-1")), Fingerprints::from([digest, other]));
+        assert_eq!(load_fingerprint_set(&path, &header), Fingerprints::from([digest, other]));
         std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn validation_cache_is_sorted_atomic_and_cold_on_corruption() {
+        use std::fs;
+        let nonce = std::time::UNIX_EPOCH.elapsed().unwrap().as_nanos();
+        let dir = std::env::temp_dir().join(format!("validation-{}-{nonce}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        let path = dir.join("cache.bin");
+        let dll = blake3::hash(b"validator");
+        let header = validation_header(&dll.to_string()).unwrap();
+        let load = || load_fingerprint_set(&path, &header);
+        assert!(load().is_empty());
+        let mut meta = Metadata::default();
+        meta.facts.insert("validator".into(), dll.to_string());
+        let hashes = Fingerprints::from([[3; 32], [1; 32], [2; 32]]);
+        let mut inventory = Inventory { rows: vec![], meta, prior_validation: hashes.clone() };
+        fs::write(&path, b"old").unwrap();
+        inventory.finish_validation(Some(&path)).unwrap();
+        assert_eq!(load(), hashes);
+        let data = fs::read(&path).unwrap();
+        assert_eq!(&data[..8], b"VDXV0001");
+        assert_eq!(&data[8..40], dll.as_bytes());
+        assert_eq!(&data[40..136], [[1; 32], [2; 32], [3; 32]].concat());
+        for len in [0, 39, data.len() - 32, data.len() - 1] {
+            fs::write(&path, &data[..len]).unwrap();
+            assert!(load().is_empty());
+        }
+        for offset in [7, 40, data.len() - 1] {
+            let mut damaged = data.clone();
+            damaged[offset] ^= 1;
+            fs::write(&path, damaged).unwrap();
+            assert!(load().is_empty());
+        }
+        // A failed rename onto a directory must also clean up its temporary file.
+        fs::remove_file(&path).unwrap();
+        fs::create_dir(&path).unwrap();
+        assert!(inventory.finish_validation(Some(&path)).is_err());
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

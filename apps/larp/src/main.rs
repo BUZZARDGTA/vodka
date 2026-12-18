@@ -199,6 +199,10 @@ enum Command {
         check: bool,
         #[arg(long)]
         jobs: Option<usize>,
+        /// Reuse successful DXIL checks across runs in a trusted local file
+        /// (defaults to LARP_DXIL_VALIDATE_CACHE, otherwise this run only).
+        #[arg(long, value_name = "PATH", conflicts_with = "worker")]
+        validation_cache: Option<PathBuf>,
         #[arg(long, hide = true)]
         worker: Option<String>,
         #[arg(long, hide = true, requires = "worker")]
@@ -382,7 +386,7 @@ fn main() -> Result<()> {
             }
             translate::run(paths, validate, pipelines, list, jobs)
         }
-        Command::ShaderManifest { paths, out, check, jobs, worker, validated_cache } => {
+        Command::ShaderManifest { paths, out, check, jobs, validation_cache, worker, validated_cache } => {
             if let Some(profile) = worker {
                 anyhow::ensure!(check, "worker requires --check");
                 return shader_manifest::check_profile(
@@ -394,7 +398,12 @@ fn main() -> Result<()> {
                 )
                 .map(|_| ());
             }
-            shader_manifest::run(paths, out, check, jobs)
+            let validation_cache = validation_cache.or_else(|| {
+                std::env::var_os("LARP_DXIL_VALIDATE_CACHE")
+                    .filter(|path| !path.is_empty())
+                    .map(PathBuf::from)
+            });
+            shader_manifest::run(paths, out, check, jobs, validation_cache)
         }
         Command::ShaderKey { diff, require_equal } => shader_manifest::key(diff, require_equal),
         Command::PrepareShaders {

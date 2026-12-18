@@ -259,23 +259,69 @@ fn publish_set(out: &Path, header: &str, files: &[String]) -> Result<()> {
     Ok(())
 }
 
-pub(crate) fn run(paths: Vec<PathBuf>, out: PathBuf, check: bool, jobs: Option<usize>) -> Result<()> {
+// Expand only complete game roots, once, before launching either pass. Keep
+// explicit inputs in argument order and let the inventory walk other directories.
+fn manifest_inputs(paths: Vec<PathBuf>) -> Vec<PathBuf> {
+    let mut inputs = Vec::new();
+    for path in paths {
+        if path.is_dir() {
+            let containers = [path.join("game_scarlett_master.exe"), path.join("shaders.rpf")];
+            if containers.iter().all(|p| p.is_file()) {
+                inputs.extend(containers);
+                continue;
+            }
+        }
+        inputs.push(path);
+    }
+    inputs
+}
+
+struct ValidationCache {
+    path: PathBuf,
+    temporary: bool,
+}
+
+impl ValidationCache {
+    fn new(persistent: Option<PathBuf>, scratch: &Path, inputs: &[PathBuf]) -> Result<Self> {
+        let Some(path) = persistent else {
+            return Ok(Self { path: scratch.join("validated-dxil.bin"), temporary: true });
+        };
+        if path.try_exists()? {
+            let cache = path.canonicalize()?;
+            ensure!(cache.is_file(), "validation cache must be a file");
+            for input in inputs {
+                ensure!(input.canonicalize()? != cache, "validation cache would overwrite a shader input");
+            }
+        } else if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        Ok(Self { path, temporary: false })
+    }
+}
+
+impl Drop for ValidationCache {
+    fn drop(&mut self) {
+        if self.temporary {
+            let _ = fs::remove_file(&self.path);
+        }
+    }
+}
+
+pub(crate) fn run(
+    paths: Vec<PathBuf>,
+    out: PathBuf,
+    check: bool,
+    jobs: Option<usize>,
+    validation_cache: Option<PathBuf>,
+) -> Result<()> {
     ensure!(check, "shader-manifest requires --check");
     release_environment()?;
     let jobs = jobs.unwrap_or_else(|| std::thread::available_parallelism().map_or(4, usize::from));
     ensure!(jobs > 0, "jobs must be positive");
-    let paths = crate::default_paths(paths)?;
+    let paths = manifest_inputs(crate::default_paths(paths)?);
     let scratch = unique_directory(&std::env::temp_dir())?;
     eprintln!("checked inventories: {}", scratch.display());
-    // The checked inventories remain for inspection. Only this invocation's
-    // sequential workers share validation results, even if a worker fails.
-    struct SessionCache(PathBuf);
-    impl Drop for SessionCache {
-        fn drop(&mut self) {
-            let _ = fs::remove_file(&self.0);
-        }
-    }
-    let validated = SessionCache(scratch.join("validated-dxil.bin"));
+    let validated = ValidationCache::new(validation_cache, &scratch, &paths)?;
     let mut header = format!("format {}\nsources {}\n", key::MANIFEST_FORMAT, key::SOURCES_DIGEST);
     let mut population = None;
     let mut files = Vec::new();
@@ -289,7 +335,7 @@ pub(crate) fn run(paths: Vec<PathBuf>, out: PathBuf, check: bool, jobs: Option<u
             .arg("--out")
             .arg(&scratch)
             .arg("--validated-cache")
-            .arg(&validated.0)
+            .arg(&validated.path)
             .arg("--")
             .args(&paths)
             .status()
@@ -506,7 +552,7 @@ mod tests {
         assert!(checked_equal("", facts, "", facts).is_err());
     }
     #[test]
-    fn validation_cache_flag_is_internal_to_profile_workers() {
+    fn worker_cache_flag_is_internal_to_profile_workers() {
         use clap::Parser;
         let parse = |extra: &[&str]| {
             crate::Cli::try_parse_from(
@@ -517,6 +563,60 @@ mod tests {
         };
         assert!(parse(&[]).is_err());
         assert!(parse(&["--worker", "amd"]).is_ok());
+        assert!(parse(&["--worker", "amd", "--validation-cache", "other"]).is_err());
+        let cli = crate::Cli::try_parse_from([
+            "vodka", "shader-manifest", "--check", "--out", "scratch", "--validation-cache", "cache.bin",
+        ]).unwrap();
+        assert!(matches!(cli.command, crate::Command::ShaderManifest {
+            validation_cache: Some(path), ..
+        } if path == Path::new("cache.bin")));
+    }
+
+    #[test]
+    fn only_session_validation_cache_is_removed() {
+        let scratch = unique_directory(&std::env::temp_dir()).unwrap();
+        let session = ValidationCache::new(None, &scratch, &[]).unwrap();
+        let temporary = session.path.clone();
+        fs::write(&temporary, []).unwrap();
+        drop(session);
+        assert!(!temporary.exists());
+
+        let path = scratch.join("persistent/cache.bin");
+        let persistent = ValidationCache::new(Some(path.clone()), &scratch, &[]).unwrap();
+        fs::write(&persistent.path, b"saved").unwrap();
+        drop(persistent);
+        assert!(ValidationCache::new(Some(path.clone()), &scratch, std::slice::from_ref(&path)).is_err());
+        assert_eq!(fs::read(&path).unwrap(), b"saved");
+        fs::remove_dir_all(scratch).unwrap();
+    }
+
+    #[test]
+    fn game_root_selects_only_shader_containers_in_name_order() {
+        let dir = unique_directory(&std::env::temp_dir()).unwrap();
+        let archive = dir.join("shaders.rpf");
+        let exe = dir.join("game_scarlett_master.exe");
+        fs::write(&archive, []).unwrap();
+        fs::write(&exe, []).unwrap();
+        fs::File::create(dir.join("anim.rpf"))
+            .unwrap()
+            .set_len(crate::shader::MAX_FILE + 1)
+            .unwrap();
+        fs::create_dir(dir.join("XboxGDK")).unwrap();
+        fs::write(dir.join("XboxGDK/foo.zip"), []).unwrap();
+        assert_eq!(manifest_inputs(vec![dir.clone()]), [exe, archive]);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn explicit_files_keep_argument_order_and_duplicates() {
+        let dir = unique_directory(&std::env::temp_dir()).unwrap();
+        let archive = dir.join("shaders.rpf");
+        let exe = dir.join("game_scarlett_master.exe");
+        fs::write(&archive, []).unwrap();
+        fs::write(&exe, []).unwrap();
+        let paths = vec![archive.clone(), exe, archive];
+        assert_eq!(manifest_inputs(paths.clone()), paths);
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
@@ -550,6 +650,13 @@ mod tests {
         let measure = |n| digests::collect(std::slice::from_ref(&file), false, n);
         let single = measure(1).unwrap();
         let many = measure(4).unwrap();
+        let nested = dir.join("nested");
+        fs::create_dir(&nested).unwrap();
+        fs::write(nested.join("duplicate.bin"), a).unwrap();
+        let walked = digests::collect(&manifest_inputs(vec![dir.clone()]), false, 2).unwrap();
+        assert_eq!(walked.tsv(), single.tsv());
+        assert_eq!(walked.meta.facts["files"], "2");
+        assert_eq!(walked.meta.facts["duplicates"], "3");
         assert_eq!(single.rows.len(), 4);
         assert!(require_stage_coverage(&single).is_err());
         assert_eq!(single.meta.facts["duplicates"], "2");

@@ -175,6 +175,16 @@ try {
             Add-Type -OutputAssembly 'ManifestFixture.exe' -OutputType ConsoleApplication -TypeDefinition @'
 public class ManifestFixture {
     public static int Main(string[] args) {
+        if (args.Length == 2 && args[0] == "show") {
+            if (!System.IO.File.Exists(args[1])) return 24;
+            if (System.AppDomain.CurrentDomain.BaseDirectory.Contains("stable-x86_64") &&
+                System.IO.File.ReadAllText(args[1]) == "profile") {
+                System.Console.WriteLine("Total functions: 123");
+                return 0;
+            }
+            System.Console.Error.WriteLine("error: " + args[1] + ": unsupported instrumentation profile format version");
+            return 25;
+        }
         if (args.Length != 1 || args[0] != "shader-key") return 21;
         foreach (string name in System.Environment.GetEnvironmentVariables().Keys)
             if (name.StartsWith("LARP_", System.StringComparison.OrdinalIgnoreCase)) return 22;
@@ -203,6 +213,24 @@ public class ManifestFixture {
                 $calls.Add("$args|$env:RUSTFLAGS|$env:CARGO_ENCODED_RUSTFLAGS")
                 $global:LASTEXITCODE = 0
             }
+            $pinned = Join-Path $bin 'rust tools\1.98.1-x86_64-pc-windows-msvc'
+            $stable = Join-Path $bin 'rust tools\stable-x86_64-pc-windows-msvc'
+            function rustc {
+                if ((Get-Location).Path -ne $fixture) { throw 'rustc ran outside the checkout.' }
+                $global:LASTEXITCODE = 0
+                switch ("$args") {
+                    '--print sysroot' { return $pinned }
+                    '+stable --print sysroot' { return $stable }
+                    '--version' { return 'rustc 1.98.1 (fixture)' }
+                    default { throw "Unexpected rustc arguments: $args" }
+                }
+            }
+            function rustup {
+                if ("$args" -ne 'toolchain list --verbose') { throw "Unexpected rustup arguments: $args" }
+                $global:LASTEXITCODE = 0
+                "1.98.1-x86_64-pc-windows-msvc (active) $pinned"
+                "stable-x86_64-pc-windows-msvc (default) $stable"
+            }
             $oldPath = $env:PATH
             $oldDxc = $env:DXC
             Push-Location -LiteralPath $bin
@@ -211,6 +239,22 @@ public class ManifestFixture {
                 $env:DXC = 'dxc.cmd'
                 Set-Runner pnpm 1
                 Set-Runner corepack 1
+                Set-FixtureFile 'dist/tools/merged data.profdata' 'profile'
+                $pgo = @{ PgoProfdata = 'merged data.profdata'; AllowDirty = $true }
+                Assert-PackageFailure 'rustup component add llvm-tools --toolchain 1\.98\.1' $pgo -Fresh
+                foreach ($root in $pinned, $stable) {
+                    $toolDir = Join-Path $root 'lib\rustlib\x86_64-pc-windows-msvc\bin'
+                    [void][IO.Directory]::CreateDirectory($toolDir)
+                    [IO.File]::Copy($runtimePath, (Join-Path $toolDir 'llvm-profdata.exe'))
+                }
+                $diagnostic = '(?s)1\.98\.1.*rustc 1\.98\.1 \(fixture\).*error: .*merged data\.profdata: ' +
+                    'unsupported instrumentation profile format version.*Re-run with -Toolchain stable$'
+                Assert-PackageFailure $diagnostic $pgo -Fresh
+                Set-FixtureFile 'dist/tools/invalid.profdata' 'invalid'
+                Assert-PackageFailure 'unsupported instrumentation profile format version$' @{
+                    PgoProfdata = 'invalid.profdata'; AllowDirty = $true
+                } -Fresh
+                if ($calls.Count -or [IO.File]::Exists($uiLog)) { throw 'PGO failure reached pnpm or Cargo.' }
                 Assert-PackageFailure 'Cannot run pnpm non-interactively' @{ AllowDirty = $true } -Fresh
                 if ($calls.Count -or ((Get-Content -LiteralPath $uiLog) -join ',') -cne '--version true 0,pnpm --version true 0') {
                     throw 'Failed probes did not stop before install and Cargo.'
@@ -226,7 +270,7 @@ public class ManifestFixture {
                     try {
                         & $packager -TargetDir $target -SkipInstaller -AllowDirty -BuildId 'aaaaaaaaaaaa-20260101000000' `
                             -Toolchain stable -PgoProfdata $profileName 6>&1 2>&1 |
-                            Where-Object { "$_" -clike 'Runtime build inputs: *' } |
+                            Where-Object { "$_" -cmatch '^(Runtime build inputs: |Verified PGO profile )' } |
                             ForEach-Object { $record.Add("$_") }
                         throw 'Fresh build skipped the manifest check.'
                     } catch {
@@ -237,8 +281,10 @@ public class ManifestFixture {
                     $expected = if ($path -match '\s') { '|' + ($flags -join [char]31) } else { ($flags -join ' ') + '|' }
                     if ($calls.Count -ne 2 -or $calls[0] -cne "+stable build --release --locked -p larp --target x86_64-pc-windows-msvc|$expected" -or
                         $calls[1] -cne 'build --release --locked||') { throw "Unexpected Cargo calls: $calls" }
-                    if ($record.Count -ne 1) { throw 'Missing runtime input record.' }
-                    $inputs = $record[0].Substring('Runtime build inputs: '.Length) | ConvertFrom-Json
+                    if ($record.Count -ne 2 -or $record[0] -cne 'Verified PGO profile with stable (123 functions).') {
+                        throw "Unexpected PGO verification or runtime input record: $record"
+                    }
+                    $inputs = $record[1].Substring('Runtime build inputs: '.Length) | ConvertFrom-Json
                     if ($inputs.buildId -cne 'aaaaaaaaaaaa-20260101000000' -or $inputs.toolchain -cne 'stable' -or
                         $inputs.pgoProfdata -cne $profileName -or $inputs.pgoProfdataSha256 -ne (Get-FileHash -LiteralPath $path).Hash) {
                         throw 'Runtime inputs disagree with build.'
