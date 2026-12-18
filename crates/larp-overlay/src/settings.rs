@@ -6,6 +6,11 @@ use crate::geometry::{Point, Size};
 use crate::theme::Theme;
 use crate::{KeyHint, Limiter, Vram};
 
+mod draw;
+mod layout;
+#[cfg(test)]
+mod tests;
+
 /// The panel's size; it is always the same.
 pub const SIZE: Size = Size::new(1060.0, 640.0);
 
@@ -96,38 +101,38 @@ pub enum Target {
 
 impl SettingsView {
     pub fn draw(&self, theme: &Theme, scale: f32) -> Picture {
-        let _ = (theme, scale);
-        todo!("settings: draw")
+        draw::panel(self, theme, scale)
     }
 
     /// What is at `at`, in design units from the panel's top left corner.
     pub fn target(&self, at: Point) -> Option<Target> {
-        let _ = at;
-        todo!("settings: target")
+        layout::target(self, at)
     }
 
     /// The fraction a pointer at `at` means on the slider of `row`, also
     /// when it has left the row during a drag.
     pub fn slider_fraction(&self, row: usize, at: Point) -> f32 {
-        let _ = (row, at);
-        todo!("settings: slider fraction")
+        match self.rows.get(row) {
+            Some(Row::Setting(setting)) if matches!(setting.control, Control::Slider { .. }) => {
+                crate::widgets::slider_fraction(layout::control_rect(&setting.control, at.y), at.x)
+            }
+            _ => 0.0,
+        }
     }
 
     /// The scroll a pointer at `at` means while the scroll bar is dragged.
     pub fn scroll_at(&self, at: Point) -> f32 {
-        let _ = at;
-        todo!("settings: scroll at")
+        layout::List::new(self).scroll_at(at)
     }
 
     /// The furthest the list scrolls.
     pub fn scroll_most(&self) -> f32 {
-        todo!("settings: scroll most")
+        layout::List::new(self).most
     }
 
     /// The scroll nearest to the present one that shows `row` whole, with
     /// its heading when it is the first under one.
     pub fn scroll_to(&self, row: usize) -> f32 {
-        let _ = row;
-        todo!("settings: scroll to")
+        layout::List::new(self).scroll_to(row)
     }
 }

@@ -2469,25 +2469,24 @@ impl ProgressWindow {
         if waiting == 0 {
             self.last = Activity::default();
             if of == 0 || listing {
-                return ProgressText { headline: "Checking shader cache...", detail: None, meter: false };
+                return ProgressText { headline: "Checking the shader cache", detail: None, meter: false };
             }
-            return ProgressText { headline: "Finishing startup...", detail: None, meter: true };
+            return ProgressText { headline: "Finishing up", detail: None, meter: true };
         }
         let loading = current.loading || self.last.loading;
         let work = current.work.max(self.last.work);
         self.last = current;
         let (headline, detail) = if loading {
             let detail = match work {
-                ProgressWork::Compiling => Some("Compiling missing shaders..."),
-                ProgressWork::Building => Some("Building pipelines..."),
+                ProgressWork::Compiling => Some("Compiling missing shaders"),
+                ProgressWork::Building => Some("Preparing shaders"),
                 _ => None,
             };
-            ("Loading shaders from cache...", detail)
+            ("Loading shaders from the cache", detail)
         } else {
             let headline = match work {
-                ProgressWork::Compiling => "Compiling shaders...",
-                ProgressWork::Building => "Building pipelines...",
-                ProgressWork::Preparing | ProgressWork::Unknown => "Preparing pipelines...",
+                ProgressWork::Compiling => "Compiling shaders",
+                ProgressWork::Building | ProgressWork::Preparing | ProgressWork::Unknown => "Preparing shaders",
             };
             (headline, None)
         };
@@ -2559,7 +2558,7 @@ fn progress(baseline: ProgressCounts) {
             let state = (text, made, of, pressure);
             if visible && shown != Some(state) {
                 shown = Some(state);
-                crate::overlay::show_at_top(progress_panel(text, made, of, pressure));
+                crate::overlay::show_progress(progress_panel(text, made, of, pressure));
             } else if !visible && shown.take().is_some() {
                 crate::overlay::hide_top();
             }
@@ -2571,52 +2570,21 @@ fn progress(baseline: ProgressCounts) {
     }
 }
 
-fn progress_panel(text: ProgressText, made: u64, of: u64, pressure: Option<Pressure>) -> crate::overlay::Panel {
-    use crate::overlay::{Band, Panel, Row, Span, Tone};
-    const COLUMNS: u16 = 40;
-    let mut panel = Panel { columns: COLUMNS, rows: Vec::with_capacity(5) };
-    for line in [Some(text.headline), text.detail].into_iter().flatten() {
-        panel.rows.push(Row {
-            band: Band::Plain,
-            spans: vec![Span { column: 0, text: line.into(), tone: Tone::Text }],
-        });
-    }
-    if text.meter && of != 0 {
-        // Reserve ten columns for the label and gap even for extreme counts.
-        let count = if of < 10_000_000_000_000 {
-            format!("{made} / {of}")
-        } else {
-            format!("{:.5e} / {:.5e}", made as f64, of as f64)
-        };
-        let filled = (u128::from(made) * u128::from(u16::MAX) / u128::from(of)) as u16;
-        panel.rows.push(Row {
-            band: Band::Plain,
-            spans: vec![
-                Span { column: 0, text: "Pipelines".into(), tone: Tone::Text },
-                Span { column: COLUMNS.saturating_sub(count.len() as u16), text: count, tone: Tone::Value },
-            ],
-        });
-        panel.rows.push(Row {
-            band: Band::Meter { parts: vec![(filled, crate::overlay::accent_rgb())], mark: None, thick: 4 },
-            spans: Vec::new(),
-        });
-    }
-    if let Some(Pressure { resource, slots }) = pressure {
+fn progress_panel(text: ProgressText, made: u64, of: u64, pressure: Option<Pressure>) -> larp_overlay::Notice {
+    let warning = pressure.map(|Pressure { resource, slots }| {
         let resource = match resource {
-            super::MemoryLimit::Commit => "Windows commit",
-            super::MemoryLimit::Ram => "available RAM",
+            super::MemoryLimit::Commit => "virtual memory",
+            super::MemoryLimit::Ram => "free RAM",
         };
         let workers = if slots == 1 { "worker" } else { "workers" };
-        panel.rows.push(Row {
-            band: Band::Plain,
-            spans: vec![Span {
-                column: 0,
-                text: format!("Low {resource} - up to {slots} {workers}"),
-                tone: Tone::Value,
-            }],
-        });
+        format!("Low on {resource}, up to {slots} {workers}")
+    });
+    larp_overlay::Notice::Progress {
+        headline: text.headline.into(),
+        detail: text.detail.map(str::to_owned),
+        done: (text.meter && of != 0).then_some((made, of)),
+        warning,
     }
-    panel
 }
 
 /// Title pipelines created (with shaders): graphics and mesh, compute.
@@ -4117,38 +4085,39 @@ mod tests {
     #[test]
     fn pipeline_banner_uses_only_measured_activity() {
         let empty = ProgressCounts::default();
-        let loading = "Loading shaders from cache...";
-        let preparing = "Preparing pipelines...";
-        let building = "Building pipelines...";
-        let compiling = "Compiling shaders...";
-        let missing = "Compiling missing shaders...";
+        let loading = "Loading shaders from the cache";
+        let preparing = "Preparing shaders";
+        let compiling = "Compiling shaders";
+        let missing = "Compiling missing shaders";
         for (counts, headline, detail) in [
             (empty, preparing, None), // First long job, no result yet.
             (ProgressCounts { passes: 4, ..empty }, preparing, None), // Includes manifest skips.
             (ProgressCounts { loads: 2, ..empty }, preparing, None), // Writer queue only.
             (ProgressCounts { hits: 1, ..empty }, loading, None),
             (ProgressCounts { loads: 1, disk: 1, ..empty }, loading, None),
-            (ProgressCounts { hits: 1, makes: 1, ..empty }, loading, Some(building)),
+            (ProgressCounts { hits: 1, makes: 1, ..empty }, loading, Some(preparing)),
             (ProgressCounts { misses: 1, ..empty }, compiling, None),
             (ProgressCounts { misses: 1, makes: 1, ..empty }, compiling, None),
             (ProgressCounts { misses: 1, hits: 1, ..empty }, loading, Some(missing)),
             (ProgressCounts { misses: 1, disk: 1, loads: 2, makes: 1, ..empty }, loading, Some(missing)),
             // No cache, damaged bytes or a rejected blob followed by a successful make.
-            (ProgressCounts { makes: 1, ..empty }, building, None),
+            (ProgressCounts { makes: 1, ..empty }, preparing, None),
         ] {
             let mut window = ProgressWindow::new(empty);
             let text = window.tick(counts, 10, 10, true);
             assert_eq!(text, ProgressText { headline, detail, meter: true });
         }
         let mut window = ProgressWindow::new(empty);
-        let checking = ProgressText { headline: "Checking shader cache...", detail: None, meter: false };
+        let checking = ProgressText { headline: "Checking the shader cache", detail: None, meter: false };
         for (of, listing) in [(0, true), (0, false), (10, true)] {
             assert_eq!(window.tick(empty, 0, of, listing), checking);
-            assert_eq!(progress_panel(checking, of, of, None).rows.len(), 1);
+            assert!(matches!(progress_panel(checking, of, of, None), larp_overlay::Notice::Progress {
+                done: None, detail: None, warning: None, ..
+            }));
         }
         assert_eq!(
             window.tick(ProgressCounts { misses: 1, ..empty }, 0, 10, false),
-            ProgressText { headline: "Finishing startup...", detail: None, meter: true }
+            ProgressText { headline: "Finishing up", detail: None, meter: true }
         );
     }
 
@@ -4159,16 +4128,16 @@ mod tests {
         let cold = ProgressCounts { misses: 12, ..baseline };
         let warm = ProgressCounts { hits: 31, ..cold };
         let first = window.tick(cold, 4, 12, false);
-        assert_eq!(first.headline, "Compiling shaders...");
+        assert_eq!(first.headline, "Compiling shaders");
         let mixed = window.tick(warm, 4, 12, false);
-        assert_eq!(mixed.headline, "Loading shaders from cache...");
-        assert_eq!(mixed.detail, Some("Compiling missing shaders..."));
+        assert_eq!(mixed.headline, "Loading shaders from the cache");
+        assert_eq!(mixed.detail, Some("Compiling missing shaders"));
         let loading = window.tick(warm, 4, 12, false);
         assert_eq!(loading.headline, mixed.headline);
         assert_eq!(loading.detail, None);
         assert_ne!(loading, mixed);
         let stale = window.tick(warm, 4, 12, false);
-        assert_eq!(stale.headline, "Preparing pipelines...");
+        assert_eq!(stale.headline, "Preparing shaders");
         assert_eq!(stale.detail, None);
     }
 
@@ -4176,12 +4145,12 @@ mod tests {
     fn pipeline_banner_resets_at_empty_samples_even_while_hidden() {
         let mut window = ProgressWindow::new(ProgressCounts::default());
         let cold = ProgressCounts { misses: 1, ..Default::default() };
-        assert_eq!(window.tick(cold, 2, 2, false).headline, "Compiling shaders...");
+        assert_eq!(window.tick(cold, 2, 2, false).headline, "Compiling shaders");
         assert!(!pipeline_banner_visible("startup", true, false, false, 0, 2));
         window.tick(cold, 0, 2, false);
         let second = ProgressCounts { hits: 1, ..cold };
         let text = window.tick(second, 1, 1, false);
-        assert_eq!(text.headline, "Loading shaders from cache...");
+        assert_eq!(text.headline, "Loading shaders from the cache");
         assert_eq!(text.detail, None);
         assert!(pipeline_banner_visible("startup", false, false, true, 1, 1));
     }
@@ -4210,27 +4179,20 @@ mod tests {
     }
 
     #[test]
-    fn pipeline_banner_counts_and_meter_fit_below_the_detail() {
+    fn pipeline_banner_keeps_exact_counts_with_the_detail() {
         let text = ProgressText {
-            headline: "Loading shaders from cache...",
-            detail: Some("Compiling missing shaders..."),
+            headline: "Loading shaders from the cache",
+            detail: Some("Compiling missing shaders"),
             meter: true,
         };
-        for (made, of) in [(123_456, 654_321), (u64::MAX, u64::MAX)] {
-            let panel = progress_panel(text, made, of, None);
-            assert_eq!(panel.columns, 40);
-            assert_eq!(panel.rows.len(), 4);
-            assert_eq!(panel.rows[0].spans[0].text, text.headline);
-            assert_eq!(panel.rows[1].spans[0].text, text.detail.unwrap());
-            let [label, value] = panel.rows[2].spans.as_slice() else { panic!("expected pipeline count") };
-            assert_eq!(label.text, "Pipelines");
-            assert!(label.text.len() < usize::from(value.column));
-            assert_eq!(usize::from(value.column) + value.text.len(), 40);
-            if of == 654_321 {
-                assert_eq!(value.text, "123456 / 654321");
-            }
-            let crate::overlay::Band::Meter { parts, .. } = &panel.rows[3].band else { panic!("missing meter") };
-            assert_eq!(parts[0].0, if made == of { u16::MAX } else { 12_365 });
+        for (made, of) in [(0, 0), (123_456, 654_321), (u64::MAX, u64::MAX)] {
+            let notice = progress_panel(text, made, of, None);
+            assert_eq!(notice, larp_overlay::Notice::Progress {
+                headline: text.headline.into(),
+                detail: text.detail.map(str::to_owned),
+                done: (of != 0).then_some((made, of)),
+                warning: None,
+            });
         }
     }
 
@@ -4982,27 +4944,26 @@ mod tests {
         let p = Arc::new(Pending::new(Vec::new(), None));
         assert_eq!(queue.push(&p, QUEUED), Some(true));
         let text = ProgressText {
-            headline: "Loading shaders from cache...",
-            detail: Some("Building pipelines..."),
+            headline: "Loading shaders from the cache",
+            detail: Some("Preparing shaders"),
             meter: true,
         };
         for (commit, phys, message) in [
-            (1917, 6527, "Low Windows commit - up to 2 workers"),
-            (6527, 1917, "Low available RAM - up to 2 workers"),
-            (6527, 900, "Low available RAM - up to 1 worker"),
-            (6527, 2500, "Low available RAM - up to 2 workers"),
+            (1917, 6527, "Low on virtual memory, up to 2 workers"),
+            (6527, 1917, "Low on free RAM, up to 2 workers"),
+            (6527, 900, "Low on free RAM, up to 1 worker"),
+            (6527, 2500, "Low on free RAM, up to 2 workers"),
         ] {
             assert!(queue.pause_for_memory(2, || Some((commit << 20, phys << 20))));
-            let panel = progress_panel(text, 17, 42, queue.pressure(8));
-            let low = panel.rows.iter().flat_map(|r| &r.spans).find(|s| s.text.starts_with("Low ")).unwrap();
-            assert_eq!(low.text, message);
-            assert!(message.len() <= usize::from(panel.columns));
+            let notice = progress_panel(text, 17, 42, queue.pressure(8));
+            let larp_overlay::Notice::Progress { warning, .. } = notice else { panic!("missing progress") };
+            assert_eq!(warning.as_deref(), Some(message));
             assert_eq!(queue.pressure(1), None);
         }
         assert_eq!(queue.pressure(2), None);
         assert!(!queue.pause_for_memory(2, || Some((3 * GIB, 3 * GIB))));
-        let panel = progress_panel(text, 17, 42, queue.pressure(8));
-        assert!(!panel.rows.iter().flat_map(|r| &r.spans).any(|s| s.text.starts_with("Low ")));
+        let notice = progress_panel(text, 17, 42, queue.pressure(8));
+        assert!(matches!(notice, larp_overlay::Notice::Progress { warning: None, .. }));
         assert!(queue.pause_for_memory(2, || Some((GIB, GIB))));
         assert!(queue.pop(0).is_some());
         assert_eq!(queue.pressure(8), None);

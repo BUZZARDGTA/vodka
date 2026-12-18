@@ -1,6 +1,7 @@
 import { segmentedTitleControls, titleSwitchOff } from './controls'
 import { flashSaved, setNotice, updateSyncPill } from './feedback'
 import { t } from './i18n'
+import { settingCopy } from './pages/settings/copy'
 import { el, formatChoiceLabel, frameGenerationOptions, isLaunchModified, settingValue } from './render'
 import { vendor } from './runtimePlan'
 import { state } from './state'
@@ -167,7 +168,7 @@ function saveTitleSetting(key: string, nextValue: string, label?: string, deboun
     }
   }
 
-  const readable = label ?? state.definitions.get(key)?.label ?? key
+  const readable = label ?? settingCopy[key]?.label ?? state.definitions.get(key)?.label ?? key
   // A default write can mean Off, Borderless or Full depending on the control.
   const option = segmentedTitleControls[key]?.find(opt => opt.matches?.includes(nextValue) ?? opt.value === nextValue)
   const valLabel = option ? t(option.label)

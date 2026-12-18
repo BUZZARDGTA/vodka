@@ -354,7 +354,7 @@ test('experimental reset keeps curated Pro controls and targeted runtime install
     app.values.frame_warp = 'on'
     app.packages = ['dlss-nr', 'dlss-nr-compat', 'dlss-latewarp'].map(id => ({ id, status: 'Missing' }))
     const html = app.renderDlssRuntimeCallouts()
-    assert.match(html, /Install Neural rendering/)
+    assert.match(html, /Install Neural Rendering/)
     assert.doesNotMatch(html, /DLSS 5/)
     assert.ok(html.includes('data-runtime="' + (arch === 'blackwell' ? 'dlss-nr' : 'dlss-nr-compat') + '"'))
     assert.equal(html.match(/data-runtime=/g).length, 2)

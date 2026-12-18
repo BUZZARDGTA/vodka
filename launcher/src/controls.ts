@@ -100,8 +100,8 @@ export const launchFields: LaunchFieldMeta[] = [
   },
   {
     key: 'perfOverlay',
-    label: 'Performance Overlay',
-    description: 'Press F9 to show FPS, frame time and VRAM use.',
+    label: 'Performance overlay',
+    description: 'Press F9 to cycle through the compact overlay, the full overlay with a frame time graph, and Off.',
     control: 'toggle',
   },
   {
@@ -392,63 +392,63 @@ export const autoCenterOptions: SegmentedOption[] = [
 // This changes how on-foot bindings are interpreted. It has no key capture.
 export const autoPadLayoutControl = {
   key: 'autoPadLayout',
-  label: 'Automatic controller layout',
+  label: 'Match controller layout',
   description: 'Matches keyboard keys to your in-game controller layout.',
 } as const
 
 export const keybindGroups: KeybindGroupMeta[] = [
   {
-    title: 'Native PC Actions',
+    title: 'Extra PC keys',
     actions: [
-      { key: 'Headlights', label: 'Headlights', pad: 'Native action', description: 'Toggles vehicle headlights without ducking (H by default).' },
-      { key: 'QuickThrow', label: 'Quick Throw / Detonate', pad: 'Native action', description: 'Throws equipped throwable while aiming and detonates explosives (G by default).' },
-      { key: 'SwitchShoulder', label: 'Swap Camera Shoulder', pad: 'Native action', description: 'Swaps left/right aiming shoulder without jumping (X by default).' },
-      { key: 'Dive', label: 'Dive Underwater', pad: 'Native action', description: 'Dives underwater while swimming (Ctrl by default).' },
-      { key: 'VehicleAim', label: 'Drive-By Aim', pad: 'Native action', description: 'Aims from cars and boats without braking or opening the Weapon Wheel (RMB by default).' },
-      { key: 'Focus', label: 'Focus / Special Ability', pad: 'LS+RS', description: 'Single-button Focus / Special trigger (CapsLock or Mouse4 by default).' },
+      { key: 'Headlights', label: 'Headlights', pad: 'PC key', description: 'Toggles vehicle headlights without ducking (H by default).' },
+      { key: 'QuickThrow', label: 'Quick throw / Detonate', pad: 'PC key', description: 'Throws equipped throwable while aiming and detonates explosives (G by default).' },
+      { key: 'SwitchShoulder', label: 'Switch shoulder', pad: 'PC key', description: 'Swaps left/right aiming shoulder without jumping (X by default).' },
+      { key: 'Dive', label: 'Dive underwater', pad: 'PC key', description: 'Dives underwater while swimming (Ctrl by default).' },
+      { key: 'VehicleAim', label: 'Aim from vehicle', pad: 'PC key', description: 'Aims from cars and boats without braking or opening the Weapon Wheel (RMB by default).' },
+      { key: 'Focus', label: 'Focus / Special ability', pad: 'LS+RS', description: 'Single-button Focus / Special trigger (CapsLock or Mouse4 by default).' },
     ],
   },
   {
-    title: 'Vehicles & Aircraft',
+    title: 'Vehicles and aircraft',
     actions: [
       { key: 'Horn', label: 'Horn', pad: 'LS', description: '' },
       { key: 'Handbrake', label: 'Handbrake', pad: 'Car A', description: 'Car handbrake while driving; Space stays Jump on foot and boats.' },
-      { key: 'AircraftYawLeft', label: 'Aircraft Yaw Left', pad: 'Air X', description: 'Rudder yaw left while flying planes, helicopters, or blimps (Q by default).' },
-      { key: 'AircraftYawRight', label: 'Aircraft Yaw Right', pad: 'Air B', description: 'Rudder yaw right while flying planes, helicopters, or blimps (E by default).' },
-      { key: 'AircraftPitchForward', label: 'Aircraft Pitch Forward', pad: 'LS Up', description: 'Lower the nose. Bind both pitch directions to use forward/back for throttle.' },
-      { key: 'AircraftPitchBack', label: 'Aircraft Pitch Back', pad: 'LS Down', description: 'Raise the nose. Clear either pitch direction to restore forward/back for pitch.' },
-      { key: 'AircraftGear', label: 'Aircraft Landing Gear', pad: 'LS', description: 'Toggle landing gear while piloting. This key takes priority over Quick Throw.' },
+      { key: 'AircraftYawLeft', label: 'Aircraft yaw left', pad: 'Air X', description: 'Rudder yaw left while flying planes, helicopters, or blimps (Q by default).' },
+      { key: 'AircraftYawRight', label: 'Aircraft yaw right', pad: 'Air B', description: 'Rudder yaw right while flying planes, helicopters, or blimps (E by default).' },
+      { key: 'AircraftPitchForward', label: 'Aircraft pitch forward', pad: 'LS Up', description: 'Lower the nose. Bind both pitch directions to use forward/back for throttle.' },
+      { key: 'AircraftPitchBack', label: 'Aircraft pitch back', pad: 'LS Down', description: 'Raise the nose. Clear either pitch direction to restore forward/back for pitch.' },
+      { key: 'AircraftGear', label: 'Landing gear', pad: 'LS', description: 'Toggle landing gear while piloting. This key takes priority over Quick Throw.' },
     ],
   },
   {
-    title: 'Movement & Sprint',
+    title: 'Movement and sprint',
     actions: [
-      { key: 'MoveUp', label: 'Move Forward / Accelerate', pad: 'LS Up', description: '' },
-      { key: 'MoveDown', label: 'Move Backward / Brake', pad: 'LS Down', description: '' },
-      { key: 'MoveLeft', label: 'Move Left / Steer Left', pad: 'LS Left', description: '' },
-      { key: 'MoveRight', label: 'Move Right / Steer Right', pad: 'LS Right', description: '' },
-      { key: 'Sprint', label: 'Auto-Sprint Key (Optional)', pad: 'Sprint', description: '' },
+      { key: 'MoveUp', label: 'Move forward / Accelerate', pad: 'LS Up', description: '' },
+      { key: 'MoveDown', label: 'Move backward / Brake', pad: 'LS Down', description: '' },
+      { key: 'MoveLeft', label: 'Move left / Steer left', pad: 'LS Left', description: '' },
+      { key: 'MoveRight', label: 'Move right / Steer right', pad: 'LS Right', description: '' },
+      { key: 'Sprint', label: 'Auto-sprint (optional)', pad: 'Sprint', description: '' },
     ],
   },
   {
-    title: 'Combat & Actions',
+    title: 'Combat and actions',
     actions: [
       { key: 'RT', label: 'Fire / Attack', pad: 'RT', description: 'Fire or accelerate. Hold O (+ 9/0) for partial trigger pressure.' },
       { key: 'LT', label: 'Aim / Brake', pad: 'LT', description: 'Aim or brake. Hold U (+ 7/8) for partial trigger pressure.' },
       { key: 'A', label: 'Run / Sprint / Confirm', pad: 'A', description: 'Shift sprints. Enter confirms menus.' },
       { key: 'B', label: 'Reload / Cancel / Melee', pad: 'B', description: '' },
-      { key: 'X', label: 'Jump / Climb / Boat Jump', pad: 'X', description: '' },
-      { key: 'Y', label: 'Enter / Exit Vehicle', pad: 'Y', description: '' },
-      { key: 'LB', label: 'Weapon Wheel', pad: 'LB', description: 'Hold Tab for Weapon Wheel (mouse selects; scroll cycles items).' },
-      { key: 'RB', label: 'Cover / Car Fire', pad: 'RB', description: '' },
+      { key: 'X', label: 'Jump / Climb / Boat jump', pad: 'X', description: '' },
+      { key: 'Y', label: 'Enter / Exit vehicle', pad: 'Y', description: '' },
+      { key: 'LB', label: 'Weapon wheel', pad: 'LB', description: 'Hold Tab for Weapon Wheel (mouse selects; scroll cycles items).' },
+      { key: 'RB', label: 'Take cover / Fire from vehicle', pad: 'RB', description: '' },
       { key: 'LS', label: 'Crouch / Gear', pad: 'LS', description: 'Ctrl and Shift only lean while driving.' },
-      { key: 'RS', label: 'Look Behind', pad: 'RS', description: 'Look behind on foot and in vehicles (C or Middle Click).' },
+      { key: 'RS', label: 'Look behind', pad: 'RS', description: 'Look behind on foot and in vehicles (C or Middle Click).' },
     ],
   },
   {
-    title: 'Menus & D-Pad',
+    title: 'Phone and menus',
     actions: [
-      { key: 'Menu', label: 'Pause Menu', pad: 'Menu', description: '' },
+      { key: 'Menu', label: 'Pause menu', pad: 'Menu', description: '' },
       { key: 'View', label: 'Map / View', pad: 'View', description: 'Opens the map. Hold D-Pad Down + Space to cycle cameras.' },
       { key: 'DpadUp', label: 'D-Pad Up / Phone', pad: 'D-Up', description: 'Opens phone / navigates up.' },
       { key: 'DpadDown', label: 'D-Pad Down', pad: 'D-Down', description: 'Hold for Quick Navigation. Press Space while holding to cycle cameras.' },
@@ -457,14 +457,14 @@ export const keybindGroups: KeybindGroupMeta[] = [
     ],
   },
   {
-    title: 'Minigame Right-Stick Controls',
+    title: 'Minigame right stick controls',
     collapsible: true,
     actions: [
       { key: 'RightStickMouse', label: 'Hold for Mouse Right-Stick', pad: '360\u00b0 RS', description: 'Hold to steer the right stick with mouse during minigames.' },
-      { key: 'LookUp', label: 'Right Stick Up', pad: 'RS Up', description: 'Keyboard Right Stick up fallback (I by default).' },
-      { key: 'LookDown', label: 'Right Stick Down', pad: 'RS Down', description: 'Keyboard Right Stick down fallback (K by default).' },
-      { key: 'LookLeft', label: 'Right Stick Left', pad: 'RS Left', description: 'Keyboard Right Stick left fallback (J by default).' },
-      { key: 'LookRight', label: 'Right Stick Right', pad: 'RS Right', description: 'Keyboard Right Stick right fallback (L by default).' },
+      { key: 'LookUp', label: 'Right stick up', pad: 'RS Up', description: 'Keyboard Right Stick up fallback (I by default).' },
+      { key: 'LookDown', label: 'Right stick down', pad: 'RS Down', description: 'Keyboard Right Stick down fallback (K by default).' },
+      { key: 'LookLeft', label: 'Right stick left', pad: 'RS Left', description: 'Keyboard Right Stick left fallback (J by default).' },
+      { key: 'LookRight', label: 'Right stick right', pad: 'RS Right', description: 'Keyboard Right Stick right fallback (L by default).' },
     ],
   },
 ]
@@ -566,7 +566,7 @@ export const advancedOverrideFields: string[] = ['mfgUnlocker', 'ultimateEdition
 
 /** Friendly player-facing description overrides for common settings.ini fields. */
 export const friendlyDescriptions: Record<string, string> = {
-  perf_alerts: 'Shows a top warning when VRAM or shaders slow FPS. Press F11 to hide.',
+  perf_alerts: 'Auto warns when memory or shader compilation slows the game. Always shows what limits FPS. F11 dismisses a warning.',
   first_person: 'First-person camera on foot and in vehicles. Press F7 to toggle.',
   first_person_fov: 'Wider or narrower camera view in first person.',
   rain_fix: 'Overrides Rain Fix live in game (Auto follows launcher).',
@@ -711,8 +711,8 @@ export const segmentedTitleControls: Record<string, SegmentedOption[]> = {
   ],
   texture_detail: [
     { value: 'default', label: 'Full', matches: ['default', 'full'] },
-    { value: '1 level down', label: '−1 Level' },
-    { value: '2 levels down', label: '−2 Levels' },
+    { value: '1 level down', label: 'Half' },
+    { value: '2 levels down', label: 'Quarter' },
   ],
   taa: [
     { value: 'default', label: 'Auto' },
@@ -728,25 +728,25 @@ export function isBinarySwitchDef(def: Definition): boolean {
 }
 
 export function advancedGroup({ key }: Definition): string {
-  if (key.includes('shadow') || key.startsWith('rt_') || key === 'bvh_quality') return 'Shadows & Ray Tracing'
+  if (key.includes('shadow') || key.startsWith('rt_') || key === 'bvh_quality') return 'Shadows and ray tracing'
   if (
     /(lighting|illumination|transmission|subsurface|volumetrics|lens_flares|timecycle)/.test(key) &&
     !key.startsWith('water_')
   ) {
-    return 'Lighting & Global Illumination'
+    return 'Lighting and fog'
   }
-  if (/(water|mirror|reflection|ssro)/.test(key)) return 'Water & Reflections'
-  if (key.startsWith('vehicle_') || key.startsWith('ped_')) return 'World, Vehicles & Peds'
-  if (/(lod|texture|tex_|mip|cull|imposter)/.test(key) && !key.startsWith('weapon_')) return 'LOD & Streaming'
-  return 'World, Vehicles & Peds'
+  if (/(water|mirror|reflection|ssro)/.test(key)) return 'Water and reflections'
+  if (key.startsWith('vehicle_') || key.startsWith('ped_')) return 'World, vehicles and people'
+  if (/(lod|texture|tex_|mip|cull|imposter)/.test(key) && !key.startsWith('weapon_')) return 'Textures and distance'
+  return 'World, vehicles and people'
 }
 
 export const advancedGroups = [
-  'Shadows & Ray Tracing',
-  'Lighting & Global Illumination',
-  'Water & Reflections',
-  'LOD & Streaming',
-  'World, Vehicles & Peds',
+  'Shadows and ray tracing',
+  'Lighting and fog',
+  'Water and reflections',
+  'Textures and distance',
+  'World, vehicles and people',
 ]
 
 export const runtimeHighlights: Record<string, string> = {

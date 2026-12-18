@@ -118,7 +118,7 @@ function measure(hw: Hardware | undefined, launch: LaunchOptions, values: Values
     m.rr[tier] - (s.dlssInt8 !== 'off' ? m.int8_discount : 0) + extra, 'experimental')
   if (nvidia && enabled && s.neuralRendering === 'on' && !linux) {
     const nr = ['25%', '50%', '75%'].includes(s.neuralRenderingScale) ? parseInt(s.neuralRenderingScale) / 100 : 1
-    add('neural_rendering', 'Neural rendering',
+    add('neural_rendering', 'Neural Rendering',
       m.neural_base + round(m.neural_rate * (out / (m.output_pixels / 1e6)) * nr * nr), 'experimental')
   }
   // An imported DLSS preference falls back to FSR without changing the saved signature.
@@ -128,7 +128,7 @@ function measure(hw: Hardware | undefined, launch: LaunchOptions, values: Values
   const alternate = fallback || ['fsr', 'xess'].includes(s.frameGenerator)
   if (fg) add('frame_generation', 'Frame generation', fg + (alternate ? m.alternate_generator : 0) + extra, 'feature')
   if (nvidia && enabled && s.frameWarp === 'on' && (!fg || !alternate)) {
-    add('frame_warp', 'Reflex 2 Frame Warp',
+    add('frame_warp', 'Reflex Frame Warp',
       (fg ? m.warp_with_fg : m.warp) + Math.max(0, round(delta * m.warp_rate)), 'experimental')
   }
 

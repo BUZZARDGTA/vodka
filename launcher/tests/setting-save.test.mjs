@@ -4,6 +4,7 @@ import test from 'node:test'
 import ts from 'typescript'
 import { launcherScript, statements } from './launcher-source.mjs'
 import { fovSlider, friendlyDescriptions, hdrSliderFields, percentageKeys, segmentedTitleControls, titleSwitchOff } from '../src/controls.ts'
+import { settingCopy } from '../src/pages/settings/copy.ts'
 import { vendor } from '../src/runtimePlan.ts'
 
 // Evaluate the real launcher handlers without booting Tauri (same pattern as rollback.test.mjs).
@@ -30,7 +31,7 @@ function launcher(hardware, saved) {
       ['frame_generation', { key: 'frame_generation', label: 'Frame generation' }], ['frame_generator', { key: 'frame_generator', label: 'Frame generator' }],
       ['hdr', { label: 'HDR' }], ['display_mode', { label: 'Display mode' }], ['texture_detail', { label: 'Texture detail' }],
     ]),
-    friendlyDescriptions, hdrSliderFields, segmentedTitleControls, titleSwitchOff, t: text => text, flashes: [],
+    settingCopy, friendlyDescriptions, hdrSliderFields, segmentedTitleControls, titleSwitchOff, t: text => text, flashes: [],
     vendor, hardware, hardwarePending: true,
     flushSettingWrites(message) {
       state.flashes.push(message)
@@ -213,7 +214,7 @@ test('manual multipliers and INT8 changes save only the effective unlocker and r
 })
 
 test('the save confirmation names the selected default option', () => {
-  for (const [key, label] of [['frame_generation', 'Frame generation'], ['display_mode', 'Display mode'], ['texture_detail', 'Texture detail']]) {
+  for (const [key, label] of [['frame_generation', 'Frame generation'], ['display_mode', 'Display mode'], ['texture_detail', 'Texture quality']]) {
     const app = launcher(nvidia, {})
     const clicked = segmentedTitleControls[key].find(opt => opt.value === 'default')
     assert.notEqual(clicked.label, 'Auto')
@@ -255,11 +256,13 @@ test('HDR controls remain gated and use the runtime choices in the split rendere
 
 test('save feedback follows non-default option labels and retains ordinary Auto labels', () => {
   for (const [key, value, label] of [
-    ['upscaler', 'off', 'Game Default (TAAU)'], ['taa', '0', 'Off'], ['taa', '1', 'On'], ['taa', '2', 'On (alternate)'], ['motion_blur', 'default', 'Auto'],
+    ['texture_detail', '1 level down', 'Half'], ['texture_detail', '2 levels down', 'Quarter'],
+    ['perf_alerts', 'always', 'Always'], ['upscaler', 'off', 'Game Default (TAAU)'], ['taa', '0', 'Off'], ['taa', '1', 'On'], ['taa', '2', 'On (alternate)'], ['motion_blur', 'default', 'Auto'],
   ]) {
     const app = launcher(nvidia, {})
     app.saveTitleSetting(key, value)
-    assert.deepEqual(app.flashes, [key + ': ' + label])
+    assert.deepEqual(app.flashes, [settingCopy[key].label + ': ' + label])
+    assert.equal(app.batch[key], value)
   }
 })
 

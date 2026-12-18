@@ -332,6 +332,7 @@ dependencies = [
  "larp-gpu",
  "larp-loader",
  "larp-opus",
+ "larp-overlay",
  "larp-pe",
  "larp-tracy",
  "opus-pure",

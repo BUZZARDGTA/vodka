@@ -106,7 +106,6 @@ function relabel(row: HTMLElement, key: string, items: HTMLButtonElement[]): voi
     }
   }
   const labels: Record<string, string[]> = {
-    texture_detail: ['High', 'Medium', 'Low'],
     reflex: ['Auto', 'Off', 'On', 'On + Boost'],
     prompts: ['Auto', 'Keyboard', 'Xbox', 'PlayStation'],
     vehicleAutoCenter: ['1.5 s', 'Off', 'Console'],
@@ -268,7 +267,7 @@ function renderCosts(key: string, impact: NonNullable<SettingCopy['impact']>): s
     rows.push(raisesFps.includes(key) ? [t('Raises FPS'), level(key === 'frame_generation' ? 3 : load)]
       : [affectsFps.includes(key) ? t('Affects FPS') : t('Lowers FPS'), level(load)])
   }
-  if (impact.Latency) rows.push([lowersLag.includes(key) ? t('Lowers input lag') : t('Adds input lag'), level(impact.Latency)])
+  if (impact.Latency) rows.push([lowersLag.includes(key) ? t('Lowers input delay') : t('Adds input delay'), level(impact.Latency)])
   if (impact.VRAM) {
     const gb = currentFit().segments.find(segment => segment.id === key)?.gb
     rows.push([t('Uses VRAM'), gb ? t('{0} GB', gb.toLocaleString(getLanguage(),

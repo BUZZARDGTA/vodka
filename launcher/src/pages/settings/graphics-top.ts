@@ -49,10 +49,10 @@ export function showPreset(id?: string): void {
   const preset = id === 'custom' ? undefined : presets.find(item => item.id === id) ?? presets.find(matchesPreset)
   document.querySelector('.setting-row.focused')?.classList.remove('focused')
   const value = (key: string) => preset?.settings[key] ?? settingValue(key)
-  const textures = ({ '1 level down': 'Medium', '2 levels down': 'Low' } as Record<string, string>)[value('texture_detail')] ?? 'High'
+  const textures = value('texture_detail')
   const facts: [string, string][] = [
     ['upscaler_mode', formatChoiceLabel(preset ? value('upscaler_mode') : displayChoice('upscaler_mode'))],
-    ['texture_detail', t(textures)],
+    ['texture_detail', formatChoiceLabel(textures === 'default' ? 'full' : textures)],
     ...['draw_scale', 'crowd_density', 'traffic_density'].map(key => [key, formatSliderReadout(key, value(key)).text] as [string, string]),
   ]
   info.dataset.preset = preset?.id ?? 'custom'

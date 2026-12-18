@@ -5,6 +5,12 @@ use crate::geometry::Size;
 use crate::theme::Theme;
 use crate::{Limiter, Vram};
 
+mod draw;
+mod graph;
+mod layout;
+
+use layout::Layout;
+
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct PerfView {
     /// The version of the `vodka.exe` that runs.
@@ -81,11 +87,92 @@ pub struct Pipelines {
 
 impl PerfView {
     pub fn size(&self) -> Size {
-        todo!("perf: size")
+        Layout::new(self).size
     }
 
     pub fn draw(&self, theme: &Theme, scale: f32) -> Picture {
-        let _ = (theme, scale);
-        todo!("perf: draw")
+        Layout::new(self).draw(theme, scale)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use super::layout::Block;
+    use crate::Pool;
+
+    fn check_size(view: &PerfView, scale: f32) {
+        let size = view.size();
+        let picture = view.draw(&Theme::EMBER, scale);
+        assert_eq!(picture.width, (size.width * scale).round() as u32);
+        assert_eq!(picture.height, (size.height * scale).round() as u32);
+        assert_eq!(picture.pixels.len(), (picture.width * picture.height) as usize);
+    }
+
+    #[test]
+    fn optional_blocks_take_space_only_when_present() {
+        let mut v = PerfView {
+            version: "0.7.8-beta.4".into(),
+            fps: Some(61.0),
+            frame_ms: Some(16.5),
+            render: Some(([1280, 720], [1920, 1080])),
+            lows: Some(Lows { one_percent_ms: 19.6, tenth_percent_ms: 26.3, longest_ms: 41.7 }),
+            ..PerfView::default()
+        };
+        assert_eq!(v.size(), Size::new(280.0, 119.0));
+        check_size(&v, 1.23);
+        v.frame_generation = Some(FrameGeneration { backend: "DLSS".into(), ratio: 2.0, fps: 124.0 });
+        let with_fg = v.size().height;
+        assert!(with_fg > 119.0);
+        v.limiter = Some(Limiter {
+            headline: "VRAM nearly full".into(), figure: None, tip: Some("Lower texture quality".into()), urgent: true,
+        });
+        assert!(v.size().height > with_fg);
+        check_size(&v, 0.82);
+        v.full = Some(Box::default());
+        let sparse = Layout::new(&v);
+        assert_eq!(sparse.size.width, 316.0);
+        assert!(!sparse.blocks.iter().any(|(_, b)| matches!(b, Block::Graph(_) | Block::Memory(_))));
+        assert!(sparse.blocks.iter().any(|(_, b)| matches!(b, Block::Lows(_))));
+        let before = sparse.size.height;
+        let full = v.full.as_mut().unwrap();
+        full.cpu = Some(Cpu { own: 46.0, pc: 92.0, busiest_thread: Some(90.0) });
+        full.vram = Some(Vram { target: Some(7 << 30), budget: 8 << 30, ..Vram::default() });
+        let layout = Layout::new(&v);
+        assert!(layout.size.height > before);
+        assert_eq!(layout.blocks.iter().filter(|(_, b)| matches!(b, Block::Meter { warn: true, .. })).count(), 2);
+        assert!(layout.blocks.iter().any(|(_, b)| matches!(b, Block::Line { label: "Windows budget", .. })));
+        for n in [0, 1, 5, 120] {
+            v.full.as_mut().unwrap().frames_ms = vec![5.0; n];
+            check_size(&v, 1.17);
+        }
+    }
+
+    #[test]
+    fn extremes_and_long_text_render() {
+        let long = "A very long name × ".repeat(20);
+        let v = PerfView {
+            version: long.clone(),
+            fps: Some(f32::MAX),
+            frame_ms: Some(f32::INFINITY),
+            frame_generation: Some(FrameGeneration { backend: long.clone(), ratio: 4.0, fps: 9999.0 }),
+            render: Some(([u32::MAX; 2], [u32::MAX; 2])),
+            lows: Some(Lows { one_percent_ms: 0.0, tenth_percent_ms: f32::NAN, longest_ms: f32::MAX }),
+            limiter: Some(Limiter { headline: long.clone(), figure: None, tip: Some(long.clone()), urgent: true }),
+            full: Some(Box::new(Full {
+                frames_ms: vec![5.0, 5.0, f32::MAX, 500.0, f32::NAN, -1.0, f32::INFINITY],
+                gpu_percent: Some(f32::NAN),
+                ram: u64::MAX,
+                vram: Some(Vram {
+                    used: u64::MAX, target: Some(1), budget: 0,
+                    pools: vec![Pool { name: long.clone(), bytes: u64::MAX }; 3],
+                }),
+                shared: Some((u64::MAX, 0)),
+                frame_warp: Some(FrameWarp::Note { text: long, problem: true }),
+                pipelines: Pipelines { ready: u64::MAX, making: u64::MAX, queued: u64::MAX },
+                ..Full::default()
+            })),
+        };
+        check_size(&v, 1.0);
     }
 }

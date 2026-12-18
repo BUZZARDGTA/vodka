@@ -105,6 +105,8 @@ fn clear_map_inputs() {
 /// Discard any gesture interrupted by focus loss or the F10 overlay.
 pub(super) fn cancel() {
     lock(&UI).sync(UiMode::None);
+    // A hover waiting for the title's next frame belongs to the old menu.
+    HOVER_TAKEN.store(HOVER_SEQ.load(Ordering::Acquire), Ordering::Release);
 }
 
 /// Real host gamepad input arrived: yield the map cursor back to the controller

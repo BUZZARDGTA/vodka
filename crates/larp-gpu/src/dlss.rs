@@ -132,6 +132,11 @@ fn asked_upscaler() -> u32 {
     resolve_upscaler(ASKED_UPSCALER.load(Relaxed), ready)
 }
 
+/// The backend Auto would use with the runtimes already prepared for this run.
+pub fn default_upscaler() -> u32 {
+    evidence_upscaler(None, false)
+}
+
 fn resolve_upscaler(requested: u32, available: impl Fn(u32) -> bool) -> u32 {
     match requested {
         DEFAULT => [DLSS, FSR].into_iter().find(|&u| available(u)).unwrap_or(OWN),

@@ -167,7 +167,7 @@ test('both DLSS 5 spellings find neural rendering and its resolution in every la
     for (const [language] of LAUNCHER_LANGUAGES) {
       if (language === 'auto') continue
       await setLanguage(language, null)
-      assert.doesNotMatch(t('Neural rendering'), /DLSS 5/, language)
+      assert.doesNotMatch(t('Neural Rendering'), /DLSS 5/, language)
       for (const query of ['DLSS5', 'dlss5', 'DLSS 5']) {
         for (const key of ['neural_rendering', 'neural_rendering_scale']) {
           assert.ok(matchesTerms(searchAliases(key), searchTerms(query)), [language, key, query].join(' '))
