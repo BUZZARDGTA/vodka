@@ -91,7 +91,7 @@ function dismissSplashNow(): void {
   splash.classList.add('is-leaving')
   const cleanup = () => splash.remove()
   splash.addEventListener('transitionend', cleanup, { once: true })
-  window.setTimeout(cleanup, 360)
+  window.setTimeout(cleanup, 240)
 }
 
 function scheduleSplashDismiss(): void {
@@ -101,8 +101,8 @@ function scheduleSplashDismiss(): void {
     return
   }
   if (splashStartedAt === null) return
-  // Let Dawn complete its 80ms delay + 483ms animation + ~220ms hold before dissolving.
-  const remaining = Math.max(0, 780 - (performance.now() - splashStartedAt))
+  // Dissolve as soon as Dawn's 483ms animation completes (no extra hold).
+  const remaining = Math.max(0, 490 - (performance.now() - splashStartedAt))
   window.setTimeout(dismissSplashNow, remaining)
 }
 
@@ -119,9 +119,9 @@ function startBootSplash(): void {
     splash.classList.add('is-playing')
     splashStartedAt = performance.now()
     scheduleSplashDismiss()
-    window.setTimeout(dismissSplashNow, 2500)
+    window.setTimeout(dismissSplashNow, 1800)
   }
-  const kick = () => requestAnimationFrame(() => requestAnimationFrame(begin))
+  const kick = () => requestAnimationFrame(begin)
   if (document.visibilityState === 'hidden') {
     document.addEventListener('visibilitychange', () => {
       if (document.visibilityState !== 'hidden') kick()
