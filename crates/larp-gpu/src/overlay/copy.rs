@@ -156,6 +156,13 @@ pub(super) fn prepare(
 }
 
 impl Prepared {
+    fn intersects(&self, other: &Self) -> bool {
+        let a = self.footprint.Footprint;
+        let b = other.footprint.Footprint;
+        self.fit.x < other.fit.x + b.Width && other.fit.x < self.fit.x + a.Width
+            && self.fit.y < other.fit.y + b.Height && other.fit.y < self.fit.y + a.Height
+    }
+
     fn copy(&self, list: &ID3D12GraphicsCommandList) {
         let buffer = self.buffer.as_ref().unwrap();
         let from = D3D12_TEXTURE_COPY_LOCATION {
@@ -232,12 +239,26 @@ pub(crate) fn record(
     let mut batch = Batch::default();
     let mut room = Room::default();
     let menu = super::menu_shown();
+    // A scale change can leave the previous raster on screen until its
+    // replacement is ready. Test against the exact panel we will draw last.
+    let mut middle = if menu {
+        Place::Middle.panel(host, Output::new(Place::Middle, (width, height)), room)
+    } else {
+        None
+    };
     for place in PLACES {
         if menu && matches!(place, Place::Top | Place::Alert) {
             continue;
         }
         let output = Output::new(place, (width, height));
-        let Some((panel, job)) = place.panel(host, output, room) else { continue };
+        let prepared = match place {
+            Place::Middle => middle.take(),
+            _ => place.panel(host, output, room),
+        };
+        let Some((panel, job)) = prepared else { continue };
+        if place == Place::Corner && middle.as_ref().is_some_and(|(menu, _)| panel.intersects(menu)) {
+            continue;
+        }
         let Some(first) = panel.upload.begin() else { continue };
         if batch.panels.is_empty() {
             pass.begin(list, host.rtv(0, Some(back), None), &pipeline);
@@ -262,12 +283,54 @@ pub(crate) fn record(
 mod tests {
     use super::*;
 
+    fn prepared(fit: Fit, width: u32, height: u32) -> Prepared {
+        let mut footprint = D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default();
+        footprint.Footprint.Width = width;
+        footprint.Footprint.Height = height;
+        Prepared { buffer: None, pool: Weak::new(), footprint, upload: Upload::default(), fit }
+    }
+
+    #[test]
+    fn only_overlapping_huds_hide_behind_settings() {
+        use crate::overlay::fit;
+        use larp_overlay::{PerfView, Size, settings::SIZE};
+        let screen = (2560, 1440);
+        let raster = |size: Size, fit: Fit| {
+            prepared(fit, (size.width * fit.scale).round() as u32, (size.height * fit.scale).round() as u32)
+        };
+        let settings = |percent| raster(SIZE, fit::settings(screen, percent).unwrap());
+        let large = settings(115);
+        let small = settings(75);
+        let mut view = PerfView { fps: Some(40.0), ..Default::default() };
+        let compact = view.size();
+        view.full = Some(Default::default());
+        view.frames_ms = vec![25.0; 40];
+        let full = view.size();
+        for position in [PanelPosition::TopLeft, PanelPosition::TopRight,
+                         PanelPosition::BottomLeft, PanelPosition::BottomRight] {
+            let hud = |size, zoom| raster(size, fit::corner(screen, size, zoom, position).unwrap());
+            assert!(hud(full, 100).intersects(&large));
+            assert!(!hud(full, 100).intersects(&small));
+            assert!(!hud(compact, 75).intersects(&large));
+        }
+        assert_eq!(PLACES.last(), Some(&Place::Middle));
+    }
+
+    #[test]
+    fn touching_edges_leave_the_hud_visible_but_one_shared_pixel_hides_it() {
+        let panel = |x, y| prepared(Fit { x, y, scale: 1.0, most: 1.0 }, 100, 60);
+        let menu = panel(100, 60);
+        for (x, y) in [(0, 60), (200, 60), (100, 0), (100, 120)] {
+            assert!(!panel(x, y).intersects(&menu));
+        }
+        for (x, y) in [(1, 1), (199, 1), (1, 119), (199, 119), (100, 60)] {
+            assert!(panel(x, y).intersects(&menu));
+        }
+    }
+
     #[test]
     fn discarded_lists_retry_and_submitted_textures_are_read_only() {
-        let panel = Arc::new(Prepared {
-            buffer: None, pool: Weak::new(), footprint: Default::default(),
-            upload: Upload::default(), fit: Fit { x: 0, y: 0, scale: 1.0, most: 1.0 },
-        });
+        let panel = Arc::new(prepared(Fit { x: 0, y: 0, scale: 1.0, most: 1.0 }, 1, 1));
         let record = || Batch {
             panels: vec![(panel.clone(), panel.upload.begin().unwrap())],
             menu: None,

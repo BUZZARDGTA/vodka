@@ -86,7 +86,7 @@ const HEAVY_COMPILE: u64 = 10;
 const FLOOD_COMPILE: u64 = 20;
 /// The GPU's busy share (percent) from which it is the limit.
 const GPU_BOUND_BUSY: f32 = 85.0;
-/// The share of the frame cap at which the cap is the limit.
+/// The share of the frame cap that confirms the cap is the limit.
 const CAP_SHARE: f32 = 0.95;
 /// The share of the frame cap under which capped frames suffer.
 const CAP_IMPAIRED: f32 = 0.90;
@@ -352,6 +352,27 @@ pub fn diagnose(s: &AdvisorSample) -> Diagnosis {
     } else {
         Diagnosis::CpuBound { busy, frame_generation: s.frame_generation, upscaling: s.upscaling }
     }
+}
+
+/// The advisor counts whole game frames every half second. Even 19 frames
+/// in 501 ms fall just below 95% of a 40 FPS cap. Allow one healthy dip
+/// after a confirmed cap, without carrying that grace into the next tick.
+fn live_diagnosis(s: &AdvisorSample, previous_cap: &mut Option<u32>) -> Diagnosis {
+    let previous = previous_cap.take();
+    let diagnosis = diagnose(s);
+    match diagnosis {
+        Diagnosis::FrameCap { cap } => *previous_cap = Some(cap),
+        Diagnosis::CpuBound { .. } | Diagnosis::GpuBound { .. } => {
+            if let Some(cap) = previous
+                && s.cap == Some(cap)
+                && s.fps.is_some_and(|fps| fps >= cap as f32 * CAP_IMPAIRED)
+            {
+                return Diagnosis::FrameCap { cap };
+            }
+        }
+        _ => {}
+    }
+    diagnosis
 }
 
 fn gb(bytes: u64) -> f64 {
@@ -856,11 +877,12 @@ pub fn status() -> String {
 /// The worker's state, shared with [`hotkey`].
 struct Shared {
     alerts: Alerts,
+    previous_cap: Option<u32>,
     /// The banner given to the overlay last.
     drawn: Option<Notice>,
 }
 
-static STATE: Mutex<Shared> = Mutex::new(Shared { alerts: Alerts::new(), drawn: None });
+static STATE: Mutex<Shared> = Mutex::new(Shared { alerts: Alerts::new(), previous_cap: None, drawn: None });
 
 /// [`DISMISS_KEY`] was pressed (`larp_hle`'s gameinput). Whether it did
 /// anything; if not the title keeps the key.
@@ -884,6 +906,7 @@ fn reset() {
     let drawn = {
         let mut state = STATE.lock().unwrap_or_else(|e| e.into_inner());
         state.alerts = Alerts::new();
+        state.previous_cap = None;
         state.drawn.take()
     };
     if drawn.is_some() {
@@ -924,7 +947,9 @@ fn run() {
         let result = std::panic::catch_unwind(|| {
             if presented == 0 {
                 // Nothing presented: nothing to draw on, nothing queried.
-                STATE.lock().unwrap_or_else(|e| e.into_inner()).alerts.pause();
+                let mut state = STATE.lock().unwrap_or_else(|e| e.into_inner());
+                state.previous_cap = None;
+                state.alerts.pause();
             } else {
                 if stamped.get().is_none()
                     && !crate::pipeline::startup_active()
@@ -948,6 +973,7 @@ fn tick(now: Instant, fps: Option<f32>) {
     if mode == Mode::Off && !watched {
         publish(None);
         let mut state = STATE.lock().unwrap_or_else(|e| e.into_inner());
+        state.previous_cap = None;
         state.alerts.step(now, [None; KINDS.len()], mode);
         if state.drawn.take().is_some() {
             super::hide_alert();
@@ -955,9 +981,9 @@ fn tick(now: Instant, fps: Option<f32>) {
         return;
     }
     let sample = gather(fps);
-    let diagnosis = diagnose(&sample);
-    publish(Some(diagnosis));
     let mut state = STATE.lock().unwrap_or_else(|e| e.into_inner());
+    let diagnosis = live_diagnosis(&sample, &mut state.previous_cap);
+    publish(Some(diagnosis));
     let previous = state.alerts.shown;
     state.alerts.step_sample(now, &sample, mode);
     // The bar would repeat the progress card right above it.
@@ -1167,6 +1193,44 @@ mod tests {
     /// Steady at a 60 FPS cap, the GPU half busy.
     fn capped() -> AdvisorSample {
         AdvisorSample { cap: Some(60), fps: Some(60.0), gpu_busy: Some(50.0), ..healthy() }
+    }
+
+    #[test]
+    fn a_single_short_tick_at_the_real_frame_cap_does_not_flash_cpu_advice() {
+        for frame_generation in [false, true] {
+            let steady = AdvisorSample {
+                cap: Some(40), fps: Some(40.0), gpu_busy: Some(63.0), frame_generation, ..healthy()
+            };
+            let capped = Diagnosis::FrameCap { cap: 40 };
+            let mut previous = None;
+            for fps in [19.0 / 0.501, 37.0, 36.0] {
+                let dip = AdvisorSample { fps: Some(fps), ..steady };
+                assert_eq!(live_diagnosis(&steady, &mut previous), capped);
+                assert_eq!(live_diagnosis(&dip, &mut previous), capped);
+                assert_eq!(live_diagnosis(&steady, &mut previous), capped);
+                assert_eq!(live_diagnosis(&dip, &mut previous), capped);
+                assert!(matches!(live_diagnosis(&dip, &mut previous), Diagnosis::CpuBound { .. }));
+            }
+        }
+    }
+
+    #[test]
+    fn cap_grace_never_masks_a_large_drop_another_cap_or_higher_priority_advice() {
+        let dip = AdvisorSample { fps: Some(56.0), ..capped() };
+        for sample in [
+            AdvisorSample { fps: Some(45.0), ..dip },
+            AdvisorSample { fps: Some(53.9), gpu_busy: Some(96.0), ..dip },
+            AdvisorSample { cap: Some(40), fps: Some(37.0), ..dip },
+            AdvisorSample { cap: None, ..dip },
+            AdvisorSample { fps: None, ..dip },
+            AdvisorSample { pressure_level: 2, ..dip },
+            AdvisorSample { compiling: 10, ..dip },
+            AdvisorSample { commit_left: Some(GB), ..dip },
+        ] {
+            let mut previous = Some(60);
+            assert_eq!(live_diagnosis(&sample, &mut previous), diagnose(&sample), "{sample:?}");
+            assert_eq!(previous, None);
+        }
     }
 
     /// Which alerts' problems `s` has.

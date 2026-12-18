@@ -78,6 +78,17 @@ pub struct Theme {
 }
 
 impl Theme {
+    /// As more of the scene shows through, move secondary ink towards
+    /// the theme's foreground (darker on Paper). Keep captions distinct.
+    pub fn for_opacity(self, percent: u32) -> Self {
+        let amount = (80 - percent.clamp(40, 80)) as f32 / 40.0;
+        Self {
+            muted: self.muted.mix(self.fg, amount * 0.8),
+            subtle: self.subtle.mix(self.fg, amount * 0.6),
+            ..self
+        }
+    }
+
     pub const EMBER: Self = Self {
         bg: Rgb::hex(0x0c0b0a),
         panel: Rgb::hex(0x141210),
@@ -294,6 +305,29 @@ mod tests {
     const PRESETS: [&str; 9] = [
         "ember", "obsidian", "paper", "vice", "ocean", "leonida", "zinc", "chalk", "ink",
     ];
+
+    #[test]
+    fn secondary_ink_gains_contrast_only_below_default_opacity() {
+        for name in PRESETS {
+            let base = Theme::parse(name);
+            for percent in [80, 90, 100] {
+                assert_eq!(base.for_opacity(percent), base, "{name} {percent}");
+            }
+            let mut previous = base;
+            for percent in [70, 60, 50, 40] {
+                let t = base.for_opacity(percent);
+                assert_eq!(Theme { muted: base.muted, subtle: base.subtle, ..t }, base);
+                for bg in [base.bg, base.panel, base.surface] {
+                    assert!(t.muted.contrast(bg) > previous.muted.contrast(bg), "{name} {percent}");
+                    assert!(t.subtle.contrast(bg) > previous.subtle.contrast(bg), "{name} {percent}");
+                    assert!(t.fg.contrast(bg) > t.muted.contrast(bg));
+                    assert!(t.muted.contrast(bg) > t.subtle.contrast(bg));
+                }
+                previous = t;
+            }
+            assert_eq!(base.for_opacity(0), previous);
+        }
+    }
 
     #[test]
     fn translucent_surfaces_keep_premultiplied_edges_and_solid_ink_in_every_preset() {
