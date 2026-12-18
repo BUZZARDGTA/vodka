@@ -53,10 +53,12 @@
 //! While the processor limits the frame rate there is no queue in front of
 //! the card to keep short, and the driver's sleep only delays the next
 //! frame. [`CpuBound`] tells such stretches by the card's idle time, and
-//! the tick then goes without the sleep. The mode and the markers stay.
-//! Only NVAPI allows that: its driver falls back by itself when a frame
-//! brings no sleep. Streamline asks for the sleep and the markers on every
-//! frame, so nothing of this applies to it ([`sl_sleep_now`]).
+//! the tick then goes without the sleep. The driver's low latency mode is
+//! paused with it ([`Frames::pace`]): left on, the driver makes up for the
+//! missing sleep by blocking inside `Present`. The markers go on, and with
+//! them the reports [`CpuBound`] reads. Only NVAPI allows that. Streamline
+//! asks for the sleep and the markers on every frame, so nothing of this
+//! applies to it ([`sl_sleep_now`]).
 //!
 //! The mode is asked for ([`set`]: off, on, or on with boost, which also
 //! holds the card at its highest clock whatever the load) by the layer's
@@ -193,6 +195,20 @@ enum Kind {
     PresentEnd = 5,
 }
 
+impl SleepMode {
+    fn new(low_latency: bool, boost: bool) -> Self {
+        Self {
+            version: version::<Self>(),
+            low_latency: u8::from(low_latency),
+            boost: u8::from(boost),
+            minimum_interval_us: 0,
+            use_markers: 1,
+            use_min_queue_time: 0,
+            reserved: [0; 30],
+        }
+    }
+}
+
 struct Api {
     /// The host device (it lives as long as the process), as NVAPI takes it.
     device: usize,
@@ -202,6 +218,16 @@ struct Api {
     /// Not there with an old driver: Reflex works without it, and the
     /// automatic policy then keeps the sleep.
     latency: Option<unsafe extern "C" fn(*mut c_void, *mut LatencyResults) -> i32>,
+}
+
+impl Api {
+    /// Gives the driver its low latency mode: NVAPI's status.
+    fn give_mode(&self, low_latency: bool, boost: bool) -> i32 {
+        let mut mode = SleepMode::new(low_latency, boost);
+        // SAFETY: the host device and a structure of the version it names.
+        // The mode is the device's: a swap chain made later takes it.
+        unsafe { (self.set_sleep_mode)(self.device as *mut c_void, &mut mode) }
+    }
 }
 
 /// What the driver's low latency mode is asked to be.
@@ -218,7 +244,8 @@ pub enum Mode {
 /// asked to be on.
 static API: OnceLock<Result<Api, String>> = OnceLock::new();
 /// The mode asked for, the one last given to the driver (`NONE` before the
-/// first), and whether the driver has the mode on.
+/// first), and whether the driver took it. A pause while the processor limits
+/// the frame rate changes none of them: it is in [`Frames`] alone.
 static WANTED: AtomicU8 = AtomicU8::new(Mode::On as u8);
 static GIVEN: AtomicU8 = AtomicU8::new(NONE);
 static GIVEN_LIMIT: AtomicU32 = AtomicU32::new(u32::MAX);
@@ -240,12 +267,17 @@ pub fn status() -> String {
             String::new()
         };
     }
-    if GIVEN.load(Relaxed) != wanted {
+    let missing = API.get().and_then(|api| api.as_ref().err());
+    status_of(wanted, GIVEN.load(Relaxed), ACTIVE.load(Relaxed), missing.map(String::as_str))
+}
+
+fn status_of(wanted: u8, given: u8, active: bool, missing: Option<&str>) -> String {
+    if given != wanted {
         return "Given to the driver at the title's next frame.".to_owned();
     }
-    match API.get() {
-        Some(Err(why)) if wanted != Mode::Off as u8 => format!("Not there: {why}."),
-        _ if wanted != Mode::Off as u8 && !ACTIVE.load(Relaxed) => "The driver refused the mode.".to_owned(),
+    match missing {
+        Some(why) if wanted != Mode::Off as u8 => format!("Not there: {why}."),
+        _ if wanted != Mode::Off as u8 && !active => "The driver refused the mode.".to_owned(),
         _ => String::new(),
     }
 }
@@ -858,13 +890,16 @@ pub(crate) fn frame_load(load: Load) {
     // Lock order: [`WATCH`], then [`Frames`].
     let Some(change) = watch.frame(api, load, sleep_held(), || frames().stamp) else { return };
     CPU_BOUND.store(if change == Change::Begins { watch.generation } else { 0 }, Relaxed);
+    // Now, not at the next tick: a busy card has its low latency mode back
+    // for the frames already on their way.
+    pace_now(api);
     let reading = watch.reading;
     let present_us = watch.bound.present_us();
     match change {
         Change::Begins => tracing::info!(
             ?reading,
             present_us,
-            "Reflex: the processor limits the frame rate; game ticks go without the driver's sleep"
+            "Reflex: the processor limits the frame rate; low latency mode paused, game ticks go without the driver's sleep"
         ),
         Change::Ends(why) => tracing::info!(
             ?why,
@@ -873,7 +908,7 @@ pub(crate) fn frame_load(load: Load) {
             gpu_wait_us = load.gpu_wait_us,
             paced_us = load.paced_us,
             next = watch.bound.need,
-            "Reflex: the driver's sleep is back before each game tick"
+            "Reflex: low latency mode resumed, the driver's sleep is back before each game tick"
         ),
     }
 }
@@ -981,19 +1016,7 @@ fn give(wanted: u8, limit: u32) {
         }
         Some(Ok(api)) => {
             let boost = wanted == Mode::Boost as u8;
-            let mut mode = SleepMode {
-                version: version::<SleepMode>(),
-                low_latency: u8::from(on),
-                boost: u8::from(boost),
-                minimum_interval_us: 0,
-                use_markers: 1,
-                use_min_queue_time: 0,
-                reserved: [0; 30],
-            };
-            // SAFETY: the host device and a structure of the version it
-            // names. The mode is the device's: a swap chain made later
-            // takes it.
-            let status = unsafe { (api.set_sleep_mode)(api.device as *mut c_void, &mut mode) };
+            let status = api.give_mode(on, boost);
             if status != 0 {
                 tracing::warn!(status, "Reflex: NvAPI_D3D_SetSleepMode refused the low latency mode (status -3: the driver has none)");
                 false
@@ -1133,6 +1156,9 @@ struct Frames {
     activation: u64,
     /// For the automatic policy's readings; outlives an activation.
     stamp: Stamp,
+    /// The driver's low latency mode is off for now, with the mode still on
+    /// for everything else ([`Frames::pace`]).
+    paused: bool,
     /// The frame of the tick being run (only the update thread ticks), and
     /// the last one whose heaps flipped.
     tick: Option<u64>,
@@ -1168,6 +1194,28 @@ impl Frames {
     fn given(&mut self, last: u64) {
         self.stamp.generation += 1;
         self.stamp.since = last;
+        self.paused = false;
+    }
+
+    /// Whether ticks sleep through NVAPI now ([`should_sleep`]), with the
+    /// driver's low latency mode paused while they do not and back, with
+    /// `boost`, when they do. No mode is given by that: the activation, its
+    /// frames and the generation stay, so the readings and the verdict that
+    /// led here go on. `verdict` is [`CPU_BOUND`]'s, read under this lock so
+    /// that a thread with an older one cannot undo a newer.
+    ///
+    /// A call the driver refused is made again at the next tick. Until then
+    /// the sleep goes by the mode the driver really has.
+    fn pace(&mut self, api: &Api, boost: bool, policy: CpuSleep, verdict: u64, held: bool) -> bool {
+        let sleeps = should_sleep(policy, cpu_bound_in(verdict, self.stamp.generation), held);
+        if self.active && sleeps == self.paused {
+            if api.give_mode(sleeps, sleeps && boost) == 0 {
+                self.paused = !sleeps;
+            } else {
+                REFUSED.fetch_add(1, Relaxed);
+            }
+        }
+        !self.paused
     }
 
     /// The activation a tick about to sleep belongs to, `None` with the
@@ -1334,23 +1382,28 @@ fn mark(api: Backend, frame: u64, kind: Kind) {
     }
 }
 
+/// [`Frames::pace`] as things stand: the activation, `None` with the mode
+/// off, and whether its ticks sleep.
+fn pace_now(api: &Api) -> (Option<u64>, bool) {
+    let held = sleep_held();
+    let mut frames = frames();
+    // [`give`] changes it under this lock.
+    let boost = GIVEN.load(Relaxed) == Mode::Boost as u8;
+    let sleeps = frames.pace(api, boost, cpu_sleep_policy(), CPU_BOUND.load(Relaxed), held);
+    (frames.tick_activation(), sleeps)
+}
+
 /// The title's update thread is about to run a game tick: the driver's
 /// sleep, then the simulation of a new frame begins.
 pub fn tick_begin() {
     let Some(api) = api() else { return };
-    let (activation, generation) = {
-        let frames = frames();
-        (frames.tick_activation(), frames.stamp.generation)
+    let (activation, sleeps) = match api {
+        Backend::Streamline => (frames().tick_activation(), sl_sleep_now()),
+        Backend::Nvapi(api) => pace_now(api),
     };
     let Some(activation) = activation else { return };
     // Numbered first: Streamline's sleep is for the frame about to begin.
     let frame = number();
-    let sleeps = match api {
-        Backend::Streamline => sl_sleep_now(),
-        Backend::Nvapi(_) => {
-            should_sleep(cpu_sleep_policy(), cpu_bound_in(CPU_BOUND.load(Relaxed), generation), sleep_held())
-        }
-    };
     if !sleeps {
         UNSLEPT.fetch_add(1, Relaxed);
     } else {
@@ -1710,12 +1763,20 @@ mod tests {
         /// What [`told`] answers: the newest report's frame, and each
         /// frame's active microseconds of 25,000.
         static TELLS: std::cell::Cell<(u64, u32)> = const { std::cell::Cell::new((0, 0)) };
+        /// The modes [`told`] was given, low latency and boost, and the
+        /// status it answers them with.
+        static MODES: std::cell::RefCell<Vec<(u8, u8)>> = const { std::cell::RefCell::new(Vec::new()) };
+        static MODE_STATUS: std::cell::Cell<i32> = const { std::cell::Cell::new(0) };
     }
 
     /// A driver whose reports are [`TELLS`].
     fn told() -> Api {
-        unsafe extern "C" fn mode(_: *mut c_void, _: *mut SleepMode) -> i32 {
-            0
+        unsafe extern "C" fn mode(_: *mut c_void, mode: *mut SleepMode) -> i32 {
+            // SAFETY: the caller's structure.
+            let mode = unsafe { &*mode };
+            assert_eq!((mode.version, mode.use_markers, mode.minimum_interval_us), (0x1_002C, 1, 0));
+            MODES.with_borrow_mut(|modes| modes.push((mode.low_latency, mode.boost)));
+            MODE_STATUS.get()
         }
         unsafe extern "C" fn sleep(_: *mut c_void) -> i32 {
             0
@@ -1812,6 +1873,171 @@ mod tests {
             assert!(!cpu_bound_in(verdict, f.stamp.generation));
         }
         assert_eq!((f.stamp.generation, f.stamp.since), (4, 14));
+    }
+
+    /// [`Watch`], [`Frames`] and the verdict between them, as [`frame_load`]
+    /// and [`tick_begin`] drive them on [`told`]'s driver.
+    struct Paced {
+        w: Watch,
+        f: Frames,
+        verdict: u64,
+        boost: bool,
+        last: u64,
+    }
+
+    impl Paced {
+        /// With the mode just given, and nothing presented yet.
+        fn on(boost: bool) -> Self {
+            MODES.take();
+            MODE_STATUS.set(0);
+            let mut f = Frames::default();
+            f.change(true);
+            f.given(200);
+            Self { w: Watch::new(), f, verdict: 0, boost, last: 200 }
+        }
+
+        /// In a stretch the processor limits, with a frame on its way.
+        fn paused(boost: bool) -> Self {
+            let mut s = Self::on(boost);
+            s.f.posted.push_back((201, true));
+            assert!((0..100).any(|_| s.frame(FREE, 5_000) == Some(Change::Begins)));
+            assert_eq!(MODES.take(), [(0, 0)]);
+            s
+        }
+
+        fn pace(&mut self, policy: CpuSleep, held: bool) -> bool {
+            self.f.pace(&told(), self.boost, policy, self.verdict, held)
+        }
+
+        /// Presents the next frame with the one before it reported.
+        fn frame(&mut self, load: Load, active: u32) -> Option<Change> {
+            TELLS.set((self.last, active));
+            self.last += 1;
+            self.f.stamp.presented = self.last;
+            let change = self.w.frame(&told(), load, false, || self.f.stamp);
+            if let Some(change) = change {
+                self.verdict = if change == Change::Begins { self.w.generation } else { 0 };
+                self.pace(CpuSleep::Auto, false);
+            }
+            change
+        }
+    }
+
+    #[test]
+    fn a_cpu_bound_stretch_pauses_the_driver_and_nothing_else() {
+        let mut s = Paced::on(true);
+        s.f.posted.push_back((201, true));
+        let (activation, stamp) = (s.f.activation, s.f.stamp);
+        assert!((0..100).any(|_| s.frame(FREE, 5_000) == Some(Change::Begins)));
+        assert!(!s.pace(CpuSleep::Auto, false));
+        // Every frame after still counts in the same watch and is read.
+        let usable = s.w.usable;
+        for n in 1..=SHORT_STRETCH {
+            assert_eq!(s.frame(FREE, 5_000), None);
+            assert!(!s.pace(CpuSleep::Auto, false));
+            assert_eq!(s.w.bound.without, Some(n));
+        }
+        assert!(s.w.usable >= usable + u64::from(SHORT_STRETCH) / WINDOW as u64);
+        // Given once, not at every tick.
+        assert_eq!(MODES.take(), [(0, 0)]);
+        assert_eq!((s.f.activation, s.f.stamp.generation, s.f.stamp.since), (activation, stamp.generation, stamp.since));
+        assert_eq!((s.w.generation, s.w.since), (stamp.generation, stamp.since));
+        // The frame on its way is still marked through to its present.
+        assert_eq!(s.f.tick_activation(), Some(activation));
+        let mut marks = Vec::new();
+        let mut mark = |frame, kind| marks.push((frame, kind));
+        s.f.submit_begun(|| unreachable!(), &mut mark);
+        let frame = s.f.present_prepare(|| unreachable!(), &mut mark);
+        s.f.present_call_begin(frame, &mut mark);
+        s.f.present_finish(frame, &mut mark);
+        let kinds = [Kind::SubmitStart, Kind::SubmitEnd, Kind::PresentStart, Kind::PresentEnd];
+        assert_eq!(marks, kinds.map(|kind| (201, kind)));
+    }
+
+    #[test]
+    fn whatever_ends_a_stretch_gives_the_driver_its_mode_back_at_that_frame() {
+        let ends = |load: Load, active: u32, boost: bool| {
+            let mut s = Paced::paused(boost);
+            let generation = s.f.stamp.generation;
+            let why = (0..2 * WINDOW).find_map(|_| s.frame(load, active));
+            assert_eq!(MODES.take(), [(1, u8::from(boost))]);
+            assert!(s.pace(CpuSleep::Auto, false) && !s.f.paused);
+            assert_eq!((s.f.stamp.generation, s.w.generation), (generation, generation));
+            why
+        };
+        for boost in [false, true] {
+            assert_eq!(ends(FREE, 24_000, boost), Some(Change::Ends(Keeps::GpuBusy)));
+            assert_eq!(ends(Load { gpu_wait_us: 2_000, ..FREE }, 5_000, boost), Some(Change::Ends(Keeps::GpuWait)));
+            assert_eq!(ends(Load { present_us: 20_000, ..FREE }, 5_000, boost), Some(Change::Ends(Keeps::Present)));
+            assert_eq!(ends(Load { paced_us: 2_000, ..FREE }, 5_000, boost), Some(Change::Ends(Keeps::Cap)));
+            // The driver fills its reports no longer while paused.
+            assert_eq!(ends(FREE, 0, boost), Some(Change::Ends(Keeps::Unread)));
+        }
+        // Generation asked for since: the tick does not wait for a present.
+        let mut s = Paced::paused(true);
+        assert!(s.pace(CpuSleep::Auto, true));
+        assert_eq!(MODES.take(), [(1, 1)]);
+    }
+
+    #[test]
+    fn never_pauses_at_the_first_tick_and_always_not_at_all() {
+        let mut s = Paced::on(true);
+        assert!(!s.pace(CpuSleep::Never, false));
+        assert!(!s.pace(CpuSleep::Never, false));
+        assert!(s.pace(CpuSleep::Never, true));
+        assert_eq!(MODES.take(), [(0, 0), (1, 1)]);
+        s.verdict = s.f.stamp.generation;
+        assert!(s.pace(CpuSleep::Always, false));
+        assert!(MODES.take().is_empty());
+        // With the mode off the driver is left alone.
+        s.f.change(false);
+        s.pace(CpuSleep::Never, false);
+        assert!(MODES.take().is_empty());
+    }
+
+    #[test]
+    fn a_mode_given_while_paused_ends_the_pause_with_its_verdict() {
+        let mut s = Paced::paused(false);
+        // [`give`] has just given the driver another boost, as a whole mode.
+        s.boost = true;
+        s.f.change(true);
+        s.f.given(s.last);
+        assert!(s.pace(CpuSleep::Auto, false));
+        assert!(MODES.take().is_empty());
+    }
+
+    #[test]
+    fn the_sleep_goes_by_the_mode_the_driver_took() {
+        let mut s = Paced::on(false);
+        s.verdict = s.f.stamp.generation;
+        MODE_STATUS.set(-1);
+        assert!(s.pace(CpuSleep::Auto, false));
+        MODE_STATUS.set(0);
+        assert!(!s.pace(CpuSleep::Auto, false));
+        s.verdict = 0;
+        MODE_STATUS.set(-1);
+        assert!(!s.pace(CpuSleep::Auto, false));
+        MODE_STATUS.set(0);
+        assert!(s.pace(CpuSleep::Auto, false));
+        assert_eq!(MODES.take(), [(0, 0), (0, 0), (1, 0), (1, 0)]);
+    }
+
+    #[test]
+    fn the_menu_shows_nothing_of_a_pause() {
+        let (off, on, boost) = (Mode::Off as u8, Mode::On as u8, Mode::Boost as u8);
+        for wanted in [on, boost] {
+            let mut s = Paced::paused(wanted == boost);
+            // What the line goes by: the mode given and its activation.
+            assert!(s.f.paused && s.f.active);
+            assert_eq!(status_of(wanted, wanted, s.f.active, None), "");
+            assert!(s.pace(CpuSleep::Auto, true));
+            assert_eq!(status_of(wanted, wanted, s.f.active, None), "");
+        }
+        // The lines it does show are as before.
+        assert_eq!(status_of(boost, on, true, None), "Given to the driver at the title's next frame.");
+        assert_eq!(status_of(on, on, false, None), "The driver refused the mode.");
+        assert_eq!(status_of(on, on, false, Some("no host device")), "Not there: no host device.");
+        assert_eq!(status_of(off, off, false, Some("no host device")), "");
     }
 
     #[test]
