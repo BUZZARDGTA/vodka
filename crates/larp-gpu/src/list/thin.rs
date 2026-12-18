@@ -2042,17 +2042,6 @@ fn promote_pending(
     (first, wake)
 }
 
-/// Queued recordings a submission waits for, counted up to `most`.
-fn queued_required(ready: &VecDeque<Arc<Recording>>, most: usize) -> usize {
-    ready.iter().filter(|r| r.required.load(Relaxed)).take(most).count()
-}
-
-// Workers still waking up get the first pick, one recording each. Whatever
-// the batch has queued beyond that would only wait for a worker to finish
-// something else, so the submitter takes the smallest of it at once instead
-// of sleeping. (A trace showed a third of all recordings begun while the
-// submitter slept.)
-//
 // Only remove a live queue entry from this batch. Running jobs can
 // change size during promotion, and copies sort ahead of graphics, so
 // pending.last() alone need not be the smallest available job.
@@ -2063,8 +2052,7 @@ fn claim_pending(
     active: usize,
     workers: usize,
 ) -> Option<Arc<Recording>> {
-    let waking = workers.saturating_sub(active);
-    if ready.is_empty() || smallest && waking != 0 && queued_required(ready, waking + 1) <= waking {
+    if ready.is_empty() || smallest && active < workers {
         return None;
     }
     // The smallest is usually still queued. Avoid a search of READY
@@ -2255,11 +2243,7 @@ fn submitted_prefix(lists: &[This], mut send: Option<impl FnOnce(&[This])>) -> V
         // Drain all remaining incomplete recordings: prefer stealing any
         // queued item in this batch over sleeping on an in-flight item.
         let mut check_ready = true;
-        // A worker that was left its pick and has not come for it in time
-        // loses it (it may be waking behind the title's busier threads).
-        let mut overdue = false;
         loop {
-            let mut left_for_workers = false;
             pending.retain(|r| !r.done());
             if pending.is_empty() {
                 break;
@@ -2285,14 +2269,11 @@ fn submitted_prefix(lists: &[This], mut send: Option<impl FnOnce(&[This])>) -> V
                     // Retry after a completion if workers are still waking.
                     // With no queued work, only a timed-out wait needs a rescan.
                     check_ready = smallest && !ready.queue.is_empty();
-                    let workers = LIVE_WORKERS.load(Acquire);
-                    let active = if overdue { workers } else { ACTIVE_WORKERS.load(Acquire) };
-                    let claimed = claim_pending(&mut ready.queue, &pending, smallest, active, workers);
-                    left_for_workers =
-                        claimed.is_none() && smallest && queued_required(&ready.queue, 1) != 0;
-                    claimed
+                    claim_pending(
+                        &mut ready.queue, &pending, smallest,
+                        ACTIVE_WORKERS.load(Acquire), LIVE_WORKERS.load(Acquire),
+                    )
                 };
-                overdue = false;
                 if let Some(rec) = claimed {
                     check_ready = true;
                     run_inline(rec);
@@ -2308,11 +2289,9 @@ fn submitted_prefix(lists: &[This], mut send: Option<impl FnOnce(&[This])>) -> V
             let inner = held(&target.inner);
             if !target.done() && !(is_gap && target.cut.load(Acquire)) {
                 let start = (threshold != 0).then(std::time::Instant::now);
-                let patience = std::time::Duration::from_millis(if left_for_workers { 1 } else { 5 });
-                let notified = target.wait_for_change(inner, true, patience);
+                let notified = target.wait_for_change(inner, true, std::time::Duration::from_millis(5));
                 if !notified {
                     check_ready = true;
-                    overdue = true;
                 }
                 if let Some(start) = start {
                     sleep_us += start.elapsed().as_micros() as u64;
@@ -3908,8 +3887,7 @@ mod scheduler_tests {
             assert!(first.is_none());
             assert_eq!(wake, n);
             let ready = &mut held(&queue).queue;
-            // Each waking worker is left one recording.
-            assert!(claim_pending(ready, &pending, true, 0, n).is_none());
+            assert!(claim_pending(ready, &pending, true, 5, 6).is_none());
             assert!(Arc::ptr_eq(&take_ready(ready, true, true).unwrap(), jobs.last().unwrap()));
             for expected in &jobs[..2] {
                 assert!(Arc::ptr_eq(&claim_pending(ready, &pending, true, 6, 6).unwrap(), expected));
@@ -3919,37 +3897,6 @@ mod scheduler_tests {
             assert_eq!(ready.len(), 1);
             assert!(Arc::ptr_eq(&ready[0], &other));
         }
-    }
-
-    #[test]
-    fn submit_takes_only_the_surplus_over_waking_workers() {
-        let jobs: Vec<_> = [300, 10, 200].into_iter().map(|words| {
-            let r = job(true);
-            r.handed_words.store(words, Release);
-            r
-        }).collect();
-        let background = || job(false);
-        let mut ready = VecDeque::from(jobs.clone());
-        // Later work of the title is no surplus of this batch.
-        ready.extend([background(), background(), background()]);
-        // Three queued, two of six workers still waking: the smallest is spare.
-        let taken = claim_pending(&mut ready, &jobs, true, 4, 6).unwrap();
-        assert!(Arc::ptr_eq(&taken, &jobs[1]));
-        // Two are left for the two.
-        assert!(claim_pending(&mut ready, &jobs, true, 4, 6).is_none());
-        assert_eq!(queued_required(&ready, 10), 2);
-        // One came and took the largest, or is overdue (all count as active).
-        assert!(Arc::ptr_eq(&take_ready(&mut ready, true, true).unwrap(), &jobs[0]));
-        assert!(claim_pending(&mut ready, &jobs, true, 5, 6).is_none());
-        assert!(Arc::ptr_eq(&claim_pending(&mut ready, &jobs, true, 6, 6).unwrap(), &jobs[2]));
-        assert!(claim_pending(&mut ready, &jobs, true, 6, 6).is_none());
-        assert_eq!(ready.len(), 3);
-        // Without required marks (the early priority opted out) the workers
-        // keep first pick as before.
-        let plain = [background(), background()];
-        let mut ready = VecDeque::from(plain.to_vec());
-        assert!(claim_pending(&mut ready, &plain, true, 5, 6).is_none());
-        assert!(claim_pending(&mut ready, &plain, true, 6, 6).is_some());
     }
 
     #[test]
