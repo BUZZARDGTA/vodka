@@ -698,7 +698,7 @@ impl Drop for Live {
 /// Changes to buffer copies and placed textures by address. The last
 /// [`LOG`] ranges are kept as (batch sequence, start, end). A batch
 /// enters and leaves the log as a unit.
-static SEQ: AtomicU64 = AtomicU64::new(0);
+static SEQ: Apart<AtomicU64> = Apart(AtomicU64::new(0));
 static CHANGES: Mutex<VecDeque<(u64, u64, u64)>> = Mutex::new(VecDeque::new());
 
 /// Buffer-only readers need no cache-line traffic from texture streaming.
@@ -714,7 +714,7 @@ static MIP_VERSIONS: [AtomicU64; 1 << 14] = [const { AtomicU64::new(0) }; 1 << 1
 
 /// An unmade view may become available without moving a staged slot.
 /// Retry placeholders without invalidating unrelated buffer or texture views.
-static PUBLISHED: AtomicU64 = AtomicU64::new(0);
+static PUBLISHED: Apart<AtomicU64> = Apart(AtomicU64::new(0));
 
 pub(crate) fn published() -> u64 {
     PUBLISHED.load(Acquire)
@@ -946,7 +946,7 @@ fn invalidate(ranges: impl Iterator<Item = (u64, u64)> + Clone, buffer: bool) {
 /// kept by address let go as idle ([`sweep`]) ends uncounted: a slot a live
 /// list named shows the same view until the list ends ([`Live`]), and
 /// nothing met it, so the list's word for it stands.
-static MOVED: AtomicU64 = AtomicU64::new(0);
+static MOVED: Apart<AtomicU64> = Apart(AtomicU64::new(0));
 
 fn moved_now() {
     MOVED.fetch_add(1, Release);
@@ -1678,20 +1678,27 @@ struct Carried {
     position: u32,
 }
 
+/// Self-contained 31-bit integrity check word (bit 0 always 1) over the
+/// record identity `(r.i, r.generation)` and 4 carried payload words.
+/// Uses two independent multiplies followed by one final mix (2-mul latency).
+#[inline(always)]
+fn carried_check(r: &Record, c0: u32, c1: u32, c2: u32, c3: u32) -> u32 {
+    let w0 = u64::from(r.generation) << 32 | u64::from(r.i);
+    let w1 = u64::from(c0) | u64::from(c1) << 32;
+    let w2 = u64::from(c2) | u64::from(c3) << 32;
+    let p0 = (w0 ^ w2.rotate_left(32)).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    let p1 = w1.wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    let h = (p0 ^ p1).wrapping_mul(0x94D0_49BB_1331_11EB);
+    ((h ^ (h >> 31)) >> 32) as u32 | 1
+}
+
 /// The words a record carries for a view of per-frame memory: its staging
 /// slot, its set's serial (two words), its place in the set, and a check of
 /// them all with the record's own.
 #[inline(always)]
 fn carried_words(r: &Record, c: &Carried) -> [u32; 5] {
-    let words = [c.slot, c.serial as u32, (c.serial >> 32) as u32, c.position];
-    let w0 = u64::from(r.generation) << 32 | u64::from(r.i);
-    let w1 = u64::from(words[0]) | u64::from(words[1]) << 32;
-    let w2 = u64::from(words[2]) | u64::from(words[3]) << 32;
-    // Fast inline 64-bit splitmix/wyhash mixer (self-contained check word).
-    let mut h = w0.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ w1.wrapping_mul(0xBF58_476D_1CE4_E5B9);
-    h = (h ^ (h >> 30)).wrapping_mul(0x94D0_49BB_1331_11EB) ^ w2;
-    h = (h ^ (h >> 27)).wrapping_mul(0x9E37_79B9_7F4A_7C15);
-    [words[0], words[1], words[2], words[3], ((h ^ (h >> 31)) >> 32) as u32 | 1]
+    let (c0, c1, c2, c3) = (c.slot, c.serial as u32, (c.serial >> 32) as u32, c.position);
+    [c0, c1, c2, c3, carried_check(r, c0, c1, c2, c3)]
 }
 
 /// The place a record carries for an entry of [`PLACED_TABLE`] in place of
@@ -1703,7 +1710,7 @@ const ENTRY: u32 = 0xFFFF_FE00;
 /// `generation`, in the form of [`carried_words`].
 #[inline]
 fn entry_words(r: &Record, i: u32, generation: u32) -> [u32; 5] {
-    carried_words(r, &Carried { index: 0, slot: i, serial: u64::from(generation), position: ENTRY })
+    [i, generation, 0, ENTRY, carried_check(r, i, generation, 0, ENTRY)]
 }
 
 /// The entry of [`PLACED_TABLE`] record `r` carries and its generation, if
@@ -1714,7 +1721,7 @@ fn carried_entry(r: &Record) -> Option<(u32, u32)> {
     if check == 0 || position != ENTRY || hi != 0 {
         return None;
     }
-    (entry_words(r, i, generation)[4] == check).then_some((i, generation))
+    (carried_check(r, i, generation, 0, ENTRY) == check).then_some((i, generation))
 }
 
 /// The place a record carries for bytes of the fed heap in place of a
@@ -1724,19 +1731,23 @@ const BYTES: u32 = 0xFFFF_FD00;
 /// The words a record carries for a view of the `len` bytes at `at` of the
 /// fed heap (`super::host::fed_bytes`), in the form of [`carried_words`].
 fn bytes_words(r: &Record, at: u64, len: u32) -> [u32; 5] {
-    carried_words(r, &Carried { index: 0, slot: len, serial: at, position: BYTES })
+    let (lo, hi) = (at as u32, (at >> 32) as u32);
+    [len, lo, hi, BYTES, carried_check(r, len, lo, hi, BYTES)]
 }
 
 /// The bytes of the fed heap record `r` carries, their address and length,
 /// if it carries any: a list names them by their place in the heap view
 /// (`crate::draw`, `larp_shader::emit::BYTES_IN_HEAP`).
+#[inline]
 pub(crate) fn carried_bytes(r: &Record) -> Option<(u64, u32)> {
     let [len, lo, hi, position, check] = r.carried;
     if check == 0 || position != BYTES {
         return None;
     }
-    let at = u64::from(lo) | u64::from(hi) << 32;
-    (bytes_words(r, at, len)[4] == check).then_some((at, len))
+    if carried_check(r, len, lo, hi, BYTES) != check {
+        return None;
+    }
+    Some((u64::from(lo) | u64::from(hi) << 32, len))
 }
 
 /// The slot record `r` carries, if it carries one whose set has it still.
@@ -1746,11 +1757,10 @@ fn carried(r: &Record) -> Option<Carried> {
     if check == 0 || (lo | hi) == 0 || position == ENTRY || position == BYTES {
         return None;
     }
-    let serial = u64::from(lo) | u64::from(hi) << 32;
-    let c_check = Carried { index: 0, slot, serial, position };
-    if carried_words(r, &c_check)[4] != check {
+    if carried_check(r, slot, lo, hi, position) != check {
         return None;
     }
+    let serial = u64::from(lo) | u64::from(hi) << 32;
     let heap = heap()?;
     let index = heap.base.checked_add(slot)?;
     (heap.owner.get(slot as usize)?.load(Acquire) == serial).then_some(Carried { index, slot, serial, position })
@@ -1934,6 +1944,12 @@ fn take_entry_slow(r: &Record) -> Got {
     take_entry(r, true)
 }
 
+#[cold]
+#[inline(never)]
+fn take_entry_resolved_slow(r: &Record, entry: Option<(u32, u32)>) -> Got {
+    take_entry_with(r, entry, true)
+}
+
 /// Single-snapshot fused probe and take for staged view records.
 /// Performs at most one `Table::made` + `Entry::snapshot` (or one `carried`
 /// check for per-frame buffer records): if `try_quick` accepts the `QuickMeta`
@@ -1980,7 +1996,8 @@ pub(crate) fn probe_or_take<R>(
             ProbeOrTake::Slow(take_kept_slow(r.i, r.generation))
         }
         PLACED | MIP if r.carried[3] == ENTRY => {
-            if let Some((i, generation)) = carried_entry(r)
+            let resolved = carried_entry(r);
+            if let Some((i, generation)) = resolved
                 && let Some(e) = PLACED_TABLE.made(i)
                 && let Some((key, meta, kept)) =
                     e.snapshot(generation, Some(u64::from(r.generation) << 32 | u64::from(r.i)))
@@ -2006,7 +2023,7 @@ pub(crate) fn probe_or_take<R>(
                     has_why,
                 });
             }
-            ProbeOrTake::Slow(take_entry_slow(r))
+            ProbeOrTake::Slow(take_entry_resolved_slow(r, resolved))
         }
         PLACED => {
             if let Some(c) = carried(r) {
@@ -2334,7 +2351,11 @@ fn take_kept(i: u32, generation: u32) -> Got {
 /// does a table entry's; by the record's words ([`take_placed`]) if it
 /// carries no entry or one that ended.
 fn take_entry(r: &Record, make: bool) -> Got {
-    let Some((i, generation)) = carried_entry(r) else {
+    take_entry_with(r, carried_entry(r), make)
+}
+
+fn take_entry_with(r: &Record, entry: Option<(u32, u32)>, make: bool) -> Got {
+    let Some((i, generation)) = entry else {
         return take_placed(r.i, r.generation, make);
     };
     let Some((page, e)) = PLACED_TABLE.made_with_page(i) else {

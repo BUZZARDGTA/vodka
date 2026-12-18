@@ -1506,9 +1506,11 @@ const STRIPE_WRITERS: u64 = STRIPE_PARKED - 1;
 const STRIPE_DONE: u64 = STRIPE_PARKED << 1;
 
 /// The stripe of the record at `handle`: by its 32-byte slot.
+#[inline(always)]
 fn stripe(handle: u64) -> &'static std::sync::atomic::AtomicU64 {
+    const _: () = assert!(STRIPES.is_power_of_two());
     let slot = (handle >> 5) as usize;
-    &STRIPE[(slot ^ (slot >> 12) ^ (slot >> 24)) % STRIPES].0
+    &STRIPE[(slot ^ (slot >> 12) ^ (slot >> 24)) & (STRIPES - 1)].0
 }
 
 /// A write of the record at a handle under way ([`writing`]).
@@ -1631,16 +1633,30 @@ fn read_words<const N: usize>(handle: u64) -> [u32; N] {
             // SAFETY: 32-byte descriptor slot, 16-byte aligned; volatile ensures
             // each 16-byte half is loaded whole.
             let pair = unsafe { [p.read_volatile(), p.add(1).read_volatile()] };
-            let mut out = [0u32; N];
+            let mut out = MaybeUninit::<[u32; N]>::uninit();
             // SAFETY: `N == 8`, so `out` is 32 bytes matching `[__m128i; 2]`.
             unsafe {
                 std::ptr::copy_nonoverlapping(
                     (&raw const pair).cast::<u32>(),
-                    out.as_mut_ptr(),
+                    out.as_mut_ptr().cast::<u32>(),
                     8,
                 );
+                return out.assume_init();
             }
-            return out;
+        }
+        if N == 3 {
+            // Fast path for 3-word headers (tag, index, generation): one aligned
+            // 16-byte volatile load, no zero-init or chunk loop.
+            let p = handle as *const core::arch::x86_64::__m128i;
+            // SAFETY: 32-byte descriptor slot, 16-byte aligned; volatile ensures
+            // the 16-byte header half is loaded whole.
+            let four: [u32; 4] = unsafe { std::mem::transmute(p.read_volatile()) };
+            let mut out = MaybeUninit::<[u32; N]>::uninit();
+            // SAFETY: `N == 3`, initializing all 3 elements from `four[..3]`.
+            unsafe {
+                std::ptr::copy_nonoverlapping(four.as_ptr(), out.as_mut_ptr().cast::<u32>(), 3);
+                return out.assume_init();
+            }
         }
         let mut words = [0; N];
         for (k, part) in words.chunks_mut(4).enumerate() {
@@ -1755,17 +1771,6 @@ pub(crate) fn ended_in(after: u64, upto: u64) -> Option<Vec<u32>> {
     let log = ENDED.lock().unwrap_or_else(|e| e.into_inner());
     let range = history_window(log.front()?.0, log.len(), after, upto)?;
     Some(log.range(range).rev().map(|e| e.1).collect())
-}
-
-/// The table entry the record at `handle` names, if it names one: a view of
-/// a resource object, which that resource's release ends ([`forget`]). A
-/// view its record holds whole is of no resource object.
-pub(crate) fn entry_at(handle: u64) -> Option<u32> {
-    if handle == 0 {
-        return None;
-    }
-    let [tag, i, generation] = read_record::<3>(handle);
-    (tag == VIEW_TAG && generation >> KIND_SHIFT == 0).then_some(i)
 }
 
 /// The exact object views about to expire in `forget`. A counter's index
@@ -1946,8 +1951,7 @@ pub(crate) enum DecodedRecord {
 /// Takes a coherent snapshot of the view slot for table comparison and decoding.
 #[inline]
 pub(crate) fn record_words(handle: u64) -> [u64; 4] {
-    // SAFETY: Both arrays have the same size and every bit pattern is valid.
-    unsafe { std::mem::transmute(read_record::<8>(handle)) }
+    read_striped(handle, || read_words_4u64(handle))
 }
 
 #[inline(always)]
@@ -2026,32 +2030,42 @@ fn read_records_batch<T, O>(
     use std::sync::atomic::{AtomicU64, Ordering};
     const CHUNK: usize = 32;
     assert_eq!(entries.len(), out.len());
-    let mut pending: [MaybeUninit<(u64, *const AtomicU64, u64)>; CHUNK] = [const { MaybeUninit::uninit() }; CHUNK];
+    if entries.len() == 1 {
+        let handle = handle_of(&entries[0]);
+        out[0] = if handle == 0 || handle > u64::MAX - 31 {
+            pack([0; 4])
+        } else {
+            pack(read_striped(handle, || read(handle)))
+        };
+        return;
+    }
+    let mut pending: [MaybeUninit<(*const AtomicU64, u64)>; CHUNK] = [const { MaybeUninit::uninit() }; CHUNK];
     for (entries, out) in entries.chunks(CHUNK).zip(out.chunks_mut(CHUNK)) {
         let batch = &mut pending[..entries.len()];
         for ((slot, entry), words) in batch.iter_mut().zip(entries).zip(out.iter_mut()) {
             let handle = handle_of(entry);
             if handle == 0 || handle > u64::MAX - 31 {
-                slot.write((0, std::ptr::null(), 0));
+                slot.write((std::ptr::null(), 0));
                 *words = pack([0; 4]);
                 continue;
             }
             let counter = stripe(handle);
             let before = counter.load(Ordering::Acquire);
-            slot.write((handle, std::ptr::from_ref(counter), before));
+            slot.write((std::ptr::from_ref(counter), before));
             if before & STRIPE_WRITERS == 0 {
                 *words = pack(read(handle));
             }
         }
         std::sync::atomic::fence(Ordering::Acquire);
-        for (slot, words) in batch.iter().zip(out.iter_mut()) {
+        for ((slot, entry), words) in batch.iter().zip(entries).zip(out.iter_mut()) {
             // SAFETY: the loop above initialized every element in `batch`.
-            let (handle, counter, before) = unsafe { slot.assume_init() };
-            if handle != 0 {
-                // SAFETY: non-zero handles always store a `'static` stripe pointer.
+            let (counter, before) = unsafe { slot.assume_init() };
+            if !counter.is_null() {
+                // SAFETY: non-null counter always stores a `'static` stripe pointer.
                 let counter = unsafe { &*counter };
                 if before & STRIPE_WRITERS != 0 || counter.load(Ordering::Relaxed) != before {
                     // Includes every valid slot skipped for an active writer.
+                    let handle = handle_of(entry);
                     *words = pack(read_striped(handle, || read(handle)));
                 }
             }

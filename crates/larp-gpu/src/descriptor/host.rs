@@ -114,6 +114,11 @@ pub(crate) struct HostHeap {
     /// released the resource may still be read, and a freed host resource
     /// read there is a GPU page fault (the console reads stale memory).
     kept: Vec<Mutex<Option<KeptResource>>>,
+    /// Lock-free mirror of `(resource.as_raw(), direct_lease_ptr)` for title
+    /// view slots (`0..count`), updated under `kept[index]` lock before
+    /// `made_ready` is published, so `HeapPass` validates unchanged slots
+    /// without locking `kept[index]`.
+    kept_raw: Box<[(std::sync::atomic::AtomicUsize, std::sync::atomic::AtomicUsize)]>,
     /// Where the search for free dynamic slots starts, and which are taken
     /// (by lists not yet reset), packed as a bitset (1 = taken, 0 = free).
     next: Mutex<DynamicSlots>,
@@ -980,6 +985,9 @@ impl HostHeap {
                 .map(|_| std::sync::atomic::AtomicU64::new(0))
                 .collect(),
             kept: (0..kept_len).map(|_| Mutex::new(None)).collect(),
+            kept_raw: (0..if sampler { 0 } else { count })
+                .map(|_| (std::sync::atomic::AtomicUsize::new(0), std::sync::atomic::AtomicUsize::new(0)))
+                .collect(),
             // (A view heap's first dynamic slot is the heap view's for good:
             // `HostHeap::heap_view`; with the loop report its second is
             // the report's, `crate::loopreport`.)
@@ -2306,7 +2314,17 @@ impl HostHeap {
                 self.mark_kept_dynamic(index, true);
                 return None;
             }
+            let new_raw = resource.as_ref().map_or((0usize, 0usize), |r| {
+                (
+                    windows::core::Interface::as_raw(&r.resource) as usize,
+                    r.direct_lease.as_ref().map_or(0, |l| Arc::as_ptr(l) as usize),
+                )
+            });
             let old = std::mem::replace(&mut *kept, resource);
+            if let Some((raw_res, raw_lease)) = self.kept_raw.get(index as usize) {
+                raw_res.store(new_raw.0, std::sync::atomic::Ordering::Release);
+                raw_lease.store(new_raw.1, std::sync::atomic::Ordering::Release);
+            }
             drop(kept);
             self.mark_kept_dynamic(index, has);
             return old;
@@ -2761,7 +2779,7 @@ impl HostHeap {
     /// views are made only for draws ([`By::Draw`] and [`By::HeapPass`]),
     /// which also copy their data: a host copy is made on first use.
     pub(crate) fn mirror_by(&self, index: u32, handle: u64, by: By) -> Option<View> {
-        self.make_from(index, handle, by, false, None, None).recorded_view()
+        self.make_from(index, handle, by, false, None, None).0.recorded_view()
     }
 
     pub(super) fn mirror_copy(&self, index: u32, handle: u64, copied: Option<[u32; 3]>) {
@@ -2770,7 +2788,15 @@ impl HostHeap {
 
     /// Report the hold under the same slot lock that judged the record.
     /// A second check after unlocking could race the return to the pool.
+    #[cfg(test)]
     pub(crate) fn mirror_for_heap_pass(&self, index: u32, handle: u64) -> Mirrored {
+        self.make_from(index, handle, By::HeapPass, false, None, None).0
+    }
+
+    /// As [`Self::mirror_for_heap_pass`], also returning the table entry index
+    /// read from the same 3-word header (avoiding a duplicate `entry_at` striped
+    /// read) and whether a host view was actually remade.
+    pub(crate) fn mirror_for_heap_pass_entry(&self, index: u32, handle: u64) -> (Mirrored, Option<u32>, bool) {
         self.make_from(index, handle, By::HeapPass, false, None, None)
     }
 
@@ -2793,7 +2819,7 @@ impl HostHeap {
     fn make_from(
         &self, index: u32, handle: u64, by: By, again: bool,
         batch: Option<&mut RemakeBatch>, copied: Option<[u32; 3]>,
-    ) -> Mirrored {
+    ) -> (Mirrored, Option<u32>, bool) {
         let _zone = larp_tracy::zone_fine!("views: mirror a title slot");
         let for_draw = matches!(by, By::Draw | By::HeapPass);
         // Diagnostics: the title slots device calls write (they must lie
@@ -2818,13 +2844,13 @@ impl HostHeap {
                     "host view heap: a title slot past its end, not made"
                 );
             }
-            return Mirrored::Resolved(None);
+            return (Mirrored::Resolved(None), None, false);
         }
         let write_ready = self.write_ready.get(index as usize);
         if by == By::Write && !again && let Some(slot) = write_ready
             && slot.matches(&self.made_ready[index as usize], copied.unwrap_or_else(|| super::read_record(handle)))
         {
-            return Mirrored::Resolved(None);
+            return (Mirrored::Resolved(None), None, false);
         }
         self.resolve_slot(index, handle, by, again, batch, write_ready)
     }
@@ -2834,7 +2860,7 @@ impl HostHeap {
     fn resolve_slot(
         &self, index: u32, handle: u64, by: By, again: bool,
         batch: Option<&mut RemakeBatch>, write_ready: Option<&WriteReady>,
-    ) -> Mirrored {
+    ) -> (Mirrored, Option<u32>, bool) {
         let for_draw = matches!(by, By::Draw | By::HeapPass);
         // Original VODKA lock-free fast path for already-published draw slots:
         // avoids serializing all translator threads on `self.made` mutex when
@@ -2847,9 +2873,10 @@ impl HostHeap {
                 if key != 0
                     && self.made_ready[index as usize].load(std::sync::atomic::Ordering::Acquire) == key
                     && let Some(view) = view_at(i, generation)
-                    && let Ok(copy) = self.cached_copy(index, by, &view)
+                    && let Ok(copy) = self.cached_copy_fast(index, key, by, &view)
                 {
-                    return Mirrored::resolved(view, copy);
+                    let entry = (generation >> super::KIND_SHIFT == 0).then_some(i);
+                    return (Mirrored::resolved(view, copy), entry, false);
                 }
             }
         }
@@ -2876,6 +2903,7 @@ impl HostHeap {
             slot.revoke();
         }
         let [tag, i, generation] = super::read_record::<3>(handle);
+        let entry = (tag == VIEW_TAG && generation >> super::KIND_SHIFT == 0).then_some(i);
         // Generations start at 1, so a made slot's key is never 0.
         let key = u64::from(generation) << 32 | u64::from(i);
         let view = (tag == VIEW_TAG).then(|| view_at(i, generation)).flatten();
@@ -2887,10 +2915,10 @@ impl HostHeap {
         // the slot.
         let current = if view.is_some() { key } else { 0 };
         if (again || made.get() != current) && crate::texevents::freed_held(handle, view.as_ref(), for_draw) {
-            return Mirrored::Resolved(view);
+            return (Mirrored::Resolved(view), entry, false);
         }
         if self.radeon_descriptor_holds && view.is_none() && crate::slotfree::waits(handle) {
-            return Mirrored::Held;
+            return (Mirrored::Held, None, false);
         }
         let Some(view) = view else {
             // Not a view of ours (never written, or of a resource the
@@ -2981,9 +3009,10 @@ impl HostHeap {
                     crate::texevents::not_held(handle);
                 }
             }
-            return Mirrored::Resolved(None);
+            return (Mirrored::Resolved(None), None, false);
         };
         let mut heap_copy = None;
+        let mut remade = false;
         if !again && made.get() == key && let Ok(copy) = self.cached_copy(index, by, &view) {
             heap_copy = copy;
             // The title wrote back the view the slot shows: a hold of the
@@ -3015,7 +3044,7 @@ impl HostHeap {
                     _ => HoldFor::Write,
                 };
                 match crate::texevents::hold(handle, key, &view, reason) {
-                    crate::texevents::Hold::Unchanged => return Mirrored::Resolved(Some(view)),
+                    crate::texevents::Hold::Unchanged => return (Mirrored::Resolved(Some(view)), entry, false),
                     crate::texevents::Hold::Keep => {
                         // Made again and kept: the slot shows what it was
                         // made of from this record, which names another
@@ -3030,7 +3059,7 @@ impl HostHeap {
                             #[cfg(feature = "diagnostics")]
                             super::RECORDS[super::REMADE_KEPT].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                         }
-                        return Mirrored::Resolved(Some(view));
+                        return (Mirrored::Resolved(Some(view)), entry, false);
                     }
                     crate::texevents::Hold::Make(m, found) => (making, judged) = (m, Some(found)),
                 }
@@ -3207,13 +3236,53 @@ impl HostHeap {
             if let Some(old) = displaced {
                 old.retire();
             }
+            remade = true;
             if publication.is_err() && by == By::HeapPass {
                 // Drop any old pick. Looking up the copy again here could
                 // associate a new upload with the neutral descriptor.
-                return Mirrored::Resolved(None);
+                return (Mirrored::Resolved(None), None, true);
             }
         }
-        Mirrored::resolved(view, heap_copy)
+        (Mirrored::resolved(view, heap_copy), entry, remade)
+    }
+
+    /// Lock-free variant of [`Self::cached_copy`] for the unlocked `made_ready`
+    /// fast path: validates `(kept_raw, kept_lease)` and re-checks `made_ready`
+    /// after reading so a concurrent slot update falls back to the locked path.
+    #[cfg(not(feature = "diagnostics"))]
+    fn cached_copy_fast(&self, index: u32, key: u64, by: By, view: &View) -> Result<Option<BufferCopy>, ()> {
+        use std::sync::atomic::Ordering::Acquire;
+        if by != By::HeapPass {
+            return Ok(None);
+        }
+        let (base, width) = match view {
+            &View::Constant(address, size) => (address, u64::from(size)),
+            _ => match buffer_extent(view) {
+                Some(extent) => extent,
+                None => return Ok(None),
+            },
+        };
+        let Some((raw_res, raw_lease)) = self.kept_raw.get(index as usize) else {
+            return self.cached_copy(index, by, view);
+        };
+        let shown_res = raw_res.load(Acquire);
+        let shown_lease = raw_lease.load(Acquire);
+        if self.made_ready[index as usize].load(Acquire) != key {
+            return Err(());
+        }
+        match crate::shadow::try_found(base, width) {
+            Ok(Some(copy)) => {
+                let want_res = windows::core::Interface::as_raw(&copy.buffer) as usize;
+                let want_lease = copy.direct_lease().map_or(0, |l| Arc::as_ptr(l) as usize);
+                if shown_res == want_res && shown_lease == want_lease {
+                    Ok(Some((copy, base, width)))
+                } else {
+                    Err(())
+                }
+            }
+            Ok(None) if shown_res == 0 => Ok(None),
+            _ => Err(()),
+        }
     }
 
     /// Skips the heap's making lock when the sampler already shows this record.
@@ -3244,6 +3313,23 @@ impl HostHeap {
                 None => return Ok(None),
             },
         };
+        if let Some((raw_res, raw_lease)) = self.kept_raw.get(index as usize) {
+            let shown_res = raw_res.load(std::sync::atomic::Ordering::Acquire);
+            let shown_lease = raw_lease.load(std::sync::atomic::Ordering::Acquire);
+            return match crate::shadow::try_found(base, width) {
+                Ok(Some(copy)) => {
+                    let want_res = windows::core::Interface::as_raw(&copy.buffer) as usize;
+                    let want_lease = copy.direct_lease().map_or(0, |l| Arc::as_ptr(l) as usize);
+                    if shown_res == want_res && shown_lease == want_lease {
+                        Ok(Some((copy, base, width)))
+                    } else {
+                        Err(())
+                    }
+                }
+                Ok(None) if shown_res == 0 => Ok(None),
+                _ => Err(()),
+            };
+        }
         match crate::shadow::try_found(base, width) {
             Ok(Some(copy)) if self.shows(index, &copy) == Some(true) => Ok(Some((copy, base, width))),
             Ok(None) if !self.keeps(index) => Ok(None),
