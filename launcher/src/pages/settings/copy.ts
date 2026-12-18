@@ -55,7 +55,7 @@ export const settingCopy: Record<string, SettingCopy> = {
   useMfgUnlocker: {
     label: 'Unlock frame generation',
     description:
-      'Enables DLSS Frame Generation on RTX 20 and 30 series, and 3× and 4× on RTX 40 series. RTX 50 series doesn’t need it.',
+      'Enables DLSS Frame Generation on RTX 20 and 30 series, and 3× and 4× on RTX 40 series. RTX 50 series doesn’t need it. On RTX 20 and 30 series it loads with the game, so you can turn on DLSS Frame Generation in F10 without a restart.',
   },
   reflex: {
     label: 'NVIDIA Reflex',

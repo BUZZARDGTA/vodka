@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import { registerHooks } from 'node:module'
 import test from 'node:test'
 import { LAUNCHER_LANGUAGES, setLanguage, t } from '../src/i18n.ts'
-import { frameGenProvider, runtimePlan, vendor, warnNeuralRendering } from '../src/runtimePlan.ts'
+import { frameGenProvider, runtimePlan, unlockerApplies, vendor, warnNeuralRendering } from '../src/runtimePlan.ts'
 
 registerHooks({
   resolve(specifier, context, next) {
@@ -103,6 +103,26 @@ test('DLSS providers and openNR warnings track the selected generation path, inc
         }
       }
     }
+  }
+})
+
+test('RTX 20/30 keep the unlocker choice relevant while frame generation is off or FSR generates', () => {
+  for (const arch of ['turing', 'rtx20', 'ampere', 'rtx30']) {
+    for (const [multiplier, generator, expected] of [
+      ['off', 'default', true], ['default', 'dlss', true], ['2x', 'dlss', true], ['2x', 'fsr', true],
+      ['off', 'xess', true], ['2x', 'xess', false],
+    ]) {
+      assert.equal(unlockerApplies(arch, false, multiplier, generator), expected, [arch, multiplier, generator].join('/'))
+      assert.equal(unlockerApplies(arch, true, multiplier, generator), false, 'INT8 supplies frame generation itself')
+    }
+  }
+  for (const arch of ['ada', 'rtx40']) {
+    for (const [multiplier, generator, expected] of [
+      ['off', 'dlss', false], ['2x', 'dlss', false], ['3x', 'dlss', true], ['4x', 'default', true], ['4x', 'fsr', false],
+    ]) assert.equal(unlockerApplies(arch, false, multiplier, generator), expected, [arch, multiplier, generator].join('/'))
+  }
+  for (const arch of ['blackwell', 'rtx50', 'rdna3', undefined]) {
+    for (const multiplier of ['off', '2x', '4x']) assert.equal(unlockerApplies(arch, false, multiplier), false)
   }
 })
 

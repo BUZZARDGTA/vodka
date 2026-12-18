@@ -345,8 +345,12 @@ fn balanced_respects_xess_and_tolerates_missing_play_only_files() {
     cfg.launch.mfg_unlocker = root.join("missing.dll");
     fs::create_dir(root.join("streamline")).unwrap();
     fs::write(root.join("streamline/sl.interposer.dll"), b"marker").unwrap();
-    // With FG off a stale path is irrelevant, even for Play.
-    assert!(prepare_command(&cfg, root, Kind::Play).is_ok());
+    // A stale path must not block Play while the unlocker is only kept ready.
+    for (generator, multiplier) in [("default", "off"), ("fsr", "2x")] {
+        set_frame_generation(&cfg, generator, multiplier);
+        let child = prepare_command(&cfg, root, Kind::Play).unwrap();
+        assert!(child_env(&child, "LARP_MFG_UNLOCKER").is_none());
+    }
     set_frame_generation(&cfg, "default", "2x");
     let prep = prepare_command_for_adapter(&cfg, root, Kind::Shaders, None).unwrap();
     assert!(child_env(&prep, "LARP_MFG_UNLOCKER").is_none());
@@ -541,8 +545,10 @@ fn int8_frame_generation_is_independent_of_the_unlocker_toggle() {
     for (generator, mult, active) in [
         ("dlss", "2x", true),
         ("default", "3x", true),
-        ("dlss", "off", false),
-        ("fsr", "2x", false),
+        // Ready for a live switch in F10. Only XeSS rules Streamline out.
+        ("dlss", "off", true),
+        ("fsr", "2x", true),
+        ("xess", "off", true),
         ("xess", "2x", false),
     ] {
         set_frame_generation(&cfg, generator, mult);
@@ -559,12 +565,75 @@ fn int8_frame_generation_is_independent_of_the_unlocker_toggle() {
                 assert!(child_env(&child, "LARP_MFG_UNLOCKER").is_none());
                 assert_eq!(
                     child_env(&child, "LARP_XESS_FG").is_some(),
-                    generator == "xess" && kind == Kind::Play
+                    (generator, mult) == ("xess", "2x") && kind == Kind::Play
                 );
             }
         }
     }
     assert!(!root.join(MFG_UI_INI).exists());
+}
+
+/// F10 can turn frame generation on, and pick DLSS, while the game runs. Both
+/// launch kinds must agree, since the plugins are part of the cache identity.
+#[test]
+fn play_and_preparation_keep_dlss_frame_generation_ready_while_it_is_off() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let mut cfg = shader_config(root);
+    cfg.launch.prepare_mode = "balanced".into();
+    for (dir, file) in [
+        ("mfg", "MFGUnlocker.dll"),
+        ("streamline", "sl.interposer.dll"),
+    ] {
+        fs::create_dir(root.join(dir)).unwrap();
+        fs::write(root.join(dir).join(file), b"marker").unwrap();
+    }
+    type Arch = fn() -> Option<String>;
+    let older: [Arch; 2] = [|| Some("turing".into()), || Some("ampere".into())];
+    let others: [Arch; 4] = [
+        || Some("ada".into()),
+        || Some("blackwell".into()),
+        || Some("unknown".into()),
+        || None,
+    ];
+    let unlocker = root.join("mfg").join("MFGUnlocker.dll");
+    for (neural, generator, mult, ready) in [
+        ("off", "default", "off", true),
+        ("off", "dlss", "off", true),
+        ("off", "fsr", "2x", true),
+        // Auto would pick DLSS and pause openNR, so nothing is loaded ahead.
+        ("on", "default", "off", false),
+        ("on", "fsr", "2x", false),
+        // The player saved DLSS frame generation and was warned about openNR.
+        ("on", "dlss", "2x", true),
+    ] {
+        settings::save(
+            &cfg.paths.data_dir,
+            &Values::from([
+                ("neural_rendering".into(), neural.into()),
+                ("frame_generator".into(), generator.into()),
+                ("frame_generation".into(), mult.into()),
+            ]),
+        )
+        .unwrap();
+        for kind in [Kind::Play, Kind::Shaders] {
+            let label = format!("{neural} {generator} {mult} {kind:?}");
+            for arch in older {
+                let child = prepare_command_for_gpu(&cfg, root, kind, None, arch).unwrap();
+                assert_eq!(
+                    child_env(&child, "LARP_MFG_UNLOCKER"),
+                    ready.then_some(unlocker.as_os_str()),
+                    "{label}"
+                );
+                assert!(child_env(&child, "LARP_DLSS_INT8_FG").is_none());
+            }
+            for arch in others {
+                let child = prepare_command_for_gpu(&cfg, root, kind, None, arch).unwrap();
+                assert!(child_env(&child, "LARP_MFG_UNLOCKER").is_none(), "{label}");
+                assert!(child_env(&child, "LARP_STREAMLINE_DIR").is_some());
+            }
+        }
+    }
 }
 
 #[test]
@@ -604,9 +673,13 @@ fn mfg_unlocker_auto_resolves_and_requires_streamline() {
     assert!(launch.use_mfg_unlocker);
     let resolve =
         |launch: &config::LaunchOptions, streamline, arch: Option<&str>, generator, mult| {
-            let runtime = dlss_fg_runtime(launch, streamline, generator, mult, || {
-                arch.map(str::to_owned)
-            });
+            let choice = FrameGenChoice {
+                generator,
+                multiplier: mult,
+                neural_rendering: false,
+            };
+            let runtime =
+                dlss_fg_runtime(launch, streamline, choice, || arch.map(str::to_owned));
             resolve_mfg_unlocker(&root, &game, launch, runtime).unwrap()
         };
     for (arch, mult, expected) in [
@@ -617,7 +690,10 @@ fn mfg_unlocker_auto_resolves_and_requires_streamline() {
         ("ada", "4x", true),
         ("ampere", "2x", true),
         ("turing", "4x", true),
-        ("ampere", "off", false),
+        ("ampere", "off", true),
+        ("turing", "default", true),
+        ("ada", "off", false),
+        ("blackwell", "off", false),
         ("unknown", "2x", false),
     ] {
         assert_eq!(
@@ -628,16 +704,18 @@ fn mfg_unlocker_auto_resolves_and_requires_streamline() {
     }
     assert_eq!(resolve(&launch, false, Some("ampere"), "dlss", "2x"), None);
     assert_eq!(resolve(&launch, true, None, "dlss", "2x"), None);
-    for generator in ["fsr", "xess"] {
-        assert_eq!(
-            resolve(&launch, true, Some("ampere"), generator, "2x"),
-            None
-        );
-    }
+    assert_eq!(
+        resolve(&launch, true, Some("ampere"), "fsr", "2x"),
+        Some(mfg.clone())
+    );
+    assert_eq!(resolve(&launch, true, Some("ampere"), "xess", "2x"), None);
+    assert_eq!(resolve(&launch, true, Some("ada"), "fsr", "4x"), None);
 
     launch.use_mfg_unlocker = false;
     assert_eq!(resolve(&launch, true, Some("ada"), "dlss", "3x"), None);
-    assert_eq!(resolve(&launch, true, Some("ampere"), "dlss", "2x"), None);
+    for mult in ["off", "2x"] {
+        assert_eq!(resolve(&launch, true, Some("ampere"), "dlss", mult), None);
+    }
     launch.use_mfg_unlocker = true;
     launch.dlss_int8 = "m-int8".into();
     for arch in ["turing", "ampere"] {

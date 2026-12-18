@@ -11,7 +11,7 @@ import { vendor } from '../src/runtimePlan.ts'
 const names = [
   'saveTitleSetting', 'formatChoiceLabel', 'settingValue', 'frameGenerationOptions', 'isNvidiaGpu', 'isIntelGpu', 'neuralRenderingGpu',
   'detectHardware', 'compactGpuName', 'getFieldDimState', 'renderTitleSettingRow', 'refreshSettings',
-  'formatSliderReadout', 'selectedFrameGenProvider', 'frameGenProvider', 'warnNeuralRendering', 'neuralRenderingWarning',
+  'formatSliderReadout', 'selectedFrameGenProvider', 'frameGenProvider', 'unlockerApplies', 'unlockerRelevant', 'warnNeuralRendering', 'neuralRenderingWarning',
   'saveSegmentedSetting', 'setLaunchOptionValue',
 ]
 const variables = ['TITLE_CASE']
@@ -204,12 +204,18 @@ test('manual multipliers and INT8 changes save only the effective unlocker and r
     assert.equal(writes.at(-1).useMfgUnlocker, older)
     app.saveSegmentedSetting('frame_generator', 'fsr')
     assert.equal(app.getFieldDimState('dlssInt8').disabled, true)
-    assert.equal(launch.useMfgUnlocker, false)
+    assert.equal(launch.useMfgUnlocker, older, 'FSR keeps the choice for the next switch to DLSS')
+    assert.equal(app.getFieldDimState('useMfgUnlocker').disabled, !older)
     assert.equal(app.neuralRenderingWarning(), '')
     app.saveSegmentedSetting('frame_generator', 'dlss')
     assert.equal(launch.useMfgUnlocker, older)
     app.saveSegmentedSetting('frame_generation', 'default')
-    assert.equal(launch.useMfgUnlocker, false)
+    assert.equal(launch.useMfgUnlocker, older, 'RTX 20/30 stay ready while frame generation is off')
+    assert.equal(app.getFieldDimState('useMfgUnlocker').disabled, !older)
+    assert.equal(app.neuralRenderingWarning(), '')
+    launch.useMfgUnlocker = false
+    app.saveSegmentedSetting('frame_generation', 'off')
+    assert.equal(launch.useMfgUnlocker, false, 'turning frame generation off never opts back in')
   }
 })
 

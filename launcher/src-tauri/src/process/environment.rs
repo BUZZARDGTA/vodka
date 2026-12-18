@@ -384,20 +384,22 @@ fn build_for_adapter(
         .and_then(|s| s.to_str())
         .or_else(|| saved_settings.get("frame_generation").map(String::as_str))
         .unwrap_or("off");
-    if kind == Kind::Play && generator == "xess" && matches!(multiplier, "2x" | "3x" | "4x") {
-        child.env("LARP_XESS_FG", multiplier.trim_end_matches('x'));
-    }
-    let runtime = dlss_fg_runtime(
-        launch,
-        streamline_dir.is_some(),
+    let choice = FrameGenChoice {
         generator,
         multiplier,
-        nvidia_arch,
-    );
+        neural_rendering: saved_settings
+            .get("neural_rendering")
+            .is_some_and(|v| v == "on"),
+    };
+    if kind == Kind::Play && generator == "xess" && choice.generates() {
+        child.env("LARP_XESS_FG", multiplier.trim_end_matches('x'));
+    }
+    let runtime = dlss_fg_runtime(launch, streamline_dir.is_some(), choice, nvidia_arch);
     let mfg = match resolve_mfg_unlocker(root, &paths.game_dir, launch, runtime) {
         Ok(path) => path,
-        // A stale optional DLL path must not block offline preparation.
-        Err(error) if kind == Kind::Play => return Err(error),
+        // A stale optional DLL path must not block offline preparation, or
+        // Play when DLSS frame generation is only kept ready for F10.
+        Err(error) if kind == Kind::Play && choice.starts_dlss() => return Err(error),
         Err(_) => None,
     };
     if let Some(ref path) = mfg {

@@ -26,6 +26,14 @@ export function frameGenProvider(arch: string | undefined, int8: boolean, multip
   }
 }
 
+// RTX 20/30 load the unlocker at every launch, so F10 can switch DLSS frame generation on live.
+// Keep in step with dlss_fg_runtime in the launcher backend.
+export function unlockerApplies(arch: string | undefined, int8: boolean, multiplier: string, generator = 'dlss'): boolean {
+  if (frameGenProvider(arch, int8, multiplier, generator) === 'unlocker') return true
+  const xess = generator === 'xess' && ['2x', '3x', '4x'].includes(multiplier)
+  return !int8 && !xess && ['ampere', 'rtx30', 'turing', 'rtx20'].includes(arch ?? '')
+}
+
 export function warnNeuralRendering(neuralRendering: boolean, provider: ReturnType<typeof frameGenProvider>,
   multiplier: string, unlocker: boolean): boolean {
   if (!neuralRendering || provider !== 'unlocker') return false

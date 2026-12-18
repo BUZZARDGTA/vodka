@@ -3,7 +3,7 @@ import { renderPins } from '../../runner-settings'
 import { advancedGroup, advancedGroups, gameTabPathKeys, hdrSliderFields, icons } from '../../controls'
 import { renderSubviewLink } from './links'
 import { groups } from './sections'
-import { selectedFrameGenProvider, settingValue } from '../../render'
+import { settingValue, unlockerRelevant } from '../../render'
 import { LAUNCHER_LANGUAGES, t } from '../../i18n'
 import {
   PALETTE_PRESETS, detectActivePreset, getPreset, hasCustomTokenOverrides, resolveEffectiveTokens,
@@ -99,7 +99,7 @@ function fields(keys: string[], filtering = false): string {
     if (!filtering) {
       if (hdrSliderFields.includes(key) && settingValue('hdr') !== 'on') return ''
       if (key === 'panel_scale' && !state.config.launch.perfOverlay) return ''
-      if (key === 'useMfgUnlocker' && selectedFrameGenProvider() !== 'unlocker') return ''
+      if (key === 'useMfgUnlocker' && !unlockerRelevant()) return ''
     }
     switch (key) {
       case 'preset': return renderPresetRow()

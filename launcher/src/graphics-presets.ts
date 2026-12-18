@@ -109,7 +109,8 @@ export function presetOverrides() {
 }
 
 export function smartFrameGeneration(enabled = true): GraphicsPreset {
-  if (!enabled) return { launch: { useMfgUnlocker: false }, settings: { frame_generation: 'default' } }
+  // Keep the unlocker choice: RTX 20/30 load it at launch to switch DLSS on in F10.
+  if (!enabled) return { launch: {}, settings: { frame_generation: 'default' } }
   const multiplier = state.config.linux?.pins.frame_generation ?? '2x'
   const { provider, streamlineReady, mfgReady } = dlssFgStackState(multiplier, 'dlss')
   // Never trade away the player's neural rendering preference in an automatic preset.

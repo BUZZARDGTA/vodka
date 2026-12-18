@@ -22,7 +22,7 @@ import {
   type SegmentedOption,
 } from './controls'
 import { getLanguage, t } from './i18n'
-import { frameGenProvider, runtimePlan, vendor, warnNeuralRendering } from './runtimePlan'
+import { frameGenProvider, runtimePlan, unlockerApplies, vendor, warnNeuralRendering } from './runtimePlan'
 import { state } from './state'
 import { type Definition, type LaunchOptions, type Paths, type SetupCheck, type Values } from './types'
 import { esc, renderChoices, renderSwitch } from './ui'
@@ -196,6 +196,12 @@ function selectedFrameGenProvider(multiplier = settingValue('frame_generation'),
   return frameGenProvider(isNvidiaGpu() ? state.hardware?.arch : undefined, !!int8 && int8 !== 'off', multiplier, generator)
 }
 
+function unlockerRelevant(): boolean {
+  const int8 = state.config.launch.dlssInt8
+  return unlockerApplies(isNvidiaGpu() ? state.hardware?.arch : undefined, !!int8 && int8 !== 'off',
+    settingValue('frame_generation'), settingValue('frame_generator'))
+}
+
 function dlssFgStackState(multiplier = settingValue('frame_generation'), generator = settingValue('frame_generator')) {
   const provider = selectedFrameGenProvider(multiplier, generator)
   const checked = state.runtimesChecked && state.packages.length > 0
@@ -332,9 +338,10 @@ function getFieldDimState(key: string): { disabled: boolean; offHint?: string } 
     if (state.hardwarePending) return { disabled: true, offHint: t('Detecting…') }
   }
   if (key === 'useMfgUnlocker') {
+    if (unlockerRelevant()) return { disabled: false }
     if (fgOff) return { disabled: true, offHint: t('Turn on Frame Generation above to use MFG-Unlocker.') }
     if (gen === 'fsr' || gen === 'xess') return { disabled: true, offHint: t('Only used with DLSS Frame Generation.') }
-    if (selectedFrameGenProvider() !== 'unlocker') return { disabled: true }
+    return { disabled: true }
   }
   if (hdrSliderFields.includes(key) && settingValue('hdr') !== 'on') {
     return { disabled: true, offHint: t('Turn on HDR10 above to adjust this.') }
@@ -790,6 +797,7 @@ export {
   runtimeNote,
   selectedFrameGenProvider,
   selectedRuntimes,
+  unlockerRelevant,
   settingValue,
   tx,
 }

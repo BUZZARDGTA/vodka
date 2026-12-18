@@ -26,25 +26,59 @@ pub(super) enum DlssFg {
     Unlocker,
 }
 
-// Match frameGenProvider in runtimePlan.ts. The default generator tries DLSS
-// on RTX, but an absent multiplier means frame generation is off.
+/// The saved choices this launch starts with. F10 can change the first two
+/// while the game runs.
+#[derive(Clone, Copy)]
+pub(super) struct FrameGenChoice<'a> {
+    pub generator: &'a str,
+    pub multiplier: &'a str,
+    pub neural_rendering: bool,
+}
+
+impl FrameGenChoice<'_> {
+    pub(super) fn generates(&self) -> bool {
+        matches!(self.multiplier, "2x" | "3x" | "4x")
+    }
+
+    /// DLSS generates from the first frame. Auto tries DLSS on RTX.
+    pub(super) fn starts_dlss(&self) -> bool {
+        self.generates() && matches!(self.generator, DEFAULT | "dlss")
+    }
+}
+
+/// What DLSS frame generation needs loaded before the game creates its
+/// device. Streamline settles its support there, so RTX 20/30 get their hook
+/// on every launch that may switch DLSS on in F10, also while frame
+/// generation is off or FSR generates. Keep in step with unlockerApplies in
+/// runtimePlan.ts.
 pub(super) fn dlss_fg_runtime(
     launch: &config::LaunchOptions,
     streamline_present: bool,
-    generator: &str,
-    multiplier: &str,
+    choice: FrameGenChoice<'_>,
     nvidia_arch: impl FnOnce() -> Option<String>,
 ) -> DlssFg {
-    if !streamline_present
-        || !matches!(generator, DEFAULT | "dlss")
-        || !matches!(multiplier, "2x" | "3x" | "4x")
-    {
+    let int8 = launch.dlss_int8 != "off";
+    // XeSS replaces the swap chain at startup and leaves Streamline out.
+    let xess = choice.generator == "xess" && choice.generates();
+    if !streamline_present || xess || !(int8 || launch.use_mfg_unlocker) {
         return DlssFg::NoPlugin;
     }
     match nvidia_arch().as_deref() {
-        Some("turing" | "ampere") if launch.dlss_int8 != "off" => DlssFg::Int8,
-        Some("turing" | "ampere") if launch.use_mfg_unlocker => DlssFg::Unlocker,
-        Some("ada") if multiplier != "2x" && launch.use_mfg_unlocker => DlssFg::Unlocker,
+        Some("turing" | "ampere") if int8 => DlssFg::Int8,
+        // openNR pauses while the unlocker generates frames (#3790). Load it
+        // for an openNR player only when they saved DLSS frame generation, so
+        // Auto keeps picking FSR in F10 and neural rendering keeps running.
+        Some("turing" | "ampere")
+            if launch.use_mfg_unlocker && (choice.starts_dlss() || !choice.neural_rendering) =>
+        {
+            DlssFg::Unlocker
+        }
+        // Native 2x is ready without a plugin (#3798).
+        Some("ada")
+            if launch.use_mfg_unlocker && choice.starts_dlss() && choice.multiplier != "2x" =>
+        {
+            DlssFg::Unlocker
+        }
         _ => DlssFg::NoPlugin,
     }
 }
