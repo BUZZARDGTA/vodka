@@ -128,10 +128,11 @@ impl Heap {
     }
 
     /// The descriptor index of `handle` in this heap, if it lies in it.
+    #[inline]
     pub(crate) fn index(&self, handle: u64) -> Option<u32> {
-        let step = u64::from(increment(self.desc.kind)?);
+        let shift = increment_shift(self.desc.kind)?;
         let at = handle.checked_sub(self.start)?;
-        let index = at / step;
+        let index = at >> shift;
         (index < u64::from(self.desc.count)).then_some(index as u32)
     }
 
@@ -488,8 +489,14 @@ impl Drop for Heap {
 
 /// Bytes per descriptor, by heap type (views, samplers, render targets,
 /// depth).
+#[inline]
 fn increment(kind: u32) -> Option<u32> {
     [32, 16, 128, 128].get(kind as usize).copied()
+}
+
+#[inline]
+fn increment_shift(kind: u32) -> Option<u32> {
+    [5, 4, 7, 7].get(kind as usize).copied()
 }
 
 /// Device method.
@@ -1998,6 +2005,13 @@ pub(crate) fn read_records_handles(handles: &[u64], out: &mut [[u64; 4]]) {
     read_records_batch(handles, out, |&handle| handle, read_words_4u64, std::convert::identity);
 }
 
+/// Same contract as `read_records_handles`, writing directly into uninitialized
+/// output slots so callers avoid redundant zero-fill before the batch read.
+#[inline]
+pub(crate) fn read_records_handles_uninit(handles: &[u64], out: &mut [MaybeUninit<[u64; 4]>]) {
+    read_records_batch(handles, out, |&handle| handle, read_words_4u64, MaybeUninit::new);
+}
+
 /// Share one acquire fence across up to 32 independent snapshots. As in
 /// `read_striped`, each record is coherent, not necessarily from one instant
 /// across the table. Keep the load injectable for atomic writer-race tests.
@@ -2009,33 +2023,37 @@ fn read_records_batch<T, O>(
     mut read: impl FnMut(u64) -> [u64; 4],
     pack: impl Fn([u64; 4]) -> O,
 ) {
-    use std::sync::atomic::Ordering;
+    use std::sync::atomic::{AtomicU64, Ordering};
     const CHUNK: usize = 32;
     assert_eq!(entries.len(), out.len());
-    let mut pending = [MaybeUninit::uninit(); CHUNK];
+    let mut pending: [MaybeUninit<(u64, *const AtomicU64, u64)>; CHUNK] = [const { MaybeUninit::uninit() }; CHUNK];
     for (entries, out) in entries.chunks(CHUNK).zip(out.chunks_mut(CHUNK)) {
         let batch = &mut pending[..entries.len()];
-        for (slot, entry) in batch.iter_mut().zip(entries) {
+        for ((slot, entry), words) in batch.iter_mut().zip(entries).zip(out.iter_mut()) {
             let handle = handle_of(entry);
-            let counter = stripe(handle);
-            slot.write((handle, counter, counter.load(Ordering::Acquire)));
-        }
-        // SAFETY: the zip above wrote every tuple in this exact prefix.
-        let batch = batch.iter().map(|slot| unsafe { slot.assume_init() });
-        for ((handle, _, before), words) in batch.clone().zip(out.iter_mut()) {
             if handle == 0 || handle > u64::MAX - 31 {
+                slot.write((0, std::ptr::null(), 0));
                 *words = pack([0; 4]);
-            } else if before & STRIPE_WRITERS == 0 {
+                continue;
+            }
+            let counter = stripe(handle);
+            let before = counter.load(Ordering::Acquire);
+            slot.write((handle, std::ptr::from_ref(counter), before));
+            if before & STRIPE_WRITERS == 0 {
                 *words = pack(read(handle));
             }
         }
         std::sync::atomic::fence(Ordering::Acquire);
-        for ((handle, counter, before), words) in batch.zip(out) {
-            if (before & STRIPE_WRITERS != 0 || counter.load(Ordering::Relaxed) != before)
-                && handle != 0 && handle <= u64::MAX - 31
-            {
-                // Includes every valid slot skipped for an active writer.
-                *words = pack(read_striped(handle, || read(handle)));
+        for (slot, words) in batch.iter().zip(out.iter_mut()) {
+            // SAFETY: the loop above initialized every element in `batch`.
+            let (handle, counter, before) = unsafe { slot.assume_init() };
+            if handle != 0 {
+                // SAFETY: non-zero handles always store a `'static` stripe pointer.
+                let counter = unsafe { &*counter };
+                if before & STRIPE_WRITERS != 0 || counter.load(Ordering::Relaxed) != before {
+                    // Includes every valid slot skipped for an active writer.
+                    *words = pack(read_striped(handle, || read(handle)));
+                }
             }
         }
     }
@@ -3157,5 +3175,51 @@ mod placed_view_tests {
             }
             writer.join().unwrap();
         });
+    }
+
+    #[test]
+    fn heap_index_shift_matches_division_and_bounds() {
+        for (kind, step) in [(0u32, 32u64), (1, 16), (2, 128), (3, 128)] {
+            assert_eq!(increment(kind), Some(step as u32));
+            assert_eq!(1u64 << increment_shift(kind).unwrap(), step);
+            let mut heap = test_view_heap();
+            heap.desc.kind = kind;
+            heap.desc.count = 16;
+            heap.start = 0x10000;
+            assert_eq!(heap.index(0x0FFF0), None);
+            assert_eq!(heap.index(0x10000), Some(0));
+            assert_eq!(heap.index(0x10000 + step - 1), Some(0));
+            assert_eq!(heap.index(0x10000 + 15 * step), Some(15));
+            assert_eq!(heap.index(0x10000 + 16 * step), None);
+        }
+        assert_eq!(increment_shift(4), None);
+    }
+
+    #[test]
+    fn read_records_handles_uninit_matches_initialized_and_handles_nulls() {
+        let mut raw = [[0u64; 4]; 40];
+        for (i, slot) in raw.iter_mut().enumerate() {
+            let v = (i as u64 + 1) * 0x0101_0101_0101_0101;
+            *slot = [u64::from(VIEW_TAG) | ((i as u64) << 32), v, v ^ 0x55, v ^ 0xAA];
+        }
+        let mut handles = Vec::with_capacity(42);
+        handles.push(0);
+        for slot in &raw {
+            handles.push(slot.as_ptr() as u64);
+        }
+        handles.push(u64::MAX - 10);
+
+        let mut init_out = vec![[0u64; 4]; handles.len()];
+        read_records_handles(&handles, &mut init_out);
+
+        let mut uninit_out = Vec::<[u64; 4]>::with_capacity(handles.len());
+        read_records_handles_uninit(&handles, &mut uninit_out.spare_capacity_mut()[..handles.len()]);
+        // SAFETY: `read_records_handles_uninit` initializes every element.
+        unsafe { uninit_out.set_len(handles.len()) };
+
+        assert_eq!(uninit_out, init_out);
+        assert_eq!(uninit_out[0], [0; 4]);
+        assert_eq!(*uninit_out.last().unwrap(), [0; 4]);
+        assert_eq!(uninit_out[1..41], raw[..]);
     }
 }

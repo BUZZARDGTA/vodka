@@ -1854,6 +1854,18 @@ impl HostHeap {
             .map_or(0, |a| a.load(std::sync::atomic::Ordering::Relaxed))
     }
 
+    /// Reads both `(shape, shift)` for host slot `index` from a single `shifts` deref.
+    #[inline]
+    pub(crate) fn slot_meta(&self, index: u32) -> (u8, u8) {
+        self.shifts.as_ref().map_or((0, 0), |s| s.1.slot_meta(index))
+    }
+
+    /// Direct slice of cached raw-buffer shifts for hoisting across table loops.
+    #[inline]
+    pub(crate) fn shifts_held(&self) -> Option<&[std::sync::atomic::AtomicU8]> {
+        self.shifts.as_ref().map(|s| s.1.held.as_ref())
+    }
+
     /// The table's buffer, for a list to hold.
     pub(crate) fn strides_buffer(&self) -> Option<&ID3D12Resource> {
         self.strides.as_ref().map(|s| &s.0)
@@ -2544,6 +2556,7 @@ impl HostHeap {
 
     /// Copies the view of slot `from` to slot `to` (a dynamic one a list
     /// holds), with what the heap's tables say of it.
+    #[allow(dead_code)]
     pub(crate) fn copy_slot(&self, to: u32, from: u32) {
         let Some(host) = host() else { return };
         let Some(shadow) = &self.shadow else { return };
@@ -2559,16 +2572,30 @@ impl HostHeap {
         self.set_slot_shape(to, self.slot_shape(from));
     }
 
-    /// Copies `from_slots` into consecutive dynamic slots starting at `first`
-    /// in the CPU shadow, publishing each completed batch to the visible heap.
+    /// Copies `from_slots` directly from the CPU shadow into consecutive dynamic
+    /// slots starting at `first` in the shader-visible heap (single D3D12 copy).
+    /// Bundle destination slots are bound directly via root descriptor tables and
+    /// are never used as sources for chained `copy_bundle`/`copy_slot` calls.
     pub(crate) fn copy_bundle(&self, first: u32, from_slots: &[u32]) {
-        match from_slots {
-            [] => return,
-            &[from] => return self.copy_slot(first, from),
-            _ => {}
+        if from_slots.is_empty() {
+            return;
         }
         let Some(shadow) = &self.shadow else { return };
         let Some(host) = host() else { return };
+        let shifts = self.shifts.as_ref().map(|s| &*s.1);
+        if let &[from] = from_slots {
+            // SAFETY: `shadow` is a CPU-only heap and `self.cpu(first)` is a live
+            // shader-visible dynamic slot disjoint from `from`.
+            unsafe {
+                host.device.CopyDescriptorsSimple(
+                    1, self.cpu(first), shadow.at(from), D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                );
+            }
+            let (shape, shift) = shifts.map_or((0, 0), |s| s.slot_meta(from));
+            write_shift(shifts, first, u32::from(shift));
+            write_slot_shape(shifts, first, shape);
+            return;
+        }
         let mut src_handles = [D3D12_CPU_DESCRIPTOR_HANDLE::default(); 64];
         let mut src_sizes = [1u32; 64];
         for (chunk_idx, chunk) in from_slots.chunks(64).enumerate() {
@@ -2584,26 +2611,33 @@ impl HostHeap {
                     ranges += 1;
                 }
                 let to = dst_base + k as u32;
-                self.set_shift(to, u32::from(self.slot_shift(from)));
-                self.set_slot_shape(to, self.slot_shape(from));
+                let (shape, shift) = shifts.map_or((0, 0), |s| s.slot_meta(from));
+                write_shift(shifts, to, u32::from(shift));
+                write_slot_shape(shifts, to, shape);
             }
-            let dst_start = shadow.at(dst_base);
+            let dst_visible = self.cpu(dst_base);
             let dst_count = n as u32;
-            // SAFETY: the new dynamic run is disjoint from the source slots.
-            // Both copies read only CPU descriptors, including chained copies.
+            // SAFETY: every source is in the CPU-only shadow heap and `dst_visible`
+            // is a freshly allocated disjoint run in the shader-visible heap.
             unsafe {
-                host.device.CopyDescriptors(
-                    1,
-                    &dst_start,
-                    Some(&dst_count),
-                    ranges as u32,
-                    src_handles.as_ptr(),
-                    Some(src_sizes.as_ptr()),
-                    D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
-                );
-                host.device.CopyDescriptorsSimple(
-                    dst_count, self.cpu(dst_base), dst_start, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
-                );
+                if ranges == 1 {
+                    host.device.CopyDescriptorsSimple(
+                        dst_count,
+                        dst_visible,
+                        src_handles[0],
+                        D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                    );
+                } else {
+                    host.device.CopyDescriptors(
+                        1,
+                        &dst_visible,
+                        Some(&dst_count),
+                        ranges as u32,
+                        src_handles.as_ptr(),
+                        Some(src_sizes.as_ptr()),
+                        D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                    );
+                }
             }
         }
     }
