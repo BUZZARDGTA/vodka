@@ -326,8 +326,9 @@ fn shipped_replacements() {
     }
 }
 
-// Updated 926c46bab3b86bd6.compute.dxil with Windows SDK 10.0.26100.0 DXC.
-// Other files from the published vodka-win64.zip (SHA-256
+// Updated 926c46bab3b86bd6.compute.dxil and the 13 guarded ray-query
+// replacement shaders with Windows SDK 10.0.26100.0 DXC. Other files come from
+// the published vodka-win64.zip (SHA-256
 // 1409b689d96a380bb0b36298226e581eb538212732ccae8a753325f211e23760).
 const SHA256SUMS: &str = "\
 29a9b3b7e9771f6f13161212b82cc83ec6afad7132f9e17a9f675b0e4d6799e3  002e93a6cc2aa355.compute.dxil
