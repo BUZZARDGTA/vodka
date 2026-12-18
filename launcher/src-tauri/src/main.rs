@@ -523,7 +523,7 @@ fn runtime_operation(
     };
     if state.runner.busy() {
         return Err(instance::InstallBusy(
-            "Stop the current LARP operation before installing runtimes".into(),
+            "Stop the current VODKA operation before installing runtimes".into(),
         ).into());
     }
     let root = process::runtime_dir(exe)?;
@@ -1038,7 +1038,7 @@ fn main() {
             save_import::commands::open_saves_folder,
         ])
         .run(tauri::generate_context!())
-        .expect("LARP Launcher failed to start");
+        .expect("VODKA Launcher failed to start");
 }
 
 // Preserve existing installations without selecting a developer-specific drive

@@ -559,7 +559,10 @@ function requiredMessages() {
   stats.compatibility = true
   required.add(stats.label)
   for (const { actions } of keybindGroups) for (const { pad } of actions) required.add(pad)
-  for (const { name } of PALETTE_PRESETS) required.add(name)
+  for (const { name, tagline } of PALETTE_PRESETS) {
+    required.add(name)
+    required.add(tagline)
+  }
   for (const { key, choices } of launchFields) {
     for (const [value, label] of choices ?? []) {
       // Language names are autonyms. Only the system default is localized.
@@ -1029,6 +1032,10 @@ test('catalogs cover launcher controls, messages and runtime descriptions', asyn
   for (const code of languages) {
     const catalog = (await import('../src/locales/' + code + '.ts')).default
     assert.deepEqual(required.filter(key => !Object.hasOwn(catalog, key) || !catalog[key].trim()), [], code)
+    assert.equal(catalog.VODKA, 'VODKA', code)
+    for (const { tagline } of PALETTE_PRESETS) {
+      assert.notEqual(catalog[tagline], tagline, code + ' untranslated ' + tagline)
+    }
     for (const [source, text] of Object.entries(catalog)) {
       assert.deepEqual(tokens(text), tokens(source), code + ' ' + source)
     }

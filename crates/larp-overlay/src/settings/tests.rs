@@ -1,6 +1,6 @@
 use super::layout::*;
 use super::*;
-use crate::{widgets, Rect};
+use crate::{text::measure, widgets, Rect};
 
 fn setting(label: &str, control: Control) -> Row {
     Row::Setting(Setting { label: label.into(), control, changed: false, tag: None })
@@ -55,12 +55,18 @@ fn control(view: &SettingsView, index: usize) -> Rect {
 #[test]
 fn pointer_hits_controls_before_their_rows() {
     let view = page();
+    let mut right = LOGO.right();
     for (i, rect) in tabs(&view) {
+        assert!(rect.x >= right && rect.right() <= CLOSE.x);
+        assert!(measure(&view.tabs[i], TAB) <= rect.inset(5.0).width);
         assert_eq!(view.target(rect.center()), Some(Target::Tab(i)));
+        right = rect.right();
     }
     let step = widgets::stepper_parts(control(&view, 1));
     let card = InfoCard::new(&view);
     assert_eq!(card.about.len(), 8);
+    assert_eq!(card.fact_count, view.info.facts.len());
+    assert!(card.rect.y > VRAM.bottom());
     assert!(card.rect.bottom() < FOOT.y);
     assert!(card.rect.contains(card.reset.unwrap().center()));
     for (bounds, expected) in [
@@ -76,6 +82,7 @@ fn pointer_hits_controls_before_their_rows() {
         (card.reset.unwrap(), Target::Reset),
         (List::new(&view).thumb().unwrap(), Target::Scrollbar(0.0)),
     ] {
+        assert!(bounds.height >= 24.0);
         assert_eq!(view.target(bounds.center()), Some(expected));
     }
     assert_eq!(view.target(Point::new(-1.0, LIST.y)), None);

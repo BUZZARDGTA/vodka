@@ -4,7 +4,7 @@ pub fn runtime_dir(exe: &Path) -> Result<PathBuf> {
     config::validate_path("larpExe", exe)?;
     Ok(exe
         .parent()
-        .context("The LARP executable needs a parent directory")?
+        .context("The VODKA executable needs a parent directory")?
         .to_owned())
 }
 

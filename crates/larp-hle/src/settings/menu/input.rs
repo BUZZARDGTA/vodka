@@ -62,6 +62,7 @@ pub(super) fn suspend_at(s: &mut State, now: Instant) {
     // What is still down on return is not a new press.
     s.menu.held = !0;
     s.menu.repeat = None;
+    pointer::cancel();
     let mut dirty = mouse::poll(s, None, now) | act(s, Action::Release, now);
     dirty |= std::mem::take(&mut s.menu.armed);
     if s.menu.rebind.take().is_some() {

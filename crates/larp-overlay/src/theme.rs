@@ -132,6 +132,60 @@ impl Theme {
         danger: Rgb::hex(0x943d3d),
     };
 
+    const VICE: Self = Self {
+        bg: Rgb::hex(0x0b0714),
+        panel: Rgb::hex(0x140d21),
+        surface: Rgb::hex(0x1d132e),
+        hover: Rgb::hex(0x291c40),
+        line: Rgb::hex(0x32224c),
+        line_strong: Rgb::hex(0x5a3880),
+        fg: Rgb::hex(0xfff6fb),
+        muted: Rgb::hex(0xc4b1d8),
+        subtle: Rgb::hex(0x8771a1),
+        accent: Rgb::hex(0xff4d8d),
+        on_accent: Rgb::hex(0x160510),
+        ok: Rgb::hex(0x2ee6c5),
+        warn: Rgb::hex(0xffb454),
+        on_warn: Rgb::hex(0x1a1200),
+        danger: Rgb::hex(0xff5c6c),
+    };
+
+    const OCEAN: Self = Self {
+        bg: Rgb::hex(0x06111a),
+        panel: Rgb::hex(0x0b1b29),
+        surface: Rgb::hex(0x112638),
+        hover: Rgb::hex(0x19354d),
+        line: Rgb::hex(0x1f3f59),
+        line_strong: Rgb::hex(0x32688f),
+        fg: Rgb::hex(0xeef9ff),
+        muted: Rgb::hex(0x9dc3d8),
+        subtle: Rgb::hex(0x6289a1),
+        accent: Rgb::hex(0x18e0d0),
+        on_accent: Rgb::hex(0x04151a),
+        ok: Rgb::hex(0x3ef0a8),
+        warn: Rgb::hex(0xffc266),
+        on_warn: Rgb::hex(0x1a1200),
+        danger: Rgb::hex(0xff667a),
+    };
+
+    const LEONIDA: Self = Self {
+        bg: Rgb::hex(0x120a0d),
+        panel: Rgb::hex(0x1c1015),
+        surface: Rgb::hex(0x28171e),
+        hover: Rgb::hex(0x362029),
+        line: Rgb::hex(0x472a36),
+        line_strong: Rgb::hex(0x754356),
+        fg: Rgb::hex(0xfff5ee),
+        muted: Rgb::hex(0xd1aeb9),
+        subtle: Rgb::hex(0x966e7b),
+        accent: Rgb::hex(0xff9442),
+        on_accent: Rgb::hex(0x1a0a04),
+        ok: Rgb::hex(0x34e0b8),
+        warn: Rgb::hex(0xffd166),
+        on_warn: Rgb::hex(0x1a1200),
+        danger: Rgb::hex(0xff4f79),
+    };
+
     const ZINC: Self = Self {
         bg: Rgb::hex(0x18181b),
         panel: Rgb::hex(0x1f1f23),
@@ -199,6 +253,9 @@ impl Theme {
                     "ember" => Self::EMBER,
                     "obsidian" => Self::OBSIDIAN,
                     "paper" => Self::PAPER,
+                    "vice" => Self::VICE,
+                    "ocean" => Self::OCEAN,
+                    "leonida" => Self::LEONIDA,
                     "zinc" => Self::ZINC,
                     "chalk" => Self::CHALK,
                     "ink" => Self::INK,
@@ -234,7 +291,9 @@ impl Theme {
 mod tests {
     use super::*;
 
-    const PRESETS: [&str; 6] = ["ember", "obsidian", "paper", "zinc", "chalk", "ink"];
+    const PRESETS: [&str; 9] = [
+        "ember", "obsidian", "paper", "vice", "ocean", "leonida", "zinc", "chalk", "ink",
+    ];
 
     #[test]
     fn presets_match_launcher_css() {

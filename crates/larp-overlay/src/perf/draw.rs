@@ -1,4 +1,4 @@
-use super::layout::{Block, LABEL, Layout, PAD, ROW, TITLE, VALUE, gb};
+use super::layout::{Block, COLUMN_GAP, LABEL, Layout, PAD, POOL_GAP, POOL_LABEL_X, ROW, TITLE, VALUE, gb, pool_rows};
 use super::{FrameGeneration, Lows, Vram, graph};
 use crate::text::{Face, TextStyle, baseline, fit, measure};
 use crate::{Canvas, Picture, Point, Rect, Rgb, Theme, widgets};
@@ -149,14 +149,21 @@ fn memory(c: &mut Canvas, t: &Theme, r: Rect, vram: &Vram) {
 
     let bar = Rect::new(r.x, r.y + ROW + 6.0, r.width, 8.0);
     widgets::vram_bar(c, t, bar, vram);
-    let column = (r.width - 18.0) / 2.0;
-    for (i, pool) in vram.pools.iter().enumerate() {
-        let x = r.x + (i % 2) as f32 * (column + 18.0);
-        let y = bar.bottom() + 8.0 + (i / 2) as f32 * (ROW + 1.0) + ROW / 2.0;
-        let colour = widgets::segment_colour(t, i, vram.pools.len());
-        c.rounded(Rect::new(x, y - 4.0, 8.0, 8.0), 2.0, colour);
-        let amount = fit(&format!("{:.1}", gb(pool.bytes)), VALUE, column * 0.5);
-        let end = right(c, x + column, y, &amount, VALUE, t.fg);
-        left(c, x + 15.0, y, &fit(&pool.name, LABEL, end - x - 19.0), LABEL, t.muted);
+    let mut index = 0;
+    let mut y = bar.bottom() + 8.0 + ROW / 2.0;
+    for row in pool_rows(&vram.pools, r.width) {
+        let column = if row.len() == 1 { r.width } else { (r.width - COLUMN_GAP) / 2.0 };
+        let mut x = r.x;
+        for pool in row {
+            let colour = widgets::segment_colour(t, index, vram.pools.len());
+            c.rounded(Rect::new(x, y - 4.0, 8.0, 8.0), 2.0, colour);
+            let amount = fit(&format!("{:.1}", gb(pool.bytes)), VALUE, column * 0.5);
+            let end = right(c, x + column, y, &amount, VALUE, t.fg);
+            let label = fit(&pool.name, LABEL, end - x - POOL_LABEL_X - POOL_GAP);
+            left(c, x + POOL_LABEL_X, y, &label, LABEL, t.muted);
+            index += 1;
+            x += column + COLUMN_GAP;
+        }
+        y += ROW + 1.0;
     }
 }

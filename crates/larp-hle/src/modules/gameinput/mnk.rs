@@ -10,14 +10,16 @@
 //! menu, which takes the keys while open, takes these too; the mouse's look
 //! rests while it is open.
 
+use std::cell::Cell;
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering::Acquire, Ordering::Relaxed, Ordering::Release};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering::Acquire, Ordering::Relaxed, Ordering::Release};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 
 use windows_sys::Win32::Foundation::{HWND, POINT, RECT};
-use windows_sys::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::{self as kb, GetAsyncKeyState};
+use windows_sys::Win32::UI::Input::RAWINPUTDEVICE;
 use windows_sys::Win32::UI::WindowsAndMessaging as wm;
 
 use super::menumouse::UiMode;
@@ -349,6 +351,43 @@ fn held_buttons() -> u32 {
 
 /// The menu owns the mouse through the poll that consumes its closing press.
 pub(super) fn set_menu_open(open: bool) {
+    if open && menu_open() {
+        // A plugin can start or re-pin the cursor after opening, especially
+        // on an Alt mode switch. Avoid posting at the GameInput poll rate.
+        static NEXT_CHECK: AtomicU64 = AtomicU64::new(0);
+        let now = super::now();
+        if now < NEXT_CHECK.load(Relaxed) {
+            return;
+        }
+        NEXT_CHECK.store(now + 100_000, Relaxed);
+        if let Some(hwnd) = pointer::foreground() {
+            if MENU_WINDOW.compare_exchange(0, hwnd as usize, Release, Relaxed).is_ok() {
+                post_menu_cursor(hwnd);
+            }
+            if MENU_WINDOW.load(Acquire) != hwnd as usize {
+                return;
+            }
+            let mut clip = RECT::default();
+            // SAFETY: query into a writable rectangle on the active desktop.
+            if unsafe { wm::GetClipCursor(&mut clip) } != 0
+                && (clip.right - clip.left <= 4 || clip.bottom - clip.top <= 4)
+            {
+                release_menu_clip();
+                post_menu_cursor(hwnd);
+            }
+        }
+        return;
+    }
+    set_menu_open_with(open, || {
+        if let Some(hwnd) = pointer::foreground() {
+            MENU_WINDOW.store(hwnd as usize, Release);
+            release_menu_clip();
+            post_menu_cursor(hwnd);
+        }
+    });
+}
+
+fn set_menu_open_with(open: bool, release_cursor: impl FnOnce()) {
     if open == menu_open() {
         return;
     }
@@ -357,12 +396,19 @@ pub(super) fn set_menu_open(open: bool) {
         super::menumouse::cancel();
         forget_buttons();
         crate::mouselook::set_captured(std::ptr::null_mut(), false);
+        release_cursor();
     } else {
         // Include buttons already down at open, or pressed outside the client.
         // Both the pad and native aim read these independently of messages.
         SWALLOWED.fetch_or(held_buttons(), Relaxed);
         crate::mouselook::clear_motion();
         MENU_OPEN.store(false, Release);
+        // Focus may have changed during the closing poll. Only the original
+        // window thread can balance ShowCursor and destroy its input child.
+        let hwnd = MENU_WINDOW.swap(0, Acquire) as HWND;
+        if !hwnd.is_null() {
+            post_menu_cursor(hwnd);
+        }
     }
 }
 
@@ -2156,6 +2202,9 @@ fn recenter(hwnd: HWND, centered: bool) -> Option<[i32; 2]> {
             y: top_left.y + (bottom_right.y - top_left.y) / 2,
         };
         let delta = [cursor.x - center.x, cursor.y - center.y];
+        if menu_open() {
+            return None;
+        }
         if delta != [0, 0] && wm::SetCursorPos(center.x, center.y) == 0 {
             return None;
         }
@@ -2964,12 +3013,207 @@ fn show_arrow() {
     unsafe { wm::SetCursor(wm::LoadCursorW(std::ptr::null_mut(), wm::IDC_ARROW)) };
 }
 
+// Run on the window thread even when a subclass consumes WM_SETCURSOR.
+// Read the current state on delivery so a rapid close cannot strand a cursor.
+const WM_MENU_CURSOR: u32 = wm::WM_APP + 0x4d;
+static MENU_WINDOW: AtomicUsize = AtomicUsize::new(0);
+thread_local! {
+    static MENU_CHILD: Cell<HWND> = const { Cell::new(std::ptr::null_mut()) };
+    static SAVED_MOUSE: Cell<Option<RAWINPUTDEVICE>> = const { Cell::new(None) };
+    static CURSOR_RAISES: Cell<u32> = const { Cell::new(0) };
+}
+
+fn post_menu_cursor(hwnd: HWND) {
+    // SAFETY: asynchronous, no borrowed data crosses threads.
+    unsafe { wm::PostMessageW(hwnd, WM_MENU_CURSOR, hwnd as usize, 0) };
+}
+
+fn release_menu_clip() {
+    // SAFETY: release even a pin set outside mouselook, with bindings off.
+    unsafe { wm::ClipCursor(std::ptr::null()) };
+}
+
+fn menu_arrow() {
+    show_arrow();
+    // ShowCursor belongs to this input queue. Balance a probe immediately
+    // if already visible, otherwise remember only our own increments.
+    // SAFETY: on the owning thread, bounded even for a broken cursor hook.
+    unsafe {
+        let mut info = wm::CURSORINFO { cbSize: size_of::<wm::CURSORINFO>() as u32, ..Default::default() };
+        if (wm::GetCursorInfo(&mut info) != 0 && info.flags & wm::CURSOR_SHOWING != 0)
+            || CURSOR_RAISES.get() >= 32
+        {
+            return;
+        }
+        let mut count = wm::ShowCursor(1);
+        if count > 0 {
+            wm::ShowCursor(0);
+        } else {
+            let mut raised = 1;
+            while count < 0 && CURSOR_RAISES.get() + raised < 32 {
+                count = wm::ShowCursor(1);
+                raised += 1;
+            }
+            CURSOR_RAISES.set(CURSOR_RAISES.get() + raised);
+        }
+    }
+}
+
+fn restore_cursor() {
+    for _ in 0..CURSOR_RAISES.replace(0) {
+        // SAFETY: undo only increments made on this thread.
+        unsafe { wm::ShowCursor(0) };
+    }
+}
+
+fn menu_mouse_activate(parent: HWND, foreground: HWND) -> Option<isize> {
+    (!parent.is_null() && foreground == parent).then_some(wm::MA_ACTIVATE as isize)
+}
+
+// A subclass can handle the cursor before us, repin it after us and poll
+// buttons independently. Give the overlay normal child focus in that case.
+// The parent stays foreground and keeps presenting the settings picture.
+// No class brush or drawing: this window only receives input.
+extern "system" fn menu_proc(hwnd: HWND, msg: u32, wp: usize, lp: isize) -> isize {
+    // SAFETY: this is our child's procedure, running on the parent thread.
+    unsafe {
+        let parent = wm::GetParent(hwnd);
+        match msg {
+            wm::WM_DESTROY => {
+                if let Some(saved) = SAVED_MOUSE.take()
+                    && wm::IsWindow(saved.hwndTarget) != 0
+                {
+                    crate::mouselook::redirect_menu_mouse(hwnd, saved);
+                }
+            }
+            wm::WM_NCDESTROY => MENU_CHILD.set(std::ptr::null_mut()),
+            wm::WM_INPUT => return wm::DefWindowProcW(hwnd, msg, wp, lp),
+            wm::WM_KILLFOCUS => pointer::cancel(),
+            wm::WM_ERASEBKGND => return 1,
+            wm::WM_MOUSEACTIVATE => {
+                if let Some(result) = menu_mouse_activate(parent, wm::GetForegroundWindow()) {
+                    return result;
+                }
+            }
+            wm::WM_SYSKEYDOWN | wm::WM_SYSCHAR if larp_gpu::alt_enter(parent, msg, wp, lp) => return 0,
+            wm::WM_SYSKEYDOWN | wm::WM_SYSKEYUP | wm::WM_SYSCOMMAND | wm::WM_MENUCHAR
+            | wm::WM_MOUSEFIRST..=wm::WM_MOUSELAST | wm::WM_SETCURSOR | wm::WM_CANCELMODE
+            | wm::WM_CAPTURECHANGED if menu_open() => {
+                // The child exactly covers the parent's client area.
+                if let Some(result) = window_message(parent, msg, wp, lp) {
+                    return result;
+                }
+            }
+            _ => {}
+        }
+        wm::DefWindowProcW(hwnd, msg, wp, lp)
+    }
+}
+
+fn create_menu_child(hwnd: HWND) -> HWND {
+    use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+    use windows_sys::core::w;
+    // SAFETY: process-local class and procedure. The parent owns the child
+    // and all creation, focus and destruction run on its window thread.
+    unsafe {
+        let class = wm::WNDCLASSEXW {
+            cbSize: size_of::<wm::WNDCLASSEXW>() as u32,
+            lpfnWndProc: Some(menu_proc),
+            hInstance: GetModuleHandleW(std::ptr::null()),
+            lpszClassName: w!("VodkaSettingsInput"),
+            ..Default::default()
+        };
+        static REGISTERED: OnceLock<bool> = OnceLock::new();
+        let mut rect = RECT::default();
+        if !*REGISTERED.get_or_init(|| wm::RegisterClassExW(&class) != 0)
+            || wm::GetClientRect(hwnd, &mut rect) == 0
+        {
+            return std::ptr::null_mut();
+        }
+        let child = wm::CreateWindowExW(
+            wm::WS_EX_NOPARENTNOTIFY, class.lpszClassName, std::ptr::null(),
+            wm::WS_VISIBLE | wm::WS_CHILD, 0, 0, rect.right, rect.bottom, hwnd,
+            std::ptr::null_mut(), class.hInstance, std::ptr::null(),
+        );
+        MENU_CHILD.set(child);
+        child
+    }
+}
+
+fn sync_menu_cursor(hwnd: HWND) {
+    let mut child = MENU_CHILD.get();
+    // SAFETY: called by the foreground parent on its owning thread. No
+    // locks held across ReleaseCapture, SetFocus or DestroyWindow callbacks.
+    unsafe {
+        if !child.is_null() && wm::GetParent(child) != hwnd {
+            return;
+        }
+        if !menu_open() || MENU_WINDOW.load(Acquire) != hwnd as usize {
+            restore_cursor();
+            if !child.is_null() {
+                if kb::GetFocus() == child && wm::GetForegroundWindow() == hwnd {
+                    kb::SetFocus(hwnd);
+                }
+                wm::DestroyWindow(child);
+                if wm::GetForegroundWindow() == hwnd {
+                    refresh_cursor();
+                }
+            }
+            return;
+        }
+        if wm::GetForegroundWindow() != hwnd {
+            return;
+        }
+        if kb::GetCapture() == hwnd {
+            kb::ReleaseCapture();
+        }
+        let mouse = crate::mouselook::truekeys_mouse();
+        if child.is_null() && (mouse.is_some() || crate::modules::lifecycle::title_subclassed(hwnd)) {
+            child = create_menu_child(hwnd);
+        }
+        if !child.is_null() {
+            if let Some(saved) = mouse {
+                let target = RAWINPUTDEVICE { hwndTarget: child, dwFlags: 0, ..saved };
+                if crate::mouselook::redirect_menu_mouse(saved.hwndTarget, target) {
+                    SAVED_MOUSE.set(Some(saved));
+                }
+            }
+            if kb::GetFocus() != child {
+                kb::SetFocus(child);
+            }
+        }
+        release_menu_clip();
+        let mut point = POINT::default();
+        if wm::GetCursorPos(&mut point) != 0 {
+            let under = wm::WindowFromPoint(point);
+            if under == hwnd || (!child.is_null() && under == child) {
+                menu_arrow();
+            }
+        }
+    }
+}
+
 /// Run before both the bindings switch and the title's menu/map routing.
 /// WM_INPUT still reaches the default procedure for buffer cleanup.
 fn settings_message(hwnd: HWND, message: u32, wparam: usize, lparam: isize) -> Option<isize> {
     match message {
+        // Alt and F10 normally enter a modal system menu. The overlay
+        // reads keys through GameInput, including with bindings disabled.
+        // Keep Alt+Enter, Alt+Tab and Alt+F4 on their normal paths.
+        wm::WM_SYSKEYDOWN | wm::WM_SYSKEYUP if super::is_alt(wparam as u8) || wparam == 0x79 => {
+            if message == wm::WM_SYSKEYUP && !hwnd.is_null() {
+                post_menu_cursor(hwnd);
+            }
+        }
+        wm::WM_SYSCOMMAND if wparam & 0xfff0 == wm::SC_KEYMENU as usize => {}
+        wm::WM_MENUCHAR => return Some((wm::MNC_CLOSE as isize) << 16),
+        wm::WM_INPUT => {
+            // SAFETY: pass the original raw input handle to Windows exactly
+            // once. Returning Some prevents forwarding it to the title.
+            return Some(unsafe { wm::DefWindowProcW(hwnd, message, wparam, lparam) });
+        }
         wm::WM_SETCURSOR if (lparam & 0xffff) as u32 == wm::HTCLIENT => {
-            show_arrow();
+            menu_arrow();
             return Some(1);
         }
         wm::WM_MOUSEMOVE | wm::WM_MOUSEWHEEL => pointer::window_message(hwnd, message, wparam, lparam),
@@ -2993,6 +3237,35 @@ fn settings_message(hwnd: HWND, message: u32, wparam: usize, lparam: isize) -> O
 
 /// The message handler shared by the title's window and our own.
 pub(crate) fn window_message(hwnd: *mut std::ffi::c_void, message: u32, wparam: usize, lparam: isize) -> Option<isize> {
+    if message == WM_MENU_CURSOR && wparam == hwnd as usize {
+        sync_menu_cursor(hwnd);
+        return Some(0);
+    }
+    let child = MENU_CHILD.get();
+    // SAFETY: plain query. Other title windows can share our thread.
+    if !child.is_null() && unsafe { wm::GetParent(child) } == hwnd {
+        match message {
+            // Focus moved inside the title. The outer subclass sees the
+            // transfer, but the title itself has not been deactivated.
+            wm::WM_SETFOCUS | wm::WM_KILLFOCUS if wparam == child as usize => return Some(0),
+            wm::WM_SIZE => {
+                // SAFETY: the child shares our client origin and thread.
+                unsafe {
+                    wm::SetWindowPos(child, std::ptr::null_mut(), 0, 0, lparam as u16 as i32,
+                        (lparam >> 16) as u16 as i32, wm::SWP_NOACTIVATE | wm::SWP_NOZORDER);
+                }
+            }
+            _ => {}
+        }
+    }
+    if menu_open() && (message == wm::WM_SETFOCUS || (message == wm::WM_ACTIVATE && wparam & 0xffff != 0))
+        && MENU_WINDOW.load(Acquire) == hwnd as usize
+    {
+        post_menu_cursor(hwnd);
+    }
+    if message == wm::WM_NCDESTROY && MENU_WINDOW.compare_exchange(hwnd as usize, 0, Release, Relaxed).is_ok() {
+        restore_cursor();
+    }
     if matches!(message, wm::WM_KILLFOCUS | wm::WM_CANCELMODE | wm::WM_CAPTURECHANGED)
         || (message == wm::WM_ACTIVATE && wparam & 0xffff == 0)
         || (message == wm::WM_ACTIVATEAPP && wparam == 0)
@@ -3006,6 +3279,9 @@ pub(crate) fn window_message(hwnd: *mut std::ffi::c_void, message: u32, wparam: 
         LATCHED.lose_focus();
         crate::mouselook::clear_motion();
         crate::native_actions::clear_wheel();
+    }
+    if message == wm::WM_MOUSEACTIVATE && menu_open() {
+        pointer::cancel();
     }
     if focus_click(message, wparam, lparam) {
         return menu_open().then_some(0);
@@ -4895,7 +5171,24 @@ mod tests {
         use super::super::menumouse as menu;
         let before = menu::cursor_norm();
         LATCHED.note(2, true, 0);
-        set_menu_open(true);
+        // No bindings, no native capture. Opening must still release a
+        // third-party clip without this test changing the desktop cursor.
+        assert!(!crate::mouselook::captured());
+        let mut released = false;
+        set_menu_open_with(true, || released = true);
+        assert!(released);
+        set_menu_open_with(true, || panic!("duplicate transition"));
+        for key in [0x12, 0xa4, 0xa5, 0x79] {
+            assert_eq!(send(wm::WM_SYSKEYDOWN, key), Some(0));
+            assert_eq!(send(wm::WM_SYSKEYUP, key), Some(0));
+        }
+        assert_eq!(send(wm::WM_SYSCOMMAND, wm::SC_KEYMENU as usize), Some(0));
+        assert_eq!(send(wm::WM_MENUCHAR, 0), Some((wm::MNC_CLOSE as isize) << 16));
+        for key in [0x0d, 0x09, 0x73] {
+            assert_eq!(send(wm::WM_SYSKEYDOWN, key), None);
+        }
+        assert!(menu_open());
+        assert!(send(wm::WM_INPUT, 0).is_some());
         assert_eq!(send(wm::WM_MOUSEMOVE, 0), Some(0));
         assert_eq!(send(wm::WM_MOUSEWHEEL, 120 << 16), Some(0));
         assert_eq!(send(wm::WM_LBUTTONDOWN, 0), Some(0));
@@ -4918,6 +5211,7 @@ mod tests {
         assert_eq!(menu::take_zoom_wheel(), 0);
         assert_eq!(menu::take_drag(), None);
         set_menu_open(false);
+        assert_eq!(send(wm::WM_INPUT, 0), None);
         for (vk, up, param) in [(1, wm::WM_LBUTTONUP, 0), (6, wm::WM_XBUTTONUP, 2 << 16)] {
             assert!(!mouse_button_held(vk, 1 << vk));
             assert!(send(up, param).is_some());
@@ -5457,5 +5751,42 @@ mod tests {
             GameplayControls::default(),
         );
         assert_eq!(off_aim_x.buttons & X, X);
+    }
+
+    #[test]
+    fn menu_child_mouse_activate_only_absorbs_when_parent_is_foreground() {
+        let parent = 0x1234usize as HWND;
+        let other = 0x5678usize as HWND;
+        assert_eq!(menu_mouse_activate(parent, parent), Some(wm::MA_ACTIVATE as isize));
+        assert_eq!(menu_mouse_activate(parent, other), None);
+        assert_eq!(menu_mouse_activate(std::ptr::null_mut(), std::ptr::null_mut()), None);
+
+        // Drive menu_proc directly on a real non-foreground parent/child pair:
+        // WM_ERASEBKGND returns 1, and WM_MOUSEACTIVATE falls through to the parent
+        // when the parent is not foreground (preserving Alt+Tab focus clicks).
+        use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+        use windows_sys::core::w;
+        // SAFETY: temporary invisible windows created and destroyed on this test thread.
+        unsafe {
+            let hinst = GetModuleHandleW(std::ptr::null());
+            let parent_hwnd = wm::CreateWindowExW(
+                0, w!("STATIC"), std::ptr::null(), wm::WS_OVERLAPPEDWINDOW,
+                0, 0, 100, 100, std::ptr::null_mut(), std::ptr::null_mut(), hinst, std::ptr::null(),
+            );
+            assert!(!parent_hwnd.is_null());
+            let child = create_menu_child(parent_hwnd);
+            assert!(!child.is_null());
+            assert_eq!(menu_proc(child, wm::WM_ERASEBKGND, 0, 0), 1);
+            let expected = if wm::GetForegroundWindow() == parent_hwnd {
+                wm::MA_ACTIVATE as isize
+            } else {
+                wm::MA_ACTIVATE as isize
+            };
+            let res = menu_proc(child, wm::WM_MOUSEACTIVATE, parent_hwnd as usize, (wm::WM_LBUTTONDOWN as isize) << 16 | wm::HTCLIENT as isize);
+            assert_eq!(res, expected);
+            wm::DestroyWindow(child);
+            wm::DestroyWindow(parent_hwnd);
+            MENU_CHILD.set(std::ptr::null_mut());
+        }
     }
 }

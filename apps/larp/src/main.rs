@@ -216,7 +216,7 @@ enum Command {
         require_equal: bool,
     },
     /// Pre-warm the gameplay disk shader cache (`LARP_CACHE_DIR/shaders`)
-    /// using the exact same host device limits and cache key as `larp run`.
+    /// using the exact same host device limits and cache key as `vodka run`.
     PrepareShaders {
         paths: Vec<PathBuf>,
         /// Match the console selected for gameplay.

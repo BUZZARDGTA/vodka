@@ -95,11 +95,15 @@ fn list(c: &mut Canvas, t: &Theme, view: &SettingsView) {
             match &view.rows[i] {
                 Row::Heading { title, major, .. } => {
                     let style = if *major { TITLE } else { TextStyle::new(Face::Bold, 15.0) };
+                    // Wait until the heading clears the footer, including descenders.
+                    let y = rect.y + line.title_middle;
+                    if y + NOTE_HEIGHT / 2.0 > LIST.bottom() {
+                        break;
+                    }
                     let right = rect.right() - (LABEL_X - rect.x);
                     if *major {
                         c.fill(rule(LABEL_X, rect.y, right), t.line);
                     }
-                    let y = rect.y + line.title_middle;
                     text(c, LABEL_X, y, &fit(title, style, right - LABEL_X), style, t.fg);
                     let mut y = rect.y + line.note_top;
                     for note in &line.notes {

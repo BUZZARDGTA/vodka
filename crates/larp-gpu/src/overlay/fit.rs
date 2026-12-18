@@ -3,6 +3,11 @@
 
 use larp_overlay::{Notice, Point, Size, settings::SIZE};
 
+// F9 and notices share a type scale. Keep the smallest HUD body text
+// at 11 pixels when possible, including at reduced user zoom.
+const HUD_SCALE: f32 = 0.64;
+const MIN_TEXT_SCALE: f32 = 11.0 / 13.5;
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) struct Fit {
     pub x: u32,
@@ -24,16 +29,21 @@ pub(super) fn settings((width, height): (u32, u32)) -> Option<Fit> {
     if width == 0 || height == 0 {
         return None;
     }
-    let scale = (width as f32 / 1280.0).min(height as f32 / 720.0);
+    // Fit the whole design to a 1600 x 900 reference frame. The same
+    // transform drives glyph rasterization and inverse pointer mapping.
+    let scale = (width as f32 / 1600.0).min(height as f32 / 900.0);
     let x = (width - (SIZE.width * scale).round() as u32) / 2;
     let y = (height - (SIZE.height * scale).round() as u32) / 2;
     Some(Fit { x, y, scale, most: SIZE.width })
 }
 
 pub(super) fn corner((width, height): (u32, u32), size: Size, percent: u32) -> Option<Fit> {
+    if width == 0 || height == 0 || size.width <= 0.0 || size.height <= 0.0 {
+        return None;
+    }
     let unit = height as f32 / 720.0;
-    let inset = (14.0 * unit).round() as u32;
-    let requested = (0.82 * unit * percent as f32 / 100.0).max(11.0 / 13.5);
+    let inset = (11.0 * unit).round() as u32;
+    let requested = (HUD_SCALE * unit * percent as f32 / 100.0).max(MIN_TEXT_SCALE);
     let scale = requested
         .min(width.checked_sub(2 * inset)? as f32 / size.width)
         .min(height.checked_sub(2 * inset)? as f32 / size.height);
@@ -50,12 +60,12 @@ pub(super) struct Room {
 
 pub(super) fn notice((width, height): (u32, u32), room: Room, view: &Notice) -> Option<Fit> {
     let unit = height as f32 / 720.0;
-    let pad = (16.0 * unit).round().max(1.0) as u32;
-    let top = pad.max(room.top_bottom + pad / 2);
+    let pad = (13.0 * unit).round().max(1.0) as u32;
+    let top = pad.max(room.top_bottom.saturating_add(pad / 2));
     let right = width.checked_sub(pad)?;
     let bottom = height.checked_sub(pad / 2)?;
-    let beside = if top < room.corner_bottom { room.corner_right + pad } else { pad };
-    let under = top.max(room.corner_bottom + pad / 2);
+    let beside = if top < room.corner_bottom { room.corner_right.saturating_add(pad) } else { pad };
+    let under = top.max(room.corner_bottom.saturating_add(pad / 2));
 
     // Try wrapping beside F9 before going under it. A very narrow sliver
     // cannot hold the warning icon, text and key hints together.
@@ -64,7 +74,7 @@ pub(super) fn notice((width, height): (u32, u32), room: Room, view: &Notice) -> 
             continue;
         }
         let available = (right - left) as f32;
-        let mut scale = (0.82 * unit).max(11.0 / 13.5).min(available / 320.0);
+        let mut scale = (HUD_SCALE * unit).max(MIN_TEXT_SCALE).min(available / 320.0);
         while scale >= 0.5 {
             let most = available / scale;
             let size = view.size(most);
@@ -89,6 +99,51 @@ mod tests {
     use super::*;
 
     #[test]
+    fn default_sizes_at_common_outputs() {
+        let progress = Notice::Progress {
+            headline: "Preparing shaders".into(), detail: None, done: Some((1, 2)), warning: None,
+        };
+        let compact = larp_overlay::PerfView {
+            fps: Some(60.0), render: Some(([1280, 720], [1920, 1080])), ..Default::default()
+        }.size();
+        for (output, menu, hud, banner) in [
+            ((1920, 1080), (1272, 756), (269, 114), (384, 86)),
+            ((2560, 1440), (1696, 1008), (358, 152), (512, 115)),
+            ((3840, 2160), (2544, 1512), (538, 228), (768, 173)),
+        ] {
+            let pixels = |size: Size, fit: Fit| {
+                ((size.width * fit.scale).round() as u32, (size.height * fit.scale).round() as u32)
+            };
+            assert_eq!(pixels(SIZE, settings(output).unwrap()), menu);
+            assert_eq!(pixels(compact, corner(output, compact, 100).unwrap()), hud);
+            let fit = notice(output, Room::default(), &progress).unwrap();
+            assert_eq!(pixels(progress.size(fit.most), fit), banner);
+        }
+    }
+
+    #[test]
+    fn empty_and_extreme_outputs_stay_bounded() {
+        let size = Size::new(316.0, 660.0);
+        let view = Notice::Progress {
+            headline: "Checking shaders".into(), detail: None, done: None, warning: None,
+        };
+        for output in [(0, 0), (0, 720), (1280, 0), (1, 16384), (16384, 1)] {
+            assert!(corner(output, size, 100).is_none());
+            assert!(notice(output, Room::default(), &view).is_none());
+            if let Some(fit) = settings(output) {
+                assert!(fit.scale.is_finite() && fit.scale > 0.0);
+                assert!(fit.x + (SIZE.width * fit.scale).round().max(1.0) as u32 <= output.0);
+                assert!(fit.y + (SIZE.height * fit.scale).round().max(1.0) as u32 <= output.1);
+            } else {
+                assert!(output.0 == 0 || output.1 == 0);
+            }
+        }
+        assert!(corner((1920, 1080), Size::default(), 100).is_none());
+        let full = Room { corner_right: u32::MAX, corner_bottom: u32::MAX, top_bottom: 0 };
+        assert!(notice((1920, 1080), full, &view).is_none());
+    }
+
+    #[test]
     fn settings_point_inverts_the_rounded_origin_after_client_stretch() {
         for (output, client) in [
             ((1280, 720), (853, 480)), ((1901, 1067), (1920, 1200)),
@@ -99,15 +154,14 @@ mod tests {
             let h = (SIZE.height * panel.scale).round() as u32;
             assert!(w + 2 * panel.x <= output.0 && w + 2 * panel.x + 1 >= output.0);
             assert!(h + 2 * panel.y <= output.1 && h + 2 * panel.y + 1 >= output.1);
-            for (x, y) in [(0.0, 0.0), (593.75, 333.5), (1059.0, 639.0), (-12.5, 650.0)] {
+            for (x, y) in [(0.0, 0.0), (593.75, 333.5), (SIZE.width - 1.0, SIZE.height - 1.0), (-12.5, SIZE.height + 10.0)] {
                 let cx = (panel.x as f32 + x * panel.scale) * client.0 as f32 / output.0 as f32;
                 let cy = (panel.y as f32 + y * panel.scale) * client.1 as f32 / output.1 as f32;
                 let at = panel.point(output, [cx / client.0 as f32, cy / client.1 as f32]);
                 assert!((at.x - x).abs() < 0.001 && (at.y - y).abs() < 0.001, "{at:?}");
             }
         }
-        assert_eq!(settings((3440, 1440)).unwrap().scale, 2.0);
-        assert!(settings((0, 720)).is_none());
+        assert_eq!(settings((3440, 1440)).unwrap().scale, 1.6);
     }
 
     #[test]
@@ -116,8 +170,9 @@ mod tests {
         let output = (1920, 1080);
         for percent in [75, 100, 125, 150, 200] {
             let fit = corner(output, compact, percent).unwrap();
-            assert_eq!((fit.x, fit.y), (21, 21));
-            assert!((fit.scale - 1.23 * percent as f32 / 100.0).abs() < 0.001);
+            assert_eq!((fit.x, fit.y), (17, 17));
+            let expected = (0.96 * percent as f32 / 100.0).max(11.0 / 13.5);
+            assert!((fit.scale - expected).abs() < 0.001);
         }
         assert!(corner((1280, 720), compact, 75).unwrap().scale * 13.5 >= 11.0);
         let full = Size::new(316.0, 660.0);

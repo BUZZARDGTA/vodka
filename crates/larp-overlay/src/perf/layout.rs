@@ -1,12 +1,31 @@
 use super::{Cpu, FrameGeneration, FrameWarp, Full, Lows, PerfView, Pipelines, Vram};
 use crate::text::{self, Face, TextStyle};
-use crate::{Rect, Size, count};
+use crate::{Pool, Rect, Size, count};
 
 pub(super) const PAD: f32 = 16.0;
 pub(super) const ROW: f32 = 19.0;
 pub(super) const LABEL: TextStyle = TextStyle::new(Face::Regular, 13.5);
 pub(super) const VALUE: TextStyle = TextStyle::new(Face::SemiBold, 13.5);
 pub(super) const TITLE: TextStyle = TextStyle::new(Face::Bold, 15.0);
+pub(super) const COLUMN_GAP: f32 = 18.0;
+pub(super) const POOL_LABEL_X: f32 = 15.0;
+pub(super) const POOL_GAP: f32 = 4.0;
+
+// Prefer two columns, but give long names such as "Ray Reconstruction"
+// their own row. Reserve three digits so changing usage won't move rows.
+pub(super) fn pool_rows(mut pools: &[Pool], width: f32) -> impl Iterator<Item = &[Pool]> {
+    let column = (width - COLUMN_GAP) / 2.0;
+    let available = column - POOL_LABEL_X - POOL_GAP - text::measure("100.0", VALUE);
+    std::iter::from_fn(move || {
+        if pools.is_empty() {
+            return None;
+        }
+        let pair = pools.len() >= 2 && pools[..2].iter().all(|p| text::measure(&p.name, LABEL) <= available);
+        let (row, rest) = pools.split_at(if pair { 2 } else { 1 });
+        pools = rest;
+        Some(row)
+    })
+}
 
 pub(super) struct Layout<'a> {
     pub size: Size,
@@ -111,7 +130,7 @@ impl<'a> Layout<'a> {
             self.line(3.0, "Copied per frame", format!("{mb:.1} MB"), false);
         }
         if let Some(vram) = &full.vram {
-            let rows = vram.pools.len().div_ceil(2) as f32;
+            let rows = pool_rows(&vram.pools, self.size.width - 2.0 * PAD).count() as f32;
             let legend = if rows > 0.0 { 8.0 + rows * (ROW + 1.0) - 1.0 } else { 0.0 };
             self.push(12.0, ROW + 6.0 + 8.0 + legend, Block::Memory(vram));
             if vram.budget > 0 && vram.target.is_some_and(|target| target > 0 && target != vram.budget) {
@@ -189,4 +208,25 @@ pub(super) fn gb(bytes: u64) -> f64 {
 
 fn percent(value: f32) -> String {
     format!("{:.0}%", value.clamp(0.0, 100.0))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn memory_legend_keeps_long_names_and_bar_order() {
+        let pools = ["Streamed", "Textures", "Ray Reconstruction", "Frame generation", "Ray tracing", "Other"]
+            .map(|name| Pool { name: name.into(), bytes: 1 << 30 });
+        let width = 316.0 - 2.0 * PAD;
+        let rows: Vec<_> = pool_rows(&pools, width).collect();
+        assert_eq!(rows, [&pools[..2], &pools[2..3], &pools[3..4], &pools[4..]]);
+        for row in rows {
+            let column = if row.len() == 1 { width } else { (width - COLUMN_GAP) / 2.0 };
+            for pool in row {
+                let used = POOL_LABEL_X + text::measure(&pool.name, LABEL) + POOL_GAP + text::measure("100.0", VALUE);
+                assert!(used <= column);
+            }
+        }
+    }
 }

@@ -700,6 +700,44 @@ fn mouse_uses_the_displayed_rows_and_drags_outside_until_release_or_focus_loss()
 }
 
 #[test]
+fn settings_mouse_clicks_the_displayed_switch_and_scrolls_both_ways() {
+    if !isolated(&[]) { return }
+    let mut s = menu_with_options();
+    s.path = std::env::temp_dir().join(format!("larp-menu-click-{}.ini", std::process::id()));
+    std::fs::write(&s.path, "").unwrap();
+    let switch = Item::Option("first_person");
+    select(&mut s, Tab::Display, switch);
+    let view = s.menu.shown.as_ref().unwrap();
+    let row = view.selected;
+    let y = (0..larp_overlay::settings::SIZE.height as i32).step_by(4)
+        .find(|&y| view.target(Point::new(80.0, y as f32)) == Some(Target::Row(row))).unwrap();
+    let at = (0..larp_overlay::settings::SIZE.width as i32).step_by(8)
+        .map(|x| Point::new(x as f32, y as f32 + 18.0))
+        .find(|&p| view.target(p) == Some(Target::Switch(row))).unwrap();
+    let now = Instant::now();
+    let hover = Pointer { moved: true, ..Pointer::default() };
+    assert!(mouse::handle(&mut s, hover, at, now));
+    assert_eq!(s.menu.hover, Some(Target::Switch(row)));
+    let click = Pointer { pressed: true, released: true, ..Pointer::default() };
+    assert!(mouse::handle(&mut s, click, at, now));
+    change::flush(&mut s);
+    assert!(std::fs::read_to_string(&s.path).unwrap().contains("first_person = on"));
+    let mut view = view::build(&mut s);
+    view.scroll = 0.0;
+    let step = view.scroll_most().min(100.0);
+    assert!(step > 0.0);
+    s.menu.shown = Some(view);
+    let scroll = |wheel| Pointer { wheel, ..Pointer::default() };
+    assert!(mouse::handle(&mut s, scroll(1), at, now));
+    assert_eq!(s.menu.positions[s.menu.page].scroll, step);
+    assert_eq!(s.menu.hover, None);
+    s.menu.shown.as_mut().unwrap().scroll = step;
+    assert!(mouse::handle(&mut s, scroll(-1), at, now));
+    assert_eq!(s.menu.positions[s.menu.page].scroll, 0.0);
+    std::fs::remove_file(s.path).unwrap();
+}
+
+#[test]
 fn a_setting_that_only_appeared_is_not_edited_when_the_change_before_it_is_not_saved() {
     if !isolated(&[]) { return }
     use crate::settings::first_person_fov;
