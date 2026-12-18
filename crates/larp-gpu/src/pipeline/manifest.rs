@@ -447,6 +447,9 @@ pub(crate) fn load() {
             ms,
             "pipeline warm manifest: loaded, pipelines with a blob on disk are passed over undescribed"
         );
+        if mode == Mode::On {
+            super::make::warm_manifest_loaded();
+        }
     } else {
         tracing::info!(file = found, ?mode, ms, "pipeline warm manifest: no entries");
     }
@@ -1192,6 +1195,18 @@ mod tests {
         for name in ["LARP_VIEW_AGE", "LARP_RTAS_COPY_BARRIER"] {
             assert!(RUNTIME_ONLY.contains(&name));
             assert!(!affects_blobs(OsStr::new(name)));
+        }
+    }
+
+    #[test]
+    fn worker_counts_preserve_the_warm_manifest() {
+        // A warm start adds workers unless one of the first three asks for a
+        // count. Asking must not itself make the next start a cold one.
+        for name in [
+            "LARP_PIPELINE_WORKERS", "LARP_PRELOAD_THREADS", "LARP_PRELOAD_CPU",
+            "LARP_IN_WORLD_PIPELINE_WORKERS", "LARP_PIPELINE_RECOVERY",
+        ] {
+            assert!(!affects_blobs(OsStr::new(name)), "{name}");
         }
     }
 
