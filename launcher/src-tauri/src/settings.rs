@@ -231,6 +231,10 @@ fn comment_only(line: &str) -> Option<String> {
     Some(format!("{leading}{}", &value[i..]))
 }
 
+pub(crate) fn valid_choice(def: &title::Setting, value: &str) -> bool {
+    value == DEFAULT || def.choices.iter().any(|choice| choice.text == value)
+}
+
 fn rewrite(text: &str, changes: &Values) -> Result<String> {
     let defs: HashMap<_, _> = launcher_settings().map(|def| (def.key, def)).collect();
     for (key, value) in changes {
@@ -238,11 +242,7 @@ fn rewrite(text: &str, changes: &Values) -> Result<String> {
             .get(key.as_str())
             .with_context(|| format!("Unknown setting {key}"))?;
         ensure!(!def.at_launch(), "{key} is a launch setting");
-        ensure!(
-            value == DEFAULT || def.choices.iter().any(|choice| choice.text == value),
-            "Invalid value for {}",
-            def.label
-        );
+        ensure!(valid_choice(def, value), "Invalid value for {}", def.label);
     }
 
     let source = text.trim_start_matches('\u{feff}');

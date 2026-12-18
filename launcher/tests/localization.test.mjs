@@ -1256,6 +1256,22 @@ test('profile labels, dialogs and errors use all 13 catalogs and keep stable opt
     assert.match(settings, /data-action="profile-delete"[^>]* disabled>/)
     assert.match(settings, /data-action="profile-rename"[^>]* disabled>/)
     assert.equal(state.profileError('invalid-profile'), t('Choose a valid profile JSON file up to 256 KiB.'))
+    for (const message of [
+      'Choose a folder outside the VODKA source tree',
+      'Stop the current VODKA operation before installing runtimes',
+      'The VODKA executable needs a parent directory',
+    ]) {
+      if (code !== 'en') assert.notEqual(t(message), message, code)
+      assert.match(t(message), /VODKA/)
+    }
+    const error = state.profileError('profile-field:' + JSON.stringify([
+      'invalid', 'settings.crowd_density', '"55%"', '"50%", "65%"',
+    ]))
+    for (const token of ['settings.crowd_density', '"55%"', '"50%", "65%"']) {
+      assert.ok(error.includes(token), code + ' ' + error)
+    }
+    assert.doesNotMatch(error, /\{\d+\}|256 KiB/)
+    assert.equal(state.profileError('profile-field:bad'), state.profileError('invalid-profile'))
   }
   await setLanguage('en', null)
 })

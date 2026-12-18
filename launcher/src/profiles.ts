@@ -71,6 +71,25 @@ function showProfileEditor(kind: 'create' | 'rename'): void {
 type ProfileAction = { kind: 'create' | 'import' | 'rename' | 'select'; name: string } | { kind: 'delete' }
 
 function profileError(error: unknown): string {
+  if (typeof error === 'string' && error.startsWith('profile-field:')) {
+    try {
+      const detail = JSON.parse(error.slice('profile-field:'.length))
+      if (Array.isArray(detail) && detail.length === 4 && detail.every(part => typeof part === 'string')) {
+        const [kind, field, value, expected] = detail
+        switch (kind) {
+          case 'invalid': return t('Invalid value {0} for {1}. Expected {2}.', value, field, expected)
+          case 'string': return t('Invalid value {0} for {1}. Use a JSON string.', value, field)
+          case 'object': return t('Invalid value {0} for {1}. Use a JSON object.', value, field)
+          case 'unknown': return t('Remove the unknown field {0} with value {1}.', field, value)
+          case 'duplicate': return t('Duplicate field {0} with value {1}. Keep only one entry.', field, value)
+          case 'missing': return t('Add the missing field {0}.', field)
+        }
+      }
+    } catch {
+      // A malformed native error must not interrupt selector recovery.
+    }
+    return t('Choose a valid profile JSON file up to 256 KiB.')
+  }
   switch (error) {
     case 'profile-name': return t('Use a profile name of 1 to 40 characters.')
     case 'profile-duplicate': return t('A profile with that name already exists.')
