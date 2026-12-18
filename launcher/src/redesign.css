@@ -25,17 +25,7 @@
   position: relative;
   isolation: isolate;
   overflow: hidden;
-  background:
-    radial-gradient(600px 320px at 11% -10%, var(--accent-soft), transparent 70%),
-    linear-gradient(
-      102deg,
-      transparent 68%,
-      color-mix(in srgb, var(--accent) 4%, transparent) 68% 79%,
-      transparent 79% 82%,
-      var(--line) 82% 82.1%,
-      transparent 82.1%
-    ),
-    linear-gradient(var(--bg-elevated), var(--bg) 70%);
+  background: linear-gradient(180deg, var(--bg-elevated), var(--bg) 55%);
 }
 .app-frame .titlebar {
   position: absolute;
@@ -104,10 +94,9 @@
   border-radius: 3px;
   background: var(--slab);
   box-shadow:
-    inset 0 1px 0 rgba(255, 236, 212, 0.65),
-    inset 0 -1px 0 rgba(120, 50, 0, 0.5),
-    0 8px 26px -6px color-mix(in srgb, var(--accent) 32%, transparent),
-    0 0 46px color-mix(in srgb, var(--accent) 11%, transparent);
+    inset 0 1px 0 rgba(255, 236, 212, 0.45),
+    inset 0 -1px 0 rgba(120, 50, 0, 0.4),
+    0 4px 14px -4px color-mix(in srgb, var(--accent) 16%, transparent);
   transition:
     transform 0.34s var(--ease),
     width 0.34s var(--ease);
@@ -126,7 +115,7 @@
   width: 3px;
   border-radius: 1px;
   background: var(--ac);
-  opacity: 0.5;
+  opacity: 0.35;
 }
 .nv {
   position: relative;
@@ -243,9 +232,9 @@
   height: 1px;
   background: linear-gradient(
     90deg,
-    color-mix(in srgb, var(--accent) 15%, transparent),
-    color-mix(in srgb, var(--accent) 32%, transparent) 14%,
-    color-mix(in srgb, var(--accent) 14%, transparent) 52%,
+    color-mix(in srgb, var(--accent) 8%, transparent),
+    color-mix(in srgb, var(--accent) 14%, transparent) 14%,
+    color-mix(in srgb, var(--accent) 6%, transparent) 52%,
     rgba(255, 255, 255, 0.04)
   );
 }
@@ -281,7 +270,7 @@
   transform: translateX(var(--x, 0));
   border-radius: 2px 2px 0 0;
   background: linear-gradient(90deg, var(--ac), var(--ac2));
-  box-shadow: 0 0 12px color-mix(in srgb, var(--accent) 43%, transparent);
+  box-shadow: 0 0 6px color-mix(in srgb, var(--accent) 18%, transparent);
   transition:
     transform 0.3s var(--ease),
     width 0.3s var(--ease);
@@ -290,13 +279,13 @@
 .ul::before {
   content: '';
   position: absolute;
-  left: -14px;
-  right: -14px;
+  left: -10px;
+  right: -10px;
   bottom: 0;
-  height: 30px;
+  height: 14px;
   background: radial-gradient(
     ellipse at 50% 100%,
-    color-mix(in srgb, var(--accent) 30%, transparent),
+    color-mix(in srgb, var(--accent) 10%, transparent),
     transparent 70%
   );
 }
@@ -555,8 +544,8 @@
 #settings-content .setting-row.focused {
   background: linear-gradient(
     90deg,
-    color-mix(in srgb, var(--accent) 25%, transparent),
-    var(--accent-soft) 40%,
+    color-mix(in srgb, var(--accent) 16%, transparent),
+    color-mix(in srgb, var(--accent) 6%, transparent) 42%,
     var(--line)
   );
   box-shadow: var(--edge);
@@ -589,7 +578,7 @@
   width: 6px;
   height: 6px;
   background: var(--accent);
-  box-shadow: 0 0 7px var(--accent);
+  box-shadow: 0 0 4px color-mix(in srgb, var(--accent) 45%, transparent);
 }
 .row-tag {
   font: 600 11.5px var(--font-sans);
@@ -750,7 +739,6 @@
 .pips i.on,
 .meter i.on {
   background: var(--accent-hi);
-  box-shadow: 0 0 7px var(--accent-soft);
 }
 .inspector {
   min-height: 0;
@@ -939,7 +927,7 @@
 }
 #rail-status-dot.live {
   background: var(--ok);
-  box-shadow: 0 0 8px var(--ok);
+  box-shadow: 0 0 4px color-mix(in srgb, var(--ok) 50%, transparent);
 }
 .top .rail-links {
   flex-shrink: 0;
@@ -1011,7 +999,7 @@
   height: 60px;
   min-height: 60px;
   padding-inline: var(--inset);
-  background: radial-gradient(ellipse 380px 90px at 88% 100%, var(--accent-soft), transparent), var(--bg);
+  background: var(--bg);
   gap: 10px;
 }
 .actionbar .foot-status {
