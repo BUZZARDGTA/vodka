@@ -1612,6 +1612,9 @@ struct CardClock {
     /// queue's wait for the other names.
     host: [ID3D12Fence; 2],
     state: Mutex<ClockState>,
+    /// Sends went by unseen while the clock was off ([`card_clock_enabled`]):
+    /// [`clock_state`] is told at the next one it sees.
+    suspended: std::sync::atomic::AtomicBool,
     /// Per queue: a signal was sent.
     sent: [std::sync::Condvar; 2],
     /// Per queue: a wait for the other queue was put on it.
@@ -1682,6 +1685,12 @@ impl ClockState {
         }
     }
 
+    /// The clock is on again after sends it did not see. Whether the card
+    /// stood still meanwhile is not known, so none of that time counts.
+    fn resumed(&mut self) {
+        self.none = None;
+    }
+
     /// A wait for the other queue's `value` was put on `queue`. Whether it
     /// was noted for the queue's [`card_clock_held`].
     fn waits_for(&mut self, queue: usize, value: u64) -> bool {
@@ -1705,6 +1714,47 @@ impl ClockState {
             self.none = Some((now, worked()));
         }
     }
+}
+
+/// The clock's state for what is put on a queue. The first after the clock
+/// was off ends the suspension under the lock, before anything is counted.
+fn clock_state<'a>(
+    state: &'a Mutex<ClockState>,
+    suspended: &std::sync::atomic::AtomicBool,
+) -> std::sync::MutexGuard<'a, ClockState> {
+    let mut state = state.lock().unwrap_or_else(|e| e.into_inner());
+    if suspended.swap(false, Ordering::Relaxed) {
+        state.resumed();
+    }
+    state
+}
+
+#[test]
+fn card_clock_counts_no_idle_time_from_while_it_was_off() {
+    let suspended = std::sync::atomic::AtomicBool::new(false);
+    let clock = Mutex::new(ClockState::new());
+    let idle = |value| {
+        let mut state = clock_state(&clock, &suspended);
+        state.sent_at(0, ClockMark::Host(value));
+        state.landed(0, &ClockMark::Host(value), true);
+        assert!(state.none.is_some());
+    };
+    // On all the time: the idle stretch is there for the next send.
+    idle(1);
+    assert!(clock_state(&clock, &suspended).none.is_some());
+    // Off with both queues idle, then on again.
+    suspended.store(true, Ordering::Relaxed);
+    assert!(clock_state(&clock, &suspended).none.is_none());
+    assert!(!suspended.load(Ordering::Relaxed));
+    // Off with work on its way, which the clock's thread sees land.
+    clock_state(&clock, &suspended).sent_at(0, ClockMark::Host(2));
+    suspended.store(true, Ordering::Relaxed);
+    clock.lock().unwrap().landed(0, &ClockMark::Host(2), true);
+    assert!(clock.lock().unwrap().none.is_some());
+    assert!(clock_state(&clock, &suspended).none.is_none());
+    // From there it counts as before.
+    idle(3);
+    assert!(clock_state(&clock, &suspended).none.is_some());
 }
 
 #[test]
@@ -10283,11 +10333,15 @@ impl Host {
         static CLOCK: OnceLock<CardClock> = OnceLock::new();
         static WATCH: std::sync::Once = std::sync::Once::new();
         if !card_clock_enabled() {
+            if let Some(clock) = CLOCK.get() {
+                clock.suspended.store(true, Ordering::Relaxed);
+            }
             return None;
         }
         let clock = CLOCK.get_or_init(|| CardClock {
             host: self.fences.clone(),
             state: Mutex::new(ClockState::new()),
+            suspended: std::sync::atomic::AtomicBool::new(false),
             sent: [std::sync::Condvar::new(), std::sync::Condvar::new()],
             waits: [std::sync::Condvar::new(), std::sync::Condvar::new()],
         });
@@ -11490,7 +11544,7 @@ impl Host {
             return;
         };
         let _host = crate::submitzones::within(crate::submitzones::Kind::Host);
-        let mut state = clock.state.lock().unwrap_or_else(|e| e.into_inner());
+        let mut state = clock_state(&clock.state, &clock.suspended);
         state.sent_at(queue, mark);
         drop(state);
         clock.sent[queue].notify_one();
@@ -12875,7 +12929,7 @@ impl Host {
         // For the card's clock: the queue stands at this wait once what
         // was sent to it so far has run, until the other reaches `value`.
         if let Some(clock) = self.card_clock() {
-            let noted = clock.state.lock().unwrap_or_else(|e| e.into_inner()).waits_for(queue, value);
+            let noted = clock_state(&clock.state, &clock.suspended).waits_for(queue, value);
             if noted {
                 clock.waits[queue].notify_one();
             }
