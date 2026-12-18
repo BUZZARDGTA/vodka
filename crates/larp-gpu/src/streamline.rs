@@ -423,6 +423,15 @@ pub(crate) fn mfg_unlocker_resident() -> bool {
     MFG_UNLOCKER_LOADED.load(Relaxed)
 }
 
+/// The DLSS INT8 proxy DLL was loaded with its frame-generation hook enabled.
+static DLSS_INT8_FG_LOADED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Whether a non-native DLSS-G unlocker (MFG Unlocker or DLSS INT8 FG proxy)
+/// is resident in this process. Native RTX 40/50 DLSS-G returns false.
+pub(crate) fn dlss_fg_unlocker_active() -> bool {
+    mfg_unlocker_resident() || DLSS_INT8_FG_LOADED.load(Relaxed)
+}
+
 fn unlocker_multiplier(resident: bool, most: Option<&str>) -> bool {
     resident && most.map(str::trim) != Some("1")
 }
@@ -526,7 +535,11 @@ pub(crate) fn load_dlss_int8() {
             let error = std::io::Error::last_os_error();
             tracing::warn!(path = %dll.display(), %error, "DLSS INT8: could not load the DLL");
         } else {
-            tracing::info!(path = %dll.display(), sr_mode, rr_mode, frame_generation = dlss_int8_fg(), "DLSS INT8: DLL loaded");
+            let fg = dlss_int8_fg();
+            if fg {
+                DLSS_INT8_FG_LOADED.store(true, Relaxed);
+            }
+            tracing::info!(path = %dll.display(), sr_mode, rr_mode, frame_generation = fg, "DLSS INT8: DLL loaded");
         }
     });
 }

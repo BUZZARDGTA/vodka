@@ -265,18 +265,15 @@ fn limit_now(wanted: u8) -> u32 {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum SlSleep {
-    /// Skip `slReflexSleep` while Streamline DLSS-G owns presentation
-    /// (including paused menu/loading frames) unless an explicit Reflex frame
-    /// limit (`LARP_SL_REFLEX_LIMIT`) is active, keeping `slReflexSetOptions`
-    /// and every Reflex frame marker. When DLSS-G is off (Reflex alone or FSR
-    /// FG), sleep runs normally.
+    /// Call `slReflexSleep` normally on native RTX 40/50 DLSS-G (and whenever
+    /// DLSS-G is off or `LARP_SL_REFLEX_LIMIT` is active), and skip
+    /// `slReflexSleep` only while a non-native DLSS-G unlocker (MFG Unlocker or
+    /// DLSS INT8 FG proxy) owns presentation. Keeps `slReflexSetOptions` and
+    /// every Reflex frame marker in all cases.
     ///
-    /// VODKA's title runs a three-stage pipeline (update -> render -> submit)
-    /// while DLSS-G adds GPU-side pacing delay. Sleeping on the update thread
-    /// against that delayed completion stalls 18-22 ms/frame and induces
-    /// sawtooth pacing below cap and GPU-bound (focused VIrage A/B: 30 FPS +
-    /// RR 58.3 -> 60.0 fps, p99 22.8 -> 17.9 ms, dp95 6.5 -> 0.4 ms; 60 FPS +
-    /// RR 62.3 -> 66.8 fps, p99 22.6 -> 17.5 ms, dp95 14.8 -> 0.3 ms).
+    /// The RTX 4090 native 2x ABBA test measured 17-20 stutters per lap
+    /// without sleep and 3.5-4 with sleep. In the RTX 3070 unlocker VIrage
+    /// A/B, skipping sleep improved frame pacing.
     Auto,
     Always,
     Off,
@@ -294,9 +291,14 @@ fn parse_sl_sleep(value: &str) -> SlSleep {
     }
 }
 
-const fn should_sl_sleep(policy: SlSleep, dlss_fg_running: bool, limit_active: bool) -> bool {
+const fn should_sl_sleep(
+    policy: SlSleep,
+    dlss_fg_running: bool,
+    dlss_fg_unlocker: bool,
+    limit_active: bool,
+) -> bool {
     match policy {
-        SlSleep::Auto => !dlss_fg_running || limit_active,
+        SlSleep::Auto => !(dlss_fg_running && dlss_fg_unlocker) || limit_active,
         SlSleep::Always => true,
         SlSleep::Off => false,
     }
@@ -309,7 +311,7 @@ fn sl_sleep_policy() -> SlSleep {
         match policy {
             SlSleep::Auto => {}
             SlSleep::Always => {
-                tracing::info!("LARP_SL_REFLEX_SLEEP=1 forces slReflexSleep even while DLSS Frame Generation is active");
+                tracing::info!("LARP_SL_REFLEX_SLEEP=1 forces slReflexSleep even while an unlocked DLSS Frame Generation stack is active");
             }
             SlSleep::Off => {
                 tracing::info!("LARP_SL_REFLEX_SLEEP=0 disables slReflexSleep through Streamline, keeping frame markers");
@@ -323,6 +325,7 @@ fn sl_sleep_now() -> bool {
     should_sl_sleep(
         sl_sleep_policy(),
         matches!(crate::dlssfg::running(), Some(crate::dlssfg::Generator::Dlss)),
+        crate::streamline::dlss_fg_unlocker_active(),
         GIVEN_LIMIT.load(Relaxed) != 0,
     )
 }
@@ -376,10 +379,14 @@ fn give(wanted: u8, limit: u32) {
         if !given {
             tracing::warn!(limit_us = limit, "Reflex: Streamline refused the mode; no sleep and no markers");
         } else if on {
+            let unlocker = crate::streamline::dlss_fg_unlocker_active();
+            let sleep = sl_sleep_policy();
             tracing::info!(
                 mode = ?[Mode::Off, Mode::On, Mode::Boost][usize::from(wanted.min(2))],
                 limit_us = limit,
-                sleep = ?sl_sleep_policy(),
+                ?sleep,
+                unlocker,
+                sleep_with_dlss_fg = should_sl_sleep(sleep, true, unlocker, limit != 0),
                 markers_opt = crate::streamline::markers_to_optimize(),
                 "Reflex: through Streamline"
             );
@@ -908,14 +915,19 @@ mod tests {
     }
 
     #[test]
-    fn should_sl_sleep_skips_only_while_dlss_fg_runs_in_auto_mode() {
-        assert!(should_sl_sleep(SlSleep::Auto, false, false));
-        assert!(!should_sl_sleep(SlSleep::Auto, true, false));
-        assert!(should_sl_sleep(SlSleep::Auto, true, true));
-        assert!(should_sl_sleep(SlSleep::Always, false, false));
-        assert!(should_sl_sleep(SlSleep::Always, true, false));
-        assert!(!should_sl_sleep(SlSleep::Off, false, false));
-        assert!(!should_sl_sleep(SlSleep::Off, true, true));
+    fn should_sl_sleep_skips_only_while_unlocked_dlss_fg_runs_in_auto_mode() {
+        // Native DLSS-G (unlocker = false): sleep runs in Auto mode.
+        assert!(should_sl_sleep(SlSleep::Auto, false, false, false));
+        assert!(should_sl_sleep(SlSleep::Auto, true, false, false));
+        // Unlocker active + DLSS-G running: sleep skipped unless limit is active.
+        assert!(should_sl_sleep(SlSleep::Auto, false, true, false));
+        assert!(!should_sl_sleep(SlSleep::Auto, true, true, false));
+        assert!(should_sl_sleep(SlSleep::Auto, true, true, true));
+        // Explicit overrides.
+        assert!(should_sl_sleep(SlSleep::Always, false, false, false));
+        assert!(should_sl_sleep(SlSleep::Always, true, true, false));
+        assert!(!should_sl_sleep(SlSleep::Off, false, false, false));
+        assert!(!should_sl_sleep(SlSleep::Off, true, false, true));
     }
 
     #[test]
