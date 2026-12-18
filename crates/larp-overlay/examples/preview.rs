@@ -61,13 +61,34 @@ fn main() -> Result<(), Box<dyn Error>> {
     let mut perf = PerfView {
         version: "0.7.8".into(),
         fps: Some(62.0),
-        frames_ms: frames(),
+        frames_ms: frames(480, &[
+            (68, &[41.7]), (222, &[32.4, 35.1, 38.5, 39.2, 38.0, 35.2, 32.0]), (368, &[36.6]),
+        ]),
         frame_ms: Some(16.1),
         render: Some(([1280, 720], [1920, 1080])),
-        lows: Some(Lows { one_percent_ms: 19.6, tenth_percent_ms: 26.3, longest_ms: 41.7 }),
+        lows: Some(Lows { one_percent_ms: 38.8, tenth_percent_ms: 41.7, longest_ms: 41.7 }),
         ..Default::default()
     };
     let mut full = full();
+    let cluster = PerfView {
+        frames_ms: frames(480, &[
+            (0, &[37.2]), (138, &[33.2, 35.1, 38.0, 41.7, 41.7, 39.5, 36.5, 36.5, 34.2, 32.0]),
+            (165, &[38.3]), (322, &[40.0]), (479, &[35.6]),
+        ]),
+        full: Some(Box::new(full.clone())),
+        ..perf.clone()
+    };
+    save("f9-cluster", cluster.draw(&theme, scale))?;
+    for (count, one_percent_ms) in [(480, 30.0), (960, 18.2)] {
+        let dense = PerfView {
+            fps: Some(count as f32 / 8.0), frame_ms: Some(8000.0 / count as f32),
+            frames_ms: frames(count, &[(count / 24, &[41.7]), (count / 2, &[34.5]), (count * 9 / 10, &[37.2])]),
+            lows: Some(Lows { one_percent_ms, tenth_percent_ms: 41.7, longest_ms: 41.7 }),
+            full: Some(Box::new(full.clone())),
+            ..perf.clone()
+        };
+        save(&format!("f9-dense-{count}"), dense.draw(&theme, scale))?;
+    }
     for (suffix, ratio) in [("", 1.0), ("-2x", 2.0), ("-4x", 4.0)] {
         perf.frame_generation = (ratio > 1.0).then(|| FrameGeneration {
             backend: "DLSS".into(), ratio, fps: 62.0 * ratio,
@@ -81,7 +102,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     }
     perf.full = None;
     let fast = PerfView {
-        fps: Some(312.0), frame_ms: Some(3.2), frames_ms: vec![3.2; 120], lows: None, render: None,
+        fps: Some(312.0), frame_ms: Some(3.2), frames_ms: vec![3.2; 2048], lows: None, render: None,
         frame_generation: Some(FrameGeneration { backend: String::new(), ratio: 4.0, fps: 1248.0 }),
         version: perf.version.clone(), ..Default::default()
     };
@@ -134,12 +155,23 @@ fn vram() -> Vram {
     Vram { used: pools.iter().map(|p| p.bytes).sum(), target: Some(mb(7373)), budget: mb(8192), pools }
 }
 
-// Fixed samples keep the frame time graph comparable between renders.
-fn frames() -> Vec<f32> {
-    (0..120).map(|i| {
+// Eight repeatable seconds of frame pacing, including the time spent in hitches.
+fn frames(count: usize, spikes: &[(usize, &[f32])]) -> Vec<f32> {
+    let mut frames: Vec<_> = (0..count).map(|i| {
         let t = i as f32;
-        if i == 94 { 41.7 } else { 16.1 + 0.8 * (t / 9.0).sin() + 1.1 * (t * 2.6).sin() }
-    }).collect()
+        8000.0 / count as f32 + 0.8 * (t / 9.0).sin() + 1.1 * (t * 2.6).sin()
+    }).collect();
+    for &(start, values) in spikes {
+        frames[start..start + values.len()].copy_from_slice(values);
+    }
+    let normal = frames.iter().filter(|&&ms| ms < 30.0).count();
+    let correction = (8000.0 - frames.iter().sum::<f32>()) / normal as f32;
+    for ms in &mut frames {
+        if *ms < 30.0 {
+            *ms += correction;
+        }
+    }
+    frames
 }
 
 fn full() -> Full {

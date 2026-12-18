@@ -427,13 +427,14 @@ mod sampler {
     use crate::overlay::{self, advisor};
     use super::{COPIED, Ordering, PRESENTS, Size, TOGGLES, toggles};
 
-    const GRAPH: usize = 120;
+    const GRAPH_OVER_MS: f64 = 8_000.0;
+    const GRAPH_MAX: usize = 2048;
     /// How often the panel is made anew.
     const REFRESH: Duration = Duration::from_millis(250);
     /// The frames the rate and the time are of: the last second's.
     const RATE_OVER_MS: f32 = 1000.0;
     /// The frames the lows and the longest frame are of: the last minute's.
-    const LOWS_OVER_MS: f32 = 60_000.0;
+    const LOWS_OVER_MS: f64 = 60_000.0;
     /// The samples of the presents' count the presented rate is over (the
     /// last second's, at [`REFRESH`]).
     const PRESENT_SAMPLES: usize = 5;
@@ -443,12 +444,13 @@ mod sampler {
         /// The [`TOGGLES`] it was started at: shown again, it starts anew.
         toggles: u32,
         last: Instant,
-        /// The last frames' times, milliseconds, oldest first.
+        /// The last eight seconds of frame times, capped for uncapped menus.
         times: VecDeque<f32>,
+        times_ms: f64,
         /// The times of the last [`LOWS_OVER_MS`] of frames, oldest first,
         /// and their sum.
         minute: VecDeque<f32>,
-        minute_ms: f32,
+        minute_ms: f64,
         refreshed: Option<Instant>,
         /// The presents' count at the last refreshes, oldest first.
         presents: VecDeque<(Instant, u64)>,
@@ -459,11 +461,28 @@ mod sampler {
             Self {
                 toggles,
                 last: now,
-                times: VecDeque::with_capacity(GRAPH + 1),
+                times: VecDeque::with_capacity(GRAPH_MAX + 1),
+                times_ms: 0.0,
                 minute: VecDeque::new(),
                 minute_ms: 0.0,
                 refreshed: None,
                 presents: VecDeque::with_capacity(PRESENT_SAMPLES + 1),
+            }
+        }
+
+        fn record(&mut self, ms: f32) {
+            self.times.push_back(ms);
+            self.times_ms += f64::from(ms);
+            // Keep the frame straddling the start of each window.
+            while self.times.len() > GRAPH_MAX
+                || (self.times.len() > 1 && self.times_ms - f64::from(self.times[0]) >= GRAPH_OVER_MS)
+            {
+                self.times_ms -= f64::from(self.times.pop_front().unwrap_or(0.0));
+            }
+            self.minute.push_back(ms);
+            self.minute_ms += f64::from(ms);
+            while self.minute.len() > 1 && self.minute_ms - f64::from(self.minute[0]) >= LOWS_OVER_MS {
+                self.minute_ms -= f64::from(self.minute.pop_front().unwrap_or(0.0));
             }
         }
 
@@ -477,6 +496,7 @@ mod sampler {
         fn copy_from(&mut self, from: &Self) {
             self.toggles = from.toggles;
             self.last = from.last;
+            self.times_ms = from.times_ms;
             self.minute_ms = from.minute_ms;
             self.refreshed = from.refreshed;
             self.times.clone_from(&from.times);
@@ -567,15 +587,7 @@ mod sampler {
         let s = held.as_mut().expect("made above");
         if s.refreshed.is_some() {
             let ms = now.duration_since(s.last).as_secs_f32() * 1000.0;
-            s.times.push_back(ms);
-            if s.times.len() > GRAPH {
-                s.times.pop_front();
-            }
-            s.minute.push_back(ms);
-            s.minute_ms += ms;
-            while s.minute.len() > 1 && s.minute_ms - s.minute[0] >= LOWS_OVER_MS {
-                s.minute_ms -= s.minute.pop_front().unwrap_or(0.0);
-            }
+            s.record(ms);
         }
         s.last = now;
         if s.refreshed.is_some_and(|at| now.duration_since(at) < REFRESH) {
@@ -650,7 +662,7 @@ mod sampler {
     }
 
     impl Sampler {
-        /// At high frame rates the graph covers less than one second.
+        /// The headline's one-second rate is independent of the graph cap.
         fn rate(&self) -> Option<(f64, f32)> {
             let (mut n, mut sum) = (0u32, 0.0f32);
             for &ms in self.minute.iter().rev() {
@@ -753,7 +765,56 @@ mod sampler {
         use larp_overlay::perf::Lows;
 
         #[test]
-        fn headline_uses_a_second_even_when_the_graph_holds_less() {
+        fn graph_retains_eight_seconds_across_rates_and_snapshots() {
+            for fps in [60usize, 120] {
+                let mut s = Sampler::new(Size::Simple as u32, Instant::now());
+                s.record(41.7);
+                for _ in 0..10 * fps {
+                    s.record(1000.0 / fps as f32);
+                }
+                assert!(s.times.len().abs_diff(8 * fps) <= 1);
+                assert!(s.times_ms >= GRAPH_OVER_MS && s.times_ms - f64::from(s.times[0]) < GRAPH_OVER_MS);
+                assert!(!s.times.contains(&41.7));
+                assert_eq!(s.minute.front(), Some(&41.7));
+                let mut snapshot = Sampler::new(0, s.last);
+                snapshot.copy_from(&s);
+                assert_eq!(snapshot.times_ms, s.times_ms);
+                assert_eq!(s.times, snapshot.view().frames_ms);
+            }
+        }
+
+        #[test]
+        fn graph_caps_fast_frames_and_keeps_a_single_long_stall() {
+            let mut s = Sampler::new(Size::Simple as u32, Instant::now());
+            s.record(9.0);
+            for _ in 0..GRAPH_MAX {
+                s.record(1.0);
+            }
+            assert_eq!(s.times.len(), GRAPH_MAX);
+            assert_eq!(s.times_ms, GRAPH_MAX as f64);
+            s.record(9_000.0);
+            assert_eq!(s.times, [9_000.0]);
+            assert_eq!(s.times_ms, 9_000.0);
+            assert_eq!(s.minute.len(), GRAPH_MAX + 2);
+        }
+
+        #[test]
+        fn windows_recover_after_an_overnight_suspend() {
+            let mut s = Sampler::new(Size::Simple as u32, Instant::now());
+            s.record(16.5);
+            s.record(12.0 * 60.0 * 60.0 * 1000.0);
+            // At 12 hours, adding 12.5 ms to an f32 total loses 0.5 ms per frame.
+            for _ in 0..4_800 {
+                s.record(12.5);
+            }
+            assert_eq!(s.times.len(), 640);
+            assert_eq!(s.times_ms, GRAPH_OVER_MS);
+            assert_eq!(s.minute.len(), 4_800);
+            assert_eq!(s.minute_ms, LOWS_OVER_MS);
+        }
+
+        #[test]
+        fn headline_uses_a_second_independently_of_the_graph() {
             let mut s = Sampler::new(Size::Simple as u32, Instant::now());
             let view = s.view();
             assert_eq!((view.fps, view.frame_ms, view.lows), (None, None, None));
