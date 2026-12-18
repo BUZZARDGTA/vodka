@@ -252,19 +252,15 @@ mod tests {
     use super::*;
 
     #[test]
-    fn split_opt_ins_are_explicit_and_independent() {
-        for v in ["1", " TrUe ", "on", "\tYES\n"] {
-            assert!(parse_split_opt_in(Some(v)));
+    fn split_and_fast_pop_defaults_have_independent_kill_switches() {
+        assert!(default_on(None));
+        for v in ["1", " TrUe ", "on", "\tYES\n", "", "unknown"] {
+            assert!(default_on(Some(v)));
         }
-        for v in ["", "  ", "0", "off", "false", "no", "2", "y", "enabled", "true!"] {
-            assert!(!parse_split_opt_in(Some(v)));
+        for v in ["0", " off ", "FaLsE", "\tNO\n"] {
+            assert!(!default_on(Some(v)));
         }
-        for lighting in [None, Some("1")] {
-            for p11 in [None, Some("yes")] {
-                assert_eq!([lighting, p11].map(parse_split_opt_in), [lighting.is_some(), p11.is_some()]);
-            }
-        }
-        assert!(lighting_split_enabled() && p11_split_enabled());
+        assert_eq!([None, Some("off"), Some("yes")].map(default_on), [true, false, true]);
     }
 
     #[test]
@@ -368,19 +364,19 @@ mod tests {
 
     #[test]
     fn dynamic_lpt_orders_heavy_descending_breaks_ties_fifo_and_never_hoists_unready() {
-        // (task_ptr, weight_us, fifo_idx)
+        // (task_ptr, weight_us)
         // task 100: tiny (400 us), task 101: unready dep (0 us),
         // task 102: 5000 us, task 103: 9000 us, task 104: 5000 us (tie with 102),
         // task 105: 7500 us, task 106: 1200 us (exact threshold), task 107: 1199 us (below threshold).
         let tasks = [
-            (100, 400, 0),
-            (101, 0, 1),
-            (102, 5_000, 2),
-            (103, 9_000, 3),
-            (104, 5_000, 4),
-            (105, 7_500, 5),
-            (106, 1_200, 6),
-            (107, 1_199, 7),
+            (100, 400),
+            (101, 0),
+            (102, 5_000),
+            (103, 9_000),
+            (104, 5_000),
+            (105, 7_500),
+            (106, 1_200),
+            (107, 1_199),
         ];
         let mut out = [0usize; 8];
 
@@ -405,6 +401,27 @@ mod tests {
         let hoisted = lpt_schedule_wave(&tasks, LptMode::Off, 6, &mut out);
         assert_eq!(hoisted, 0);
         assert_eq!(out, [100, 101, 102, 103, 104, 105, 106, 107]);
+    }
+
+    #[test]
+    fn bounded_selection_matches_stable_sort_across_all_wave_sizes() {
+        for count in 0..=128 {
+            let tasks: Vec<_> = (0..count)
+                .map(|j| (j + 1, [0, 1199, 1200, 1600, 0, 7000, 1200][(j * 3 + count) % 7]))
+                .collect();
+            for (mode, threshold) in [(LptMode::Dynamic, 1200), (LptMode::All, 1200), (LptMode::TopN(6), 1)] {
+                for limit in 0..=6 {
+                    let mut sorted: Vec<_> = tasks.iter().copied().filter(|t| t.1 >= threshold).collect();
+                    sorted.sort_by_key(|t| std::cmp::Reverse(t.1));
+                    sorted.truncate(limit);
+                    let mut expected: Vec<_> = sorted.iter().map(|t| t.0).collect();
+                    expected.extend(tasks.iter().filter(|t| !sorted.contains(t)).map(|t| t.0));
+                    let mut out = [0; 128];
+                    assert_eq!(lpt_schedule_wave(&tasks, mode, limit, &mut out[..count]), sorted.len());
+                    assert_eq!(out[..count], expected);
+                }
+            }
+        }
     }
 
     #[test]
@@ -2033,7 +2050,7 @@ fn fast_pop_enabled() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
     CREDIT_HOOKS_READY.load(Ordering::Relaxed)
         && *ENABLED.get_or_init(|| {
-            std::env::var("LARP_SUBRENDER_FAST_POP").as_deref() == Ok("1") && lpt_dynamic_pop_enabled()
+            default_on(std::env::var("LARP_SUBRENDER_FAST_POP").ok().as_deref()) && lpt_dynamic_pop_enabled()
         })
 }
 
@@ -2209,76 +2226,57 @@ fn segment_prefix_bound(cached: u64, wave: u64, head: usize) -> Option<u32> {
     (distance(head) < distance(end)).then_some((cached & 0xffff) as u32)
 }
 
-/// Orders a wave slice of `(task_ptr, weight_us, fifo_index)` into `out`
+/// Orders a wave slice of `(task_ptr, weight_us)` into `out`
 /// according to `mode` and hoist `limit`, returning the number of hoisted tasks
 /// placed ahead of the FIFO remainder.
 ///
 /// Unready/dependent phases must be passed with `weight_us == 0` so they are
 /// never hoisted ahead of their producers. Equal weights always break ties by
 /// original FIFO index.
-fn lpt_schedule_wave(tasks: &[(usize, u32, u8)], mode: LptMode, limit: usize, out: &mut [usize]) -> usize {
+fn lpt_schedule_wave(tasks: &[(usize, u32)], mode: LptMode, limit: usize, out: &mut [usize]) -> usize {
     let count = tasks.len();
     debug_assert!(count <= 128 && out.len() >= count);
-    match mode {
+    // At most six credits in a wave. Keep just the winning FIFO indices
+    // in the output prefix while scanning, instead of sorting up to 128
+    // heavy tasks under the queue mutex. Insert after ties.
+    let threshold = match mode {
         LptMode::Off => {
-            for j in 0..count {
-                out[j] = tasks[j].0;
+            for (dst, task) in out.iter_mut().zip(tasks) {
+                *dst = task.0;
             }
-            0
+            return 0;
         }
-        LptMode::Dynamic | LptMode::All => {
-            let mut heavy: [(usize, u32, u8); 128] = [(0, 0, 0); 128];
-            let mut heavy_n = 0usize;
-            for j in 0..count {
-                if tasks[j].1 >= LPT_HEAVY_US {
-                    heavy[heavy_n] = tasks[j];
-                    heavy_n += 1;
-                }
-            }
-            heavy[..heavy_n].sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.2.cmp(&b.2)));
-            let take_n = heavy_n.min(limit);
-            let mut chosen = [false; 128];
-            let mut out_len = 0usize;
-            for j in 0..take_n {
-                chosen[heavy[j].2 as usize] = true;
-                out[out_len] = heavy[j].0;
-                out_len += 1;
-            }
-            for j in 0..count {
-                if !chosen[j] {
-                    out[out_len] = tasks[j].0;
-                    out_len += 1;
-                }
-            }
-            take_n
+        LptMode::TopN(_) => 1,
+        LptMode::Dynamic | LptMode::All => LPT_HEAVY_US,
+    };
+    let mut selected = 0;
+    for (j, &(_, weight)) in tasks.iter().enumerate() {
+        if weight < threshold {
+            continue;
         }
-        LptMode::TopN(_) => {
-            let mut chosen = [false; 128];
-            let mut out_len = 0usize;
-            for _ in 0..limit.min(count) {
-                let mut best_j: Option<usize> = None;
-                let mut best_w = 0u32;
-                for j in 0..count {
-                    if !chosen[j] && tasks[j].1 > best_w {
-                        best_w = tasks[j].1;
-                        best_j = Some(j);
-                    }
-                }
-                let Some(bj) = best_j else { break };
-                chosen[bj] = true;
-                out[out_len] = tasks[bj].0;
-                out_len += 1;
-            }
-            let initial = out_len;
-            for j in 0..count {
-                if !chosen[j] {
-                    out[out_len] = tasks[j].0;
-                    out_len += 1;
-                }
-            }
-            initial
+        let mut pos = selected;
+        while pos > 0 && weight > tasks[out[pos - 1]].1 {
+            pos -= 1;
+        }
+        if pos < limit {
+            selected = (selected + 1).min(limit);
+            out.copy_within(pos..selected - 1, pos + 1);
+            out[pos] = j;
         }
     }
+    let mut chosen = 0u128;
+    for index in &mut out[..selected] {
+        chosen |= 1u128 << *index;
+        *index = tasks[*index].0;
+    }
+    let mut next = selected;
+    for (j, task) in tasks.iter().enumerate() {
+        if chosen & (1u128 << j) == 0 {
+            out[next] = task.0;
+            next += 1;
+        }
+    }
+    selected
 }
 
 thread_local! {
@@ -2460,7 +2458,9 @@ fn lpt_flush_pending_wakes() {
     unsafe {
         let set_event: extern "system" fn(usize) -> usize = std::mem::transmute(base + 0x5930);
         for slot in &LPT_PENDING_EVENTS[..n.min(16)] {
-            let ev = slot.swap(0, Ordering::Relaxed);
+            // Only Render consumes this prefix. Resetting the length
+            // already retired it, and the next push overwrites the slot.
+            let ev = slot.load(Ordering::Relaxed);
             if ev != 0 {
                 set_event(ev);
             }
@@ -2505,7 +2505,11 @@ extern "system" fn lpt_lock_and_wake(mutex: usize) -> usize {
     if pending == 0 || base == 0 {
         return res;
     }
-    let previous_pops = LPT_WAVE_POPS.swap(0, Ordering::AcqRel);
+    // Both the reset and every pop run inside the same title queue
+    // mutex. The active-credit counter also has out-of-lock completions
+    // and still requires atomic read-modify-write.
+    let previous_pops = LPT_WAVE_POPS.load(Ordering::Relaxed);
+    LPT_WAVE_POPS.store(0, Ordering::Relaxed);
     let credit_tracking = CREDIT_HOOKS_READY.load(Ordering::Relaxed);
     let fast = fast_pop_enabled();
     let workers = wave_workers(pending, LPT_THREADS.load(Ordering::Relaxed));
@@ -2545,7 +2549,7 @@ extern "system" fn lpt_lock_and_wake(mutex: usize) -> usize {
                 let pinned = carried.min(bounded);
                 let read_idx = read_idx + pinned;
                 let count = bounded - pinned;
-                let mut tasks: [(usize, u32, u8); 128] = [(0, 0, 0); 128];
+                let mut tasks: [(usize, u32); 128] = [(0, 0); 128];
                 let use_ema = matches!(mode, LptMode::Dynamic | LptMode::All);
                 let (allow_dep, cap_hoist, dep_mode_name) = hoist_dep_cfg();
                 let limit = initial_hoist_limit(mode, cap_hoist, room);
@@ -2610,7 +2614,7 @@ extern "system" fn lpt_lock_and_wake(mutex: usize) -> usize {
                     } else {
                         0
                     };
-                    tasks[j] = (ptr, weight, j as u8);
+                    tasks[j] = (ptr, weight);
                 }
                 static DEP_LOG_N: AtomicU64 = AtomicU64::new(0);
                 if dep_total > 0 {
@@ -2628,7 +2632,7 @@ extern "system" fn lpt_lock_and_wake(mutex: usize) -> usize {
                 let initial = lpt_schedule_wave(&tasks[..count], mode, limit, &mut out[..count]);
 
                 if let Some(order) = order {
-                    let ready = tasks[..count].iter().filter(|t| t.1 != 0).map(|&(task, _, _)| {
+                    let ready = tasks[..count].iter().filter(|t| t.1 != 0).map(|&(task, _)| {
                         (task, (task as *const usize).read())
                     });
                     order.order_wave(&mut out[..count], ready);
@@ -2636,7 +2640,9 @@ extern "system" fn lpt_lock_and_wake(mutex: usize) -> usize {
                 grant_initial_credits(&ACTIVE_DYN_HOISTED, &INITIAL_HOISTS, initial as u32, credit_tracking);
 
                 for j in 0..count {
-                    ring.add((read_idx + 1 + j) % 128).write(out[j]);
+                    if tasks[j].0 != out[j] {
+                        ring.add((read_idx + 1 + j) % 128).write(out[j]);
+                    }
                 }
             }
         }
@@ -2676,6 +2682,11 @@ unsafe fn lpt_eval_phase(phase: usize, base: usize, use_ema: bool, weigh_blocked
         } else {
             0
         };
+        // Most phases already have a weight. Skip the second split-source
+        // lookup and three frame flag loads while holding the queue lock.
+        if ema != 0 {
+            return (ready, hoistable, ema);
+        }
         let fn_rva = fn_ptr.wrapping_sub(base);
         let w = lpt_resolve_weight(
             ema,
@@ -2720,7 +2731,8 @@ extern "system" fn lpt_worker_lock_and_pick(mutex: usize) -> usize {
             return res;
         }
 
-        let pop_idx = LPT_WAVE_POPS.fetch_add(1, Ordering::Relaxed);
+        let pop_idx = LPT_WAVE_POPS.load(Ordering::Relaxed);
+        LPT_WAVE_POPS.store(pop_idx.wrapping_add(1), Ordering::Relaxed);
         match pop_credit(
             pop_idx,
             INITIAL_HOISTS.load(Ordering::Relaxed),
@@ -2838,19 +2850,13 @@ fn lighting_boost_enabled() -> bool {
     })
 }
 
-// Keep the mitigation from @HombaGay420 (#2751) pending matched mirror
-// captures (#2696, #2862). The lighting stripe fixes from @lixonik (#2784)
-// and the sky fix (#3186) do not establish parity in mirror phase 43.
-fn parse_split_opt_in(value: Option<&str>) -> bool {
-    value.is_some_and(|v| ["1", "true", "on", "yes"].iter().any(|s| v.trim().eq_ignore_ascii_case(s)))
+fn default_on(value: Option<&str>) -> bool {
+    !value.is_some_and(|v| ["0", "off", "false", "no"].iter().any(|s| v.trim().eq_ignore_ascii_case(s)))
 }
 
 fn lighting_split_enabled() -> bool {
-    if cfg!(test) {
-        return true;
-    }
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| parse_split_opt_in(std::env::var("LARP_LIGHTING_SPLIT").ok().as_deref()))
+    *ON.get_or_init(|| default_on(std::env::var("LARP_LIGHTING_SPLIT").ok().as_deref()))
 }
 
 fn allow_three_way(sync: ThreeWaySync, toggle: Option<&str>) -> bool {
@@ -2891,11 +2897,8 @@ fn rt_phase_boost_enabled() -> bool {
 }
 
 fn p11_split_enabled() -> bool {
-    if cfg!(test) {
-        return true;
-    }
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| parse_split_opt_in(std::env::var("LARP_P11_SPLIT").ok().as_deref()))
+    *ON.get_or_init(|| default_on(std::env::var("LARP_P11_SPLIT").ok().as_deref()))
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -3180,6 +3183,7 @@ fn light_sync_reset() -> u64 {
     PART_A_DONE_FAST.store(false, Ordering::Release);
     PART_B_DONE_FAST.store(false, Ordering::Release);
     // A waiter of an older epoch (none once the set has drained) must see it.
+    drop(g);
     LIGHT_SYNC.1.notify_all();
     epoch
 }
@@ -3190,6 +3194,7 @@ fn light_signal_past_46() {
     }
     let mut g = LIGHT_SYNC.0.lock().unwrap_or_else(|e| e.into_inner());
     g.1 = true;
+    drop(g);
     LIGHT_SYNC.1.notify_all();
 }
 
@@ -3199,9 +3204,15 @@ fn light_signal_past_47() {
         return;
     }
     let mut g = LIGHT_SYNC.0.lock().unwrap_or_else(|e| e.into_inner());
+    // Past46 waiters only need this fallback if the earlier marker was
+    // skipped. Full waits require both completions.
+    let missed_46 = !g.1;
     g.1 = true;
     g.2 = true;
-    LIGHT_SYNC.1.notify_all();
+    drop(g);
+    if missed_46 || lighting_3way_sync() == ThreeWaySync::Past47 {
+        LIGHT_SYNC.1.notify_all();
+    }
 }
 
 fn light_signal_part_a_done() {
@@ -3214,6 +3225,7 @@ fn light_signal_part_a_done() {
     g.1 = true;
     g.2 = true;
     g.3 = true;
+    drop(g);
     LIGHT_SYNC.1.notify_all();
 }
 
@@ -3223,7 +3235,11 @@ fn light_signal_part_b_done() {
     }
     let mut g = LIGHT_SYNC.0.lock().unwrap_or_else(|e| e.into_inner());
     g.4 = true;
-    LIGHT_SYNC.1.notify_all();
+    let both_done = g.3;
+    drop(g);
+    if both_done && lighting_3way_sync() == ThreeWaySync::Full {
+        LIGHT_SYNC.1.notify_all();
+    }
 }
 
 fn light_wait_past_46() {
@@ -3478,6 +3494,7 @@ fn p11_sync_reset(already_ready: bool) {
     P11_EPOCH.store(g.0, Ordering::Release);
     P11_READY_FAST.store(already_ready, Ordering::Release);
     // A waiter of an older epoch (none once the set has drained) must see it.
+    drop(g);
     P11_SYNC.1.notify_all();
 }
 
@@ -3487,6 +3504,7 @@ fn p11_signal_ready() {
     }
     let mut g = P11_SYNC.0.lock().unwrap_or_else(|e| e.into_inner());
     g.1 = true;
+    drop(g);
     P11_SYNC.1.notify_all();
 }
 

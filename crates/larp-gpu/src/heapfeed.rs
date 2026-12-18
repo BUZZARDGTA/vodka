@@ -508,10 +508,19 @@ struct CoalescedBlock {
     has_overlap: bool,
 }
 
-/// Returns whether `[from, to)` intersects any sorted, disjoint range in `skip`.
+/// Start the subtraction at the first intersecting interval. The usual
+/// writeback or released page is wholly outside the card-owned heaps.
+#[inline]
+fn intersecting_tail(from: usize, to: usize, skip: &[(usize, usize)]) -> Option<&[(usize, usize)]> {
+    if from >= to || to <= skip.first()?.0 || from >= skip.last()?.1 {
+        return None;
+    }
+    let first = skip.partition_point(|&(_, end)| end <= from);
+    (skip[first].0 < to).then_some(&skip[first..])
+}
+
 fn intersects_sorted(from: usize, to: usize, skip: &[(usize, usize)]) -> bool {
-    let idx = skip.partition_point(|&(_, end)| end <= from);
-    idx < skip.len() && skip[idx].0 < to
+    intersecting_tail(from, to, skip).is_some()
 }
 
 /// Groups `writes` in-place into strictly disjoint coalesced `[start, end)`
@@ -957,16 +966,31 @@ fn take(src: usize, dst: *mut u8, len: usize) {
     if crate::safecopy::copy_known(src as *const u8, dst, len) {
         return;
     }
+    take_through_kernel(src, dst, len);
+}
+
+// read_title can retry the very same guarded copy. After a fault go
+// straight to the kernel, keeping the destination raw until initialized.
+#[cold]
+fn take_through_kernel(src: usize, dst: *mut u8, len: usize) {
+    use windows_sys::Win32::System::Diagnostics::Debug::ReadProcessMemory;
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+
     count(FAULTED, 1);
-    // SAFETY: `dst` is a private staging range or an exclusively owned
-    // mapped destination of `len` bytes. Zero-initialize before forming
-    // `&mut [u8]` so callers may pass uninitialized scratch capacity.
-    unsafe {
-        std::ptr::write_bytes(dst, 0, len);
-        let into = std::slice::from_raw_parts_mut(dst, len);
-        if !crate::host::read_title(src as *const u8, into) {
-            into.fill(0);
-        }
+    #[cfg(feature = "diagnostics")]
+    crate::regions::read_any(src, len);
+    crate::safecopy::step_read(crate::safecopy::how::FAULTED);
+    let mut done = 0;
+    let ok = crate::vmcalls::timed(
+        // SAFETY: the private staging cut or mapped destination has len
+        // writable bytes. The kernel validates the source.
+        || unsafe { ReadProcessMemory(GetCurrentProcess(), src as _, dst.cast(), len, &mut done) },
+        |_| crate::vmcalls::Vm::Read,
+    );
+    if ok == 0 || done != len {
+        // SAFETY: discard any partial output from either attempt, including
+        // when the destination is uninitialized Vec spare capacity.
+        unsafe { std::ptr::write_bytes(dst, 0, len) };
     }
 }
 
@@ -1827,20 +1851,16 @@ fn cards_own_mine<R>(f: impl FnOnce(Option<&[(usize, usize)]>) -> R) -> R {
 }
 
 /// [`written`] through this thread's shard, the heap made (`[start, stop)`
-/// already loaded from `RANGE` by [`written`], `stop != 0`, and `!direct::in_use()`):
+/// already loaded from `RANGE` by [`written`], `stop != 0`):
 /// false when the shards are off (the caller goes the feed's way).
 fn written_sharded(address: usize, end: usize, start: usize, stop: usize, event: Event) -> bool {
-    if !outside_lock() {
+    // Direct marks are ordered under the feed lock. Check after range publication.
+    if direct::in_use() || !outside_lock() {
         return false;
     }
     let shards = shards();
     #[cfg(feature = "diagnostics")]
     if check_on() {
-        return false;
-    }
-    // `LARP_HEAP_DIRECT`: the feed's lock orders every mark; a fill that landed
-    // after the caller's check must not leave a shard-queued copy unmarked.
-    if direct::in_use() {
         return false;
     }
     let (from, to) = (address.max(start), end.min(stop));
@@ -1849,8 +1869,8 @@ fn written_sharded(address: usize, end: usize, start: usize, stop: usize, event:
     }
     let split = if CARDS_OWN_ANY.load(Ordering::Acquire) {
         cards_own_mine(|own| {
-            let own = own?;
-            intersects_sorted(from, to, own).then(|| outside(from, to, own))
+            let tail = intersecting_tail(from, to, own?)?;
+            Some(outside(from, to, tail))
         })
     } else {
         None
@@ -1986,24 +2006,19 @@ fn take_all(number: u64, feed_queued: &mut Vec<Queued>, sc: &mut SubmitCoalescer
     let mut small_max = 0u64;
     let mut sources = usize::from(!feed_queued.is_empty());
     let generation = {
-        let mut held: [Option<std::sync::MutexGuard<'static, Shard>>; MAX_SHARDS] =
-            [const { None }; MAX_SHARDS];
-        for (slot, shard) in held.iter_mut().zip(shards.iter()) {
-            *slot = Some(shard.lock().unwrap_or_else(|e| e.into_inner()));
-        }
+        let held = shards.each_ref().map(|shard| shard.lock().unwrap_or_else(|e| e.into_inner()));
         let generation = next_generation();
-        let extra: usize = held[..shards.len()]
-            .iter()
-            .flatten()
-            .map(|s| s.queued.len())
-            .sum();
-        if extra != 0 {
-            feed_queued.reserve(extra);
+        let (mut large, mut small) = (0, 0);
+        for shard in &held {
+            large += shard.queued.len();
+            small += shard.pending_small.len();
         }
-        for (idx, slot) in held[..shards.len()].iter_mut().enumerate() {
-            let Some(guard) = slot.as_mut() else {
-                continue;
-            };
+        feed_queued.reserve(large);
+        sc.writes.reserve(small);
+        // All shards were held at the generation cut. Once a shard's old
+        // queues are detached, its next writer can use the new generation
+        // even while the remaining shards are being drained.
+        for (idx, mut guard) in held.into_iter().enumerate() {
             let Shard {
                 staging,
                 queued,
@@ -2012,10 +2027,10 @@ fn take_all(number: u64, feed_queued: &mut Vec<Queued>, sc: &mut SubmitCoalescer
                 pending_min_at,
                 pending_max_end,
                 ..
-            } = &mut **guard;
+            } = &mut *guard;
             if !queued.is_empty() {
                 take_queued_pieces(queued, |x| (x.arena, x.pieces), |arena| staging.taken(arena, number));
-                feed_queued.extend(queued.drain(..));
+                feed_queued.append(queued);
                 if queued.capacity() > 4096 {
                     queued.shrink_to(4096);
                 }
@@ -2024,7 +2039,7 @@ fn take_all(number: u64, feed_queued: &mut Vec<Queued>, sc: &mut SubmitCoalescer
             if !pending_small.is_empty() {
                 std::mem::swap(scratch, &mut sc.scratch_pool[idx]);
                 scratch.clear();
-                sc.writes.extend(pending_small.drain(..));
+                sc.writes.append(pending_small);
                 small_min = small_min.min(*pending_min_at);
                 small_max = small_max.max(*pending_max_end);
                 *pending_min_at = u64::MAX;
@@ -2429,7 +2444,7 @@ pub fn written(address: usize, len: usize, event: Event) {
         return;
     }
     // `LARP_HEAP_DIRECT`: the feed's lock orders every mark (never the shard path).
-    if stop != 0 && !direct::in_use() && written_sharded(address, end, start, stop, event) {
+    if stop != 0 && written_sharded(address, end, start, stop, event) {
         return;
     }
     // Where the bytes not yet queued begin, and upload memory made for the
@@ -2543,37 +2558,43 @@ pub(crate) fn layer_wrote(at: usize, len: usize) {
     }
 }
 
+fn canonical_card_ranges(ranges: &[(usize, usize)]) -> OutsidePieces {
+    let mut joined: OutsidePieces = ranges.iter().copied().filter(|&(a, b)| a < b).collect();
+    joined.sort_unstable();
+    joined.dedup_by(|next, prev| {
+        if next.0 <= prev.1 {
+            prev.1 = prev.1.max(next.1);
+            true
+        } else {
+            false
+        }
+    });
+    joined
+}
+
 /// The set of title address ranges `[from, to)` the card alone writes (the
 /// title's frame heaps 4 and 5) is now `ranges`: what an announcement holds
 /// there is refused ([`written`]). The hooks tell it at each frame flip.
 pub fn cards_own(ranges: &[(usize, usize)]) {
-    let mut own: Vec<(usize, usize)> = ranges.iter().copied().filter(|&(a, b)| a < b).collect();
-    own.sort_unstable();
-    let mut joined: Vec<(usize, usize)> = Vec::with_capacity(own.len());
-    for (a, b) in own {
-        match joined.last_mut() {
-            Some(last) if a <= last.1 => last.1 = last.1.max(b),
-            _ => joined.push((a, b)),
-        }
-    }
+    let joined = canonical_card_ranges(ranges);
     {
         // Told at every frame flip, mostly unchanged: avoid taking the write
         // lock and `FEED` mutex when the canonicalized ranges match.
         let shared = CARDS_OWN.read().unwrap_or_else(|e| e.into_inner());
-        if shared.as_deref() == Some(&joined) {
+        if shared.as_deref().map(Vec::as_slice) == Some(joined.as_slice()) {
             return;
         }
     }
     {
         let mut shared = CARDS_OWN.write().unwrap_or_else(|e| e.into_inner());
-        if shared.as_deref() == Some(&joined) {
+        if shared.as_deref().map(Vec::as_slice) == Some(joined.as_slice()) {
             return;
         }
-        *shared = Some(Arc::new(joined.clone()));
+        *shared = Some(Arc::new(joined.to_vec()));
         CARDS_OWN_GEN.fetch_add(1, Ordering::Release);
     }
     CARDS_OWN_ANY.store(!joined.is_empty(), Ordering::Release);
-    feed().cards_own = joined;
+    feed().cards_own = joined.into_vec();
 }
 
 /// The heap's named parts are now `named` (the title's frame heaps' buffers
@@ -4657,6 +4678,19 @@ mod tests {
     }
 
     #[test]
+    fn card_ranges_merge_in_place_and_skip_disjoint_prefixes() {
+        let ranges = canonical_card_ranges(&[(30, 40), (10, 20), (15, 17), (20, 23)]);
+        assert!(!ranges.spilled());
+        assert_eq!(ranges.as_slice(), &[(10, 23), (30, 40)]);
+        assert!(canonical_card_ranges(&[(1, 1), (5, 0)]).is_empty());
+        assert_eq!(intersecting_tail(23, 30, &ranges), None);
+        assert_eq!(intersecting_tail(22, 22, &ranges), None);
+        assert_eq!(intersecting_tail(29, 31, &ranges), Some(&ranges[1..]));
+        let many = canonical_card_ranges(&[(60, 61), (50, 51), (1, 3), (7, 8), (4, 10), (30, 40), (2, 4)]);
+        assert_eq!(many.as_slice(), &[(1, 10), (30, 40), (50, 51), (60, 61)]);
+    }
+
+    #[test]
     fn outside_stack_first_matches_reference_and_avoids_heap_alloc() {
         // Common no-overlap fast path: 0 heap allocation.
         let skip = [(0x1000, 0x2000), (0x5000, 0x6000)];
@@ -4698,6 +4732,8 @@ mod tests {
             let got: Vec<_> = pieces.iter().copied().collect();
             let got_into: Vec<_> = pieces.into_iter().collect();
             let expected = old_outside(from, to, &skip);
+            let tail = intersecting_tail(from, to, &skip).unwrap_or_default();
+            assert_eq!(outside(from, to, tail).as_slice(), expected.as_slice());
             assert_eq!(got, expected, "from={from} to={to} skip={skip:?}");
             assert_eq!(got_into, expected);
         }
@@ -5387,6 +5423,32 @@ mod tests {
         let (base, end) = published_range(&bounds);
         assert_eq!(end, 0x7500000);
         assert_eq!(0x7400020 - base, 32);
+    }
+
+    #[test]
+    fn partial_heap_fault_zeros_only_the_failed_snapshot_and_recovers() {
+        use windows_sys::Win32::System::Memory::{
+            MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_NOACCESS, PAGE_READWRITE, VirtualAlloc, VirtualFree, VirtualProtect,
+        };
+        const PAGE: usize = 4096;
+        // SAFETY: two private pages, only the first is read after protection.
+        let base = unsafe { VirtualAlloc(std::ptr::null(), 2 * PAGE, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE) }.cast::<u8>();
+        assert!(!base.is_null());
+        let mut old = 0;
+        unsafe {
+            base.write_bytes(0xab, PAGE);
+            assert_ne!(VirtualProtect(base.add(PAGE).cast(), PAGE, PAGE_NOACCESS, &mut old), 0);
+        }
+        let mut scratch = vec![0x55; 3];
+        append_taken(&mut scratch, base as usize, PAGE + 1);
+        assert_eq!(&scratch[..3], &[0x55; 3]);
+        assert!(scratch[3..].iter().all(|&b| b == 0));
+        let offset = append_taken(&mut scratch, base as usize, PAGE);
+        assert!(scratch[offset..].iter().all(|&b| b == 0xab));
+        take_through_kernel(base as usize, scratch.as_mut_ptr(), PAGE);
+        assert!(scratch[..PAGE].iter().all(|&b| b == 0xab));
+        // SAFETY: release this test's reservation after all reads.
+        assert_ne!(unsafe { VirtualFree(base.cast(), 0, MEM_RELEASE) }, 0);
     }
 
     #[test]
