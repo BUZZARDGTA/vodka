@@ -548,15 +548,29 @@ fn view_elements(view: &View) -> Option<(u32, bool, u32)> {
     Some((stride, raw, format.0 as u32))
 }
 
-fn view_stride(view: &View) -> Option<u32> {
+/// One decode supplies both the stride table and the publication decision.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct BufferLayout {
+    stride: u32,
+    kind: u32,
+}
+
+fn buffer_layout(view: &View) -> Option<BufferLayout> {
+    use larp_shader::emit::{VIEW_INTEGER, VIEW_SIGNED};
     let (stride, raw, format) = view_elements(view)?;
-    Some(if stride > 0 {
+    let kind = match (stride, raw, format) {
+        (0, false, 3 | 7 | 12 | 17 | 25 | 30 | 36 | 42 | 50 | 57 | 62) => VIEW_INTEGER,
+        (0, false, 4 | 8 | 14 | 18 | 32 | 38 | 43 | 52 | 59 | 64) => VIEW_INTEGER | VIEW_SIGNED,
+        _ => 0,
+    };
+    let stride = if stride > 0 {
         stride
     } else if raw {
         1
     } else {
         crate::resource::element(format).map_or(0, |(bytes, _)| bytes as u32)
-    })
+    };
+    Some(BufferLayout { stride, kind })
 }
 
 // t255 layout adapted from lemonteaau's iceboerg00/larp-amd#209 via
@@ -567,15 +581,6 @@ fn stride_word(stride: Option<u32>, kind: u32, constant: bool, amd: bool) -> u32
         Some(bytes) => bytes | kind,
         None if amd && constant => larp_shader::emit::SLOT_STRIDE_CBV,
         None => 0,
-    }
-}
-
-fn view_kind(view: &View) -> u32 {
-    use larp_shader::emit::{VIEW_INTEGER, VIEW_SIGNED};
-    match view_elements(view) {
-        Some((0, false, 3 | 7 | 12 | 17 | 25 | 30 | 36 | 42 | 50 | 57 | 62)) => VIEW_INTEGER,
-        Some((0, false, 4 | 8 | 14 | 18 | 32 | 38 | 43 | 52 | 59 | 64)) => VIEW_INTEGER | VIEW_SIGNED,
-        _ => 0,
     }
 }
 
@@ -2077,11 +2082,11 @@ impl HostHeap {
     /// Records what title slot `index` now holds for shaders that pick
     /// buffers from the heap: its element stride in the table, and whether
     /// it is a buffer view at all.
-    fn note_buffer(&self, index: u32, publication: Option<(&View, By)>) {
+    fn note_buffer(&self, index: u32, publication: Option<(&View, By, Option<BufferLayout>)>) {
         if self.sampler {
             return;
         }
-        let view = publication.map(|(view, _)| view);
+        let view = publication.map(|(view, ..)| view);
         // Counted: slots written with a placed texture view, and with a
         // view of a texture object.
         match view {
@@ -2093,8 +2098,9 @@ impl HostHeap {
             }
             _ => {}
         }
-        let stride = view.and_then(view_stride);
-        let kind = view.map_or(0, view_kind);
+        let layout = publication.and_then(|(_, _, layout)| layout);
+        let stride = layout.map(|v| v.stride);
+        let kind = layout.map_or(0, |v| v.kind);
         let stride_val = stride_word(stride, kind, matches!(view, Some(View::Constant(..))), self.cbv_stride_word);
         if let Some((_, _, data)) = &self.strides
             && index < larp_shader::emit::SLOT_STRIDES_COUNT
@@ -2111,7 +2117,7 @@ impl HostHeap {
             self.mirror.as_deref(),
             index,
             stride.is_some(),
-            publication.map(|(_, by)| by),
+            publication.map(|(_, by, _)| by),
         );
     }
 
@@ -2749,6 +2755,7 @@ impl HostHeap {
     /// another texture now (kept on it by a hold, `crate::texevents::hold`):
     /// any making of the record makes the slot, and a record of no view
     /// makes it null.
+    #[inline]
     fn make_from(
         &self, index: u32, handle: u64, by: By, again: bool,
         batch: Option<&mut RemakeBatch>, copied: Option<[u32; 3]>,
@@ -2785,6 +2792,16 @@ impl HostHeap {
         {
             return Mirrored::Resolved(None);
         }
+        self.resolve_slot(index, handle, by, again, batch, write_ready)
+    }
+
+    // Keep matching descriptor writes out of the large view construction
+    // frame. A copied header can only skip a write, never make a slot.
+    fn resolve_slot(
+        &self, index: u32, handle: u64, by: By, again: bool,
+        batch: Option<&mut RemakeBatch>, write_ready: Option<&WriteReady>,
+    ) -> Mirrored {
+        let for_draw = matches!(by, By::Draw | By::HeapPass);
         // Original VODKA lock-free fast path for already-published draw slots:
         // avoids serializing all translator threads on `self.made` mutex when
         // the slot is unchanged (`for_draw && !again`).
@@ -2998,10 +3015,11 @@ impl HostHeap {
             }
             // Clear an old stride before a texture replaces the buffer.
             // Publish a live stride only after installing the new view.
+            let layout = buffer_layout(&view);
             let publish_late = self.radeon_descriptor_holds
-                && (matches!(view, View::Constant(..)) || view_stride(&view).is_some());
+                && (matches!(view, View::Constant(..)) || layout.is_some());
             if !publish_late {
-                self.note_buffer(index, Some((&view, by)));
+                self.note_buffer(index, Some((&view, by, layout)));
             }
             // A view of a texture object that has no host copy yet waits
             // for it, as buffer views wait for a draw: the slot is made
@@ -3137,7 +3155,7 @@ impl HostHeap {
                 // CPU ordering only. The slotfree fence protects reuse by
                 // the GPU, including writes to write-combined mappings.
                 std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::Release);
-                self.note_buffer(index, Some((&view, by)));
+                self.note_buffer(index, Some((&view, by, layout)));
             }
             publish_mirror_key(&mut made, ready, &self.changed, index, publication);
             if let Some(slot) = sampler_slot
@@ -6187,6 +6205,27 @@ mod tests {
             }
         });
         assert_eq!(drain_buffer_changes(&changed), [1, 2, 3]);
+    }
+
+    #[test]
+    fn buffer_layout_keeps_typed_flags_separate_from_structured_and_raw_strides() {
+        use larp_shader::emit::{VIEW_INTEGER, VIEW_SIGNED};
+        let mut resource = [0; 14];
+        resource[0] = 1;
+        let mut words = [0; 16];
+        words[1] = 1;
+        words[0] = 42;
+        let layout = |words| buffer_layout(&View::Placed(false, resource, words));
+        assert_eq!(layout(words), Some(BufferLayout { stride: 4, kind: VIEW_INTEGER }));
+        words[0] = 43;
+        assert_eq!(layout(words), Some(BufferLayout { stride: 4, kind: VIEW_INTEGER | VIEW_SIGNED }));
+        words[7] = 24;
+        assert_eq!(layout(words), Some(BufferLayout { stride: 24, kind: 0 }));
+        words[7] = 0;
+        words[8] = 1;
+        assert_eq!(layout(words), Some(BufferLayout { stride: 1, kind: 0 }));
+        resource[0] = 3;
+        assert_eq!(buffer_layout(&View::Placed(false, resource, words)), None);
     }
 
     #[test]
