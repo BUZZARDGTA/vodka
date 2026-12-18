@@ -51,6 +51,8 @@ try {
         'crates/larp-gpu/d3d12ma/LICENSE.txt', 'crates/larp-gpu/d3d12ma/NOTICES.txt')) {
         Set-FixtureFile $file 'fixture'
     }
+    $archivoLicense = [IO.File]::ReadAllText((Join-Path $PSScriptRoot '../../crates/larp-overlay/assets/OFL.txt'))
+    Set-FixtureFile 'crates/larp-overlay/assets/OFL.txt' $archivoLicense
     $nisLicense = [IO.File]::ReadAllText((Join-Path $PSScriptRoot '../../crates/larp-gpu/src/nis/LICENSE.txt'))
     Set-FixtureFile 'crates/larp-gpu/src/nis/LICENSE.txt' $nisLicense
     $package = 'name = "larp-launcher"' + "`n" + 'version = "1.2.3"'
@@ -354,6 +356,10 @@ public class ManifestFixture {
     if ($sums -ne "$((Get-FileHash -LiteralPath $zip).Hash)  vodka-win64.zip") { throw 'Incorrect sums.' }
     $archive = [IO.Compression.ZipFile]::OpenRead($zip)
     try {
+        $reader = [IO.StreamReader]::new($archive.GetEntry('licenses/Archivo-OFL.txt').Open())
+        try {
+            if ($reader.ReadToEnd() -cne $archivoLicense) { throw 'Changed standalone Archivo license.' }
+        } finally { $reader.Dispose() }
         $reader = [IO.StreamReader]::new($archive.GetEntry('licenses/NIS-LICENSE.txt').Open())
         try {
             if ($reader.ReadToEnd() -cne $nisLicense) { throw 'Changed standalone NIS license.' }
@@ -361,7 +367,8 @@ public class ManifestFixture {
         $reader = [IO.StreamReader]::new($archive.GetEntry('licenses/D3D12MA-NOTICES.txt').Open())
         try {
             $notices = $reader.ReadToEnd()
-            if (!$notices.StartsWith('fixture') -or !$notices.Contains('NVIDIA Image Scaling (NIS)') -or
+            if (!$notices.StartsWith('fixture') -or !$notices.Contains($archivoLicense) -or
+                !$notices.Contains('NVIDIA Image Scaling (NIS)') -or
                 !$notices.EndsWith(($nisLicense -replace '(?m)^// ?', ''))) { throw 'Missing legacy updater notices.' }
         } finally { $reader.Dispose() }
         $scripts = @($archive.Entries.FullName -like 'linux/*')
@@ -409,6 +416,7 @@ public class ManifestFixture {
     if (Compare-Object @('vodka-win64.zip', $linuxName, 'SHA256SUMS.txt') $assets) { throw "Unexpected combined assets: $assets" }
     $entries = @(python -B -c "import sys, tarfile; print(*tarfile.open(sys.argv[1]).getnames(), sep='\n')" $linuxArchive)
     if ($LASTEXITCODE -or 'vodka/vodka-launcher' -notin $entries -or
+        'vodka/licenses/Archivo-OFL.txt' -notin $entries -or
         'vodka/licenses/NIS-LICENSE.txt' -notin $entries -or
         @($entries -like '*launcher*').Count -ne 1 -or @($entries -like '*.py').Count -ne 0 -or
         (Compare-Object @($expected | ForEach-Object { "vodka/$_" }) @($entries -like 'vodka/shader-replace/*.*'))) {

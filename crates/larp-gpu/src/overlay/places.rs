@@ -103,7 +103,11 @@ impl Place {
             } else {
                 // Small notices, or a machine where thread creation failed.
                 drop(guard);
-                let result = job.draw(host);
+                let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| job.draw(host)))
+                    .unwrap_or_else(|_| {
+                        tracing::warn!("overlay: drawing panicked");
+                        Ok(None)
+                    });
                 guard = self.slot();
                 // Another present may have replaced this request while we
                 // were unlocked. Never copy its result into this back buffer.
@@ -162,7 +166,7 @@ impl Slot {
 }
 
 impl Job {
-    /// A failure to fit is cached. Transient failures retry next present.
+    /// A failure to fit or a caught panic is cached. Transient failures retry next present.
     fn draw(&self, host: &Host) -> Result<Option<Arc<Prepared>>, ()> {
         let size = self.output.size;
         let fit = match &*self.scene {
@@ -205,7 +209,7 @@ fn draw_panels(requests: Receiver<()>) {
                 job.draw(crate::host::host().ok_or(())?)
             })).unwrap_or_else(|_| {
                 tracing::warn!("overlay: drawing panicked");
-                Err(())
+                Ok(None)
             });
             if let Some(slot) = place.slot().as_mut() {
                 slot.finish(job, result);

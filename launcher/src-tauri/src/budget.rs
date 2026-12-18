@@ -67,7 +67,13 @@ fn measure(hw: &Hardware, config: &Config, values: &Values, observed: i64) -> Co
     let nvidia = hw.vendor_id == Some(0x10de)
         || matches!(hw.arch.as_str(), "turing" | "ampere" | "ada" | "blackwell");
     let amd = hw.vendor_id == Some(0x1002) || hw.arch.starts_with("rdna");
-    let c = model.costs(&s, budget, nvidia, amd);
+    let adapter = vram::Adapter {
+        dedicated_bytes: hw.vram_bytes.unwrap_or_default() as u64,
+        nvidia,
+        amd,
+        nvidia_wine: nvidia && cfg!(target_os = "linux"),
+    };
+    let c = model.costs(&s, budget, adapter);
     let x = opt.console == "series-x";
     let dlss = nvidia && matches!(s.upscaler.as_str(), "dlss" | "default");
     let mut segments = Vec::new();
@@ -293,11 +299,12 @@ mod tests {
             assert_eq!(fit.arch, case["arch"], "{name}");
             assert_eq!(fit.verdict, case["verdict"], "{name}");
             assert_eq!(fit.reasons.is_empty(), fit.verdict == "fits", "{name}");
-            assert_eq!(
-                fit.estimated_gb,
-                gb(case["estimate"].as_i64().unwrap()),
-                "{name}"
-            );
+            let estimate = if cfg!(target_os = "linux") && case["wineEstimate"].is_number() {
+                &case["wineEstimate"]
+            } else {
+                &case["estimate"]
+            };
+            assert_eq!(fit.estimated_gb, gb(estimate.as_i64().unwrap()), "{name}");
             assert_eq!(
                 fit.budget_gb,
                 gb(case["budget"].as_i64().unwrap()),

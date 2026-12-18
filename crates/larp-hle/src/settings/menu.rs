@@ -56,13 +56,15 @@ const REPEAT_EVERY: Duration = Duration::from_millis(90);
 /// Bound the wait for neutral input after closing (#1078, @oVolkra's #1118).
 const SWALLOW_MAX: Duration = Duration::from_secs(2);
 
-#[derive(Debug)]
+#[derive(Debug, Default)]
 struct Rebind {
     control_idx: usize,
     /// Wait for the Enter/A press that started rebinding to be released first.
     wait_release: bool,
     /// A key already down when capture starts is not the player's next press.
     ignored: Vec<u8>,
+    /// Bind a standalone Alt on release, once we know it wasn't Alt+Enter.
+    pending_alt: Option<u8>,
 }
 
 struct CloseHold {

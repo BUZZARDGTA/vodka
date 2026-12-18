@@ -35,6 +35,9 @@ pub(crate) struct Model {
     warp_with_fg: i64,
     warp_rate: f64,
     stream_divisor: i64,
+    stream_cap_mib: i64,
+    stream_wine_divisor: i64,
+    stream_wine_cap_mib: i64,
     stream_x: i64,
     stream_s: i64,
     stream_percent: f64,
@@ -121,6 +124,14 @@ pub(crate) struct VramObserved {
     pub total_samples: u64,
 }
 
+#[derive(Clone, Copy, Default)]
+pub(crate) struct Adapter {
+    pub dedicated_bytes: u64,
+    pub nvidia: bool,
+    pub amd: bool,
+    pub nvidia_wine: bool,
+}
+
 #[derive(Debug, Default)]
 pub(crate) struct Costs {
     pub base: i64,
@@ -176,7 +187,28 @@ impl Model {
         }
     }
 
-    pub fn costs(&self, s: &Settings, budget: i64, nvidia: bool, amd: bool) -> Costs {
+    // Match pager::auto_category_target at 64 KiB precision. The advisor can
+    // still use an observed budget when the physical size is unavailable.
+    fn auto_stream_mib(&self, budget: i64, adapter: Adapter, x: bool) -> f64 {
+        let physical = if adapter.dedicated_bytes == 0 {
+            budget as f64
+        } else {
+            adapter.dedicated_bytes as f64 / 1048576.0
+        };
+        let available = physical.min(budget as f64);
+        if available <= 0.0 || (!adapter.nvidia_wine && physical >= self.split as f64) {
+            return (if x { self.stream_x } else { self.stream_s }) as f64;
+        }
+        let (divisor, cap) = if adapter.nvidia_wine {
+            (self.stream_wine_divisor, self.stream_wine_cap_mib)
+        } else {
+            (self.stream_divisor, self.stream_cap_mib)
+        };
+        ((available * 16.0 / divisor as f64).floor() / 16.0).min(cap as f64)
+    }
+
+    pub fn costs(&self, s: &Settings, budget: i64, adapter: Adapter) -> Costs {
+        let Adapter { nvidia, amd, .. } = adapter;
         let tier = usize::from(budget >= self.split);
         let x = s.console == "series-x";
         let enabled = s.upscaler != "off";
@@ -241,14 +273,8 @@ impl Model {
             _ => 0,
         };
         if s.stream_budget > 0 {
-            let auto = if tier == 0 {
-                budget / self.stream_divisor
-            } else if x {
-                self.stream_x
-            } else {
-                self.stream_s
-            };
-            base += (((s.stream_budget as f64 - auto as f64) * self.stream_percent / 100.0).round()
+            let auto = self.auto_stream_mib(budget, adapter, x);
+            base += (((s.stream_budget as f64 - auto) * self.stream_percent / 100.0).round()
                 as i64)
                 .clamp(self.stream_min, self.stream_max);
         }
@@ -315,6 +341,48 @@ impl Model {
 mod tests {
     use super::*;
 
+    fn adapter(nvidia: bool) -> Adapter {
+        Adapter {
+            nvidia,
+            amd: !nvidia,
+            ..Adapter::default()
+        }
+    }
+
+    #[test]
+    fn manual_streaming_cost_is_relative_to_the_pager_target() {
+        for (gb, budget, nvidia_wine, stream_budget, delta) in [
+            (8, 7200, false, 3600, 0),
+            (8, 7600, false, 3600, 0),
+            (8, 6800, false, 3400, 0),
+            (8, 6801, false, 3405, 1),
+            (10, 7200, false, 3977, 0),
+            (12, 7200, false, 3600, -113),
+            (0, 7200, false, 3600, 0),
+            (0, 11000, false, 3977, 0),
+            (8, 7200, true, 2400, 0),
+            (8, 7200, true, 3600, 360),
+            (12, 11000, true, 3000, 0),
+            (8, 10000, true, 2730, 0),
+            (8, 7201, true, 2405, 1),
+        ] {
+            let card = Adapter {
+                dedicated_bytes: gb << 30,
+                nvidia_wine,
+                ..adapter(true)
+            };
+            let mut settings = Settings::default();
+            let auto = model().costs(&settings, budget, card).total();
+            settings.stream_budget = stream_budget;
+            let manual = model().costs(&settings, budget, card).total();
+            assert_eq!(
+                manual - auto,
+                delta,
+                "{gb} GiB, {budget} MiB, Wine={nvidia_wine}"
+            );
+        }
+    }
+
     #[test]
     fn series_s_native_uses_quality_unless_dlaa_is_available() {
         for (console, upscaler, resolution, nvidia, native) in [
@@ -337,7 +405,7 @@ mod tests {
                 upscaler_mode: "quality".into(),
                 ..settings.clone()
             };
-            let cost = |s| model().costs(s, 8192, nvidia, !nvidia).internal;
+            let cost = |s| model().costs(s, 8192, adapter(nvidia)).internal;
             if native {
                 assert!(cost(&settings) > cost(&quality), "{settings:?}");
             } else {
@@ -361,9 +429,9 @@ mod tests {
             ..settings.clone()
         };
         let m = model();
-        let cost = m.costs(&settings, 8192, false, true).fg;
-        assert_eq!(cost, m.costs(&fsr, 8192, false, true).fg);
+        let cost = m.costs(&settings, 8192, adapter(false)).fg;
+        assert_eq!(cost, m.costs(&fsr, 8192, adapter(false)).fg);
         assert_eq!(cost, m.fg[0] + m.alternate_generator);
-        assert_eq!(m.costs(&settings, 8192, true, false).fg, m.fg[2]);
+        assert_eq!(m.costs(&settings, 8192, adapter(true)).fg, m.fg[2]);
     }
 }

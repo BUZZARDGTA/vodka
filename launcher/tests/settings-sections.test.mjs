@@ -440,6 +440,98 @@ test('settings shortcuts follow keyboard focus even after hover and ignore modif
   assert.deepEqual(calls, ['reset first', 'step first', 'second'])
 })
 
+function enterRow(buttons, list, { querySelector, repeat = false } = {}) {
+  const selector = statements.find(node => ts.isFunctionDeclaration(node) && node.name?.text === 'rowShortcut').getSourceFile()
+  const source = selector.statements.filter(node => !ts.isImportDeclaration(node))
+    .map(node => node.getText().replace(/^export /, '')).join('\n')
+  const row = {
+    classList: { contains: () => true }, getClientRects: () => [1],
+    closest: selector => selector === '#settings-content .setting-row' ? row : null,
+    querySelector: querySelector ?? (selector => selector === '.picker select' ? list : selector.includes('button:not') ? buttons[0] : null),
+    querySelectorAll: selector => selector === '[role=radio], .theme-chip' ? buttons : [],
+  }
+  const app = { document: { activeElement: row, querySelectorAll: () => [row] }, HTMLInputElement: class {} }
+  runInNewContext(launcherScript(source), app)
+  app.rowShortcut({ target: row, key: 'Enter', repeat, preventDefault() {} })
+}
+
+test('Enter on a conflicting binding starts capture once and never clicks Remove', () => {
+  const clicks = []
+  const querySelector = selector => {
+    // The conflict warning's Remove button precedes the binding in document order.
+    if (selector.includes('button:not') && !selector.includes('[data-kb-remove]'))
+      return { click: () => clicks.push('remove') }
+    if (selector.includes('[data-kb-capture]')) return { click: () => clicks.push('capture') }
+    return null
+  }
+  enterRow([], null, { querySelector })
+  enterRow([], null, { querySelector, repeat: true })
+  assert.deepEqual(clicks, ['capture'])
+})
+
+test('holding Enter into key capture waits for a fresh key press', () => {
+  const events = {}, bound = []
+  const app = {
+    app: { addEventListener() {} }, document: { addEventListener(key, handler) { events[key] = handler } },
+    window: { addEventListener() {}, setInterval() {} }, Element: class {},
+    capturingBind: { action: 'Horn', index: 0 }, domKeyToToken: event => event.key,
+    commitCapturedKey: key => bound.push(key),
+  }
+  runHandlers(app, 'wireEvents')
+  app.wireEvents()
+  const event = { key: 'Enter', preventDefault() {}, stopPropagation() {} }
+  events.keydown({ ...event, repeat: true })
+  assert.deepEqual(bound, [])
+  events.keydown({ ...event, repeat: false })
+  assert.deepEqual(bound, ['Enter'])
+})
+
+test('Enter on Console focuses Series X without selecting Series S', () => {
+  let current = 'series-x', focused
+  enterRow(['series-s', 'series-x', 'ps5-pro'].map(id => ({
+    matches: selector => selector.includes('[aria-checked=true]') && id === current,
+    click() { current = id }, focus() { focused = id },
+  })))
+  assert.equal(current, 'series-x')
+  assert.equal(focused, current)
+})
+
+test('Enter on a custom Theme focuses the first available chip without applying its colors', () => {
+  let theme = { accent: '#123456' }, focused
+  enterRow(['ember', 'ice'].map(id => ({
+    matches: () => false, click() { theme = id }, focus() { focused = id },
+  })))
+  assert.deepEqual(theme, { accent: '#123456' })
+  assert.equal(focused, 'ember')
+})
+
+test('Enter respects the pressed Theme and skips disabled chips', () => {
+  for (const active of ['ice', 'ember']) {
+    let focused
+    enterRow(['ember', 'sand', 'ice'].map(id => ({
+      disabled: id === 'ember', matches: selector => selector.includes('[aria-pressed=true]') && id === active,
+      click() { assert.fail('Unexpected selection') }, focus() { focused = id },
+    })))
+    assert.equal(focused, active === 'ice' ? 'ice' : 'sand')
+  }
+})
+
+test('Enter opens only enabled native pickers', () => {
+  const calls = []
+  const list = {
+    disabled: true, focus() { calls.push('focus') },
+    showPicker() {
+      if (this.disabled) throw new DOMException('Disabled', 'InvalidStateError')
+      calls.push('show')
+    },
+  }
+  enterRow([], list)
+  assert.deepEqual(calls, [])
+  list.disabled = false
+  enterRow([], list)
+  assert.deepEqual(calls, ['focus', 'show'])
+})
+
 test('removing a focused F10 override selects Rain fix even after hovering another row', () => {
   const fn = statements.find(node => ts.isFunctionDeclaration(node) && node.name?.text === 'replaceSettingsRows')
   const document = { activeElement: { closest: selector => selector === '#row-rain_fix' }, body: {} }

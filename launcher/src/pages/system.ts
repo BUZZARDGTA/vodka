@@ -21,6 +21,7 @@ import { state } from '../state'
 import { type Package, type SetupCheck, type SetupOutcome, type SetupPreview } from '../types'
 import { esc } from '../ui'
 import { type Page, views } from '../views'
+import { clearTrimUndo } from '../vram-fit'
 import { confirmSetupPreview, renderSetupGuide, setupOutcomeText } from './setup-review'
 import { invoke } from '@tauri-apps/api/core'
 import { open } from '@tauri-apps/plugin-dialog'
@@ -398,6 +399,7 @@ async function applySetupFix(id: string): Promise<boolean> {
           }
           throw failure.error
         }
+        clearTrimUndo()
       }
       state.setupResults[id] = t('Recommended settings applied.')
     } else if (id === 'gpu') {

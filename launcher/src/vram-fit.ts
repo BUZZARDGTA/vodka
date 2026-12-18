@@ -1,4 +1,4 @@
-import { evaluateConfigFit, fitSignature, trimEdits, type ConfigFit } from './budget'
+import { evaluateConfigFit, fitHardware, fitSignature, trimEdits, type ConfigFit } from './budget'
 import { icons } from './controls'
 import {
   activeConsoleProfile, applyPreset, clearPresetHistory, consoleProfileEdit,
@@ -10,7 +10,7 @@ import { state } from './state'
 import { views } from './views'
 import './vram-fit.css'
 
-let lastTrim: { signature: string; dataDir: string; undo: GraphicsPreset } | undefined
+let lastTrim: { context: string; signature: string; apply: GraphicsPreset; undo: GraphicsPreset } | undefined
 
 // Identical fit signatures can belong to different profiles.
 export function clearTrimUndo(profileChanged = false): void {
@@ -22,18 +22,35 @@ function fitValues() {
   return { ...state.values, ...state.pendingSettingWrites }
 }
 
-function signature() {
-  return fitSignature(state.hardware, state.config, fitValues())
+function trimContext() {
+  // Console and its detail overrides must be undone together.
+  return JSON.stringify([state.config.paths.dataDir, state.config.launch.console, ...fitHardware(state.hardware)])
+}
+
+// Drop unchanged tier defaults and relinquish individual fields as soon as
+// the player edits them. A missing INI override is the saved 'default' value.
+function refreshTrimUndo() {
+  if (!lastTrim) return
+  if (lastTrim.context !== trimContext()) {
+    lastTrim = undefined
+    return
+  }
+  const { apply, undo } = lastTrim
+  const current = presetUndo(undo)
+  for (const key of Object.keys(undo.launch) as (keyof GraphicsPreset['launch'])[]) {
+    if (undo.launch[key] === apply.launch[key] || current.launch[key] !== apply.launch[key]) delete undo.launch[key]
+  }
+  for (const key of Object.keys(undo.settings)) {
+    if (undo.settings[key] === apply.settings[key] || current.settings[key] !== apply.settings[key]) delete undo.settings[key]
+  }
+  if (!Object.keys(undo.launch).length && !Object.keys(undo.settings).length) lastTrim = undefined
 }
 
 export function currentFit(): ConfigFit {
   // Hardware detection and the first settings read race at startup. Don't
   // offer to trim based on temporary defaults.
   const hardware = state.settingsLoaded && !state.hardwarePending ? state.hardware : undefined
-  if (hardware) {
-    const key = signature()
-    if (lastTrim && (lastTrim.signature !== key || lastTrim.dataDir !== state.config.paths.dataDir)) lastTrim = undefined
-  }
+  if (hardware) refreshTrimUndo()
   return evaluateConfigFit(hardware, state.config, fitValues(), state.vramObserved)
 }
 
@@ -127,13 +144,18 @@ function lowerTier(fit: ConfigFit) {
   return result.estimated_gb < fit.estimated_gb ? edit : undefined
 }
 
+// Keep Undo for an untouched partial trim, even if a further reduction is possible.
+function canTrim(fit: ConfigFit): boolean {
+  return fit.verdict === 'over' && fit.trim_actions.length > 0 &&
+    (!lastTrim || lastTrim.signature !== fitSignature(state.hardware, state.config, fitValues()))
+}
+
 /** The action beside the headline: trim when over budget, then undo that trim. */
 export function renderFitHint(fit = currentFit()): string {
   if (!fit.budget_gb) return ''
-  if (lastTrim) return `<span class="fit-hint">${tx('Graphics settings trimmed.')}
-    <button type="button" class="link-btn" id="undo-fit" data-action="undo-fit">${tx('Undo')}</button></span>`
-  return fit.verdict === 'over' && fit.trim_actions.length
-    ? `<button type="button" class="link-btn" id="trim-fit" data-action="trim-fit">${tx('Trim to fit')}</button>` : ''
+  const undo = lastTrim ? `<button type="button" class="link-btn" id="undo-fit" data-action="undo-fit">${tx('Undo')}</button>` : ''
+  if (canTrim(fit)) return `<button type="button" class="link-btn" id="trim-fit" data-action="trim-fit">${tx('Trim to fit')}</button>${undo}`
+  return lastTrim ? `<span class="fit-hint">${tx('Graphics settings trimmed.')} ${undo}</span>` : ''
 }
 
 export function handleFitAction(action: 'trim-fit' | 'undo-fit') {
@@ -142,13 +164,13 @@ export function handleFitAction(action: 'trim-fit' | 'undo-fit') {
   if (action === 'undo-fit' && lastTrim) {
     applyPreset(lastTrim.undo)
     lastTrim = undefined
-  } else if (action === 'trim-fit' && fit.verdict === 'over' && fit.trim_actions.length && !lastTrim) {
+  } else if (action === 'trim-fit' && canTrim(fit)) {
     const tier = lowerTier(fit)
     clearPresetHistory()
     const { apply, undo } = tier ? { apply: tier, undo: presetUndo(tier) }
       : trimEdits(state.config, fitValues(), fit.trim_actions)
     applyPreset(apply)
-    lastTrim = { signature: signature(), dataDir: state.config.paths.dataDir, undo }
+    lastTrim = { context: trimContext(), signature: fitSignature(state.hardware, state.config, fitValues()), apply, undo }
   }
   views.updateQuickGraphics()
 }

@@ -368,6 +368,10 @@ export function rowShortcut(event: KeyboardEvent): boolean {
     event.preventDefault()
     return true
   }
+  if (key === 'Enter' && event.repeat) {
+    event.preventDefault()
+    return true
+  }
   if (focused && !row.classList.contains('focused') && /^(Arrow|Enter|r$)/i.test(key)) showRow(row)
   if (key === 'ArrowUp' || key === 'ArrowDown') {
     const preset = key === 'ArrowUp' && index === 0 && document.querySelector<HTMLElement>('.look[tabindex="0"]')
@@ -383,15 +387,22 @@ export function rowShortcut(event: KeyboardEvent): boolean {
     if (key === 'Enter') {
       const list = row.querySelector<HTMLSelectElement>('.picker select')
       const toggle = row.querySelector<HTMLInputElement>('.switch input')
-      const action = row.querySelector<HTMLElement>(
-        '[data-kb-capture], .sub-link, [data-pick], button:not(.revert-btn), input',
-      )
+      const action = row.querySelector<HTMLElement>('[data-kb-capture], .sub-link, [data-pick]')
+        ?? row.querySelector<HTMLElement>('button:not(.revert-btn, [data-kb-remove], [data-clear-path]), input')
       if (list) {
+        if (list.disabled) return false
         list.focus({ preventScroll: true })
         list.showPicker?.()
       } else if (toggle) toggle.click()
-      else if (action instanceof HTMLInputElement) action.focus()
-      else action?.click()
+      else {
+        const items = choices(row)
+        if (items.length) {
+          const enabled = items.filter(item => !item.disabled)
+          const current = enabled.find(checked) ?? enabled[0]
+          current?.focus({ preventScroll: true })
+        } else if (action instanceof HTMLInputElement) action.focus()
+        else action?.click()
+      }
     } else
       stepRow(
         row,

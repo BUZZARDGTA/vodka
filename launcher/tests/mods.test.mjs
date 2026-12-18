@@ -46,6 +46,15 @@ test('Mods safely renders every language and keeps file actions tied to their or
   await setLanguage('en')
 })
 
+test('the active headline excludes shadowed duplicates and conflicting native mods', () => {
+  const list = fixture()
+  list.noMods = false
+  list.mods.push({ name: '<x>&.asi', enabled: true, path: 'other/<x>&.asi', folder: 'other' })
+  const html = renderMods(list, 'other', false, false)
+  assert.match(html, /<h1>1 of 3 mods are on<\/h1>/)
+  assert.match(html, /Duplicate name/)
+})
+
 test('busy state prevents changes but leaves browsing and refresh available', () => {
   const list = fixture()
   const html = renderMods(list, 'other', false, true)

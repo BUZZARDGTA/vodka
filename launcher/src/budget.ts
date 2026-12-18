@@ -52,14 +52,29 @@ export type VramObserved = ReturnType<typeof signatureFields> & {
   maxPressureLevel: number; overTargetSamples: number; totalSamples: number
 }
 
+export function fitHardware(hw: Hardware | undefined) {
+  return [hw?.gpu, hw?.driverVersion, hw?.arch, hw?.vendorId, hw?.vramBytes]
+}
+
 export function fitSignature(hw: Hardware | undefined, config: Config, values: Values): string {
-  return JSON.stringify([hw?.gpu, hw?.driverVersion, hw?.arch, hw?.vendorId, hw?.vramBytes,
+  return JSON.stringify([...fitHardware(hw),
     signatureFields(hw, config.launch, { ...values, ...config.linux?.pins })])
 }
 
 const clamp = (value: number, low: number, high: number) => Math.max(low, Math.min(value, high))
 // Match Rust f64::round, including negative half-MiB adjustments.
 const round = (value: number) => Math.sign(value) * Math.round(Math.abs(value))
+
+// Match pager::auto_category_target, including its 64 KiB alignment. Only
+// fall back to the process budget for the size check if VRAM is unknown.
+function autoStreamMiB(bytes: number, budget: number, nvidiaWine: boolean, x: boolean) {
+  const physical = bytes / 2 ** 20 || budget
+  const available = Math.min(physical, budget)
+  if (available <= 0 || (!nvidiaWine && physical >= m.split)) return x ? m.stream_x : m.stream_s
+  const divisor = nvidiaWine ? m.stream_wine_divisor : m.stream_divisor
+  const cap = nvidiaWine ? m.stream_wine_cap_mib : m.stream_cap_mib
+  return Math.min(Math.floor(available * 16 / divisor) / 16, cap)
+}
 
 function measure(hw: Hardware | undefined, launch: LaunchOptions, values: Values, linux: boolean, observedBudget: number): ConfigFit {
   const arch = hw?.arch ?? 'unknown'
@@ -94,7 +109,7 @@ function measure(hw: Hardware | undefined, launch: LaunchOptions, values: Values
   if (s.textureDetail === '1 level down') base -= m.texture_one[tier]
   if (s.textureDetail === '2 levels down') base -= m.texture_two[tier]
   if (s.streamBudget > 0) {
-    const auto = tier === 0 ? Math.floor(budget / m.stream_divisor) : x ? m.stream_x : m.stream_s
+    const auto = autoStreamMiB(hw?.vramBytes ?? 0, budget, linux && nvidia, x)
     base += clamp(round((s.streamBudget - auto) * m.stream_percent / 100), m.stream_min, m.stream_max)
   }
   if (s.keptMipsMb > 0) {

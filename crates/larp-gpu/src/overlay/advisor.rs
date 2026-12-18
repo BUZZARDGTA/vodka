@@ -476,7 +476,17 @@ impl Config {
         let uncompacted = crate::vendor::vram_model_uncompacted_pool(arch, crate::cardmem::observed_vendor());
         let model = vram::model();
         let budget = model.budget(0, (budget >> 20) as i64, s.card_budget);
-        model.costs(&s, budget, !uncompacted, uncompacted).total()
+        let adapter = vram::Adapter {
+            dedicated_bytes: if s.stream_budget > 0 {
+                crate::host::host().map_or(0, |host| host.adapter_memory())
+            } else {
+                0
+            },
+            nvidia: !uncompacted,
+            amd: uncompacted,
+            nvidia_wine: crate::vendor::policy().limit_pager_budget,
+        };
+        model.costs(&s, budget, adapter).total()
     }
 
     fn fit(&self, budget: u64, arch: &str) -> &'static str {

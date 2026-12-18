@@ -105,7 +105,7 @@ pub(super) fn edit(s: &mut State, item: Item, action: Action, now: Instant) -> b
             return true;
         }
         Item::Control(Id::Bind(i)) if action == Action::Press => {
-            s.menu.rebind = Some(Rebind { control_idx: i, wait_release: true, ignored: Vec::new() });
+            s.menu.rebind = Some(Rebind { control_idx: i, wait_release: true, ..Default::default() });
             s.menu.repeat = None;
             s.menu.status = None;
             return true;

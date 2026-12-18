@@ -380,6 +380,8 @@ function wireEvents(): void {
         if (event.key !== 'Escape' && event.target instanceof Element && event.target.closest('#notice button')) return
         event.preventDefault()
         event.stopPropagation()
+        // Holding the Enter that opened capture must not bind it.
+        if (event.key === 'Enter' && event.repeat) return
         if (event.key === 'Escape') {
           state.capturingBind = null
           drawSettingsTabContent()

@@ -601,14 +601,16 @@
 }
 .looks {
   display: flex;
-  gap: 7px;
-  height: 52px;
+  flex-wrap: wrap;
+  gap: 9px 7px;
   padding: 0 6px;
   margin-bottom: 30px;
 }
 .looks .look {
-  flex: 1 1 0;
-  min-width: min-content;
+  flex: 1 1 max-content;
+  min-width: 0;
+  max-width: 100%;
+  min-height: 52px;
   position: relative;
   overflow: hidden;
   padding-inline: 20px 8px;
@@ -631,13 +633,12 @@
   position: relative;
   transform: skewX(12deg);
   font:
-    italic 900 20px/52px Archivo,
+    italic 900 20px/1.2 Archivo,
     var(--font-sans);
   font-stretch: 118%;
   letter-spacing: -0.01em;
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
+  white-space: normal;
+  overflow-wrap: anywhere;
 }
 .look canvas {
   position: absolute;
@@ -649,6 +650,8 @@
   pointer-events: none;
 }
 .looks .look.custom {
+  display: flex;
+  align-items: center;
   flex: 0 1 auto;
   min-width: 146px;
   padding-inline-end: 20px;

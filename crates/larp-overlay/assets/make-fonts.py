@@ -1,7 +1,6 @@
 """Rebuild the overlay fonts from the launcher's Archivo. Requires fonttools[woff] (tested with 4.66.0)."""
 
 from pathlib import Path
-from shutil import copyfile
 
 from fontTools import subset
 from fontTools.ttLib import TTFont, newTable
@@ -93,6 +92,7 @@ def make_face(face, weight, width):
 
 
 if __name__ == "__main__":
-    copyfile(SOURCE / "OFL.txt", HERE / "OFL.txt")
+    lines = (SOURCE / "OFL.txt").read_text(encoding="utf-8").splitlines()
+    (HERE / "OFL.txt").write_text("".join(line.rstrip() + "\n" for line in lines), encoding="utf-8", newline="\n")
     for face in FACES:
         make_face(*face)

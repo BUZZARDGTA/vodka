@@ -181,10 +181,13 @@ test('Recommended settings clear Pro when switching to Series S and preserve ord
     app.tab = 'System'
     app.setupResults = {}
     app.renderPane = () => {}
+    let cleared = false
+    app.clearTrimUndo = () => { cleared = true }
     app.applyConsoleProfile(pro ? 'ps5-pro' : 'series-x')
     if (!pro) Object.assign(app.values, { bvh_quality: 'high', ray_reconstruction: 'on', reflex: 'boost' })
     app.hardware.vramBytes = 8 * 2 ** 30
     assert.equal(await app.applySetupFix('preset'), true)
+    assert.equal(cleared, true)
     assert.equal(app.activeConsoleProfile(), 'series-s')
     assert.equal(app.settingValue('bvh_quality'), pro ? 'default' : 'high')
     assert.equal(app.settingValue('ray_reconstruction'), pro ? 'default' : 'on')

@@ -477,11 +477,15 @@ fn alert_key_waits_for_the_settings_menu() {
     crate::settings::load(path.clone());
     assert_eq!(advisor::mode(), advisor::Mode::Always);
     let key = |virtual_key| KeyState { virtual_key, ..Default::default() };
-    let press = |keys: &[u8]| {
+    let poll = |keys: &[u8]| {
         let keys = keys.iter().map(|&vk| key(vk)).collect();
         let (_, left) = hotkeys_and_menu(PadState::default(), keys, Default::default(), false);
-        hotkeys_and_menu(PadState::default(), Vec::new(), Default::default(), false);
         left.into_iter().map(|k| k.virtual_key).collect::<Vec<_>>()
+    };
+    let press = |keys: &[u8]| {
+        let left = poll(keys);
+        poll(&[]);
+        left
     };
     // F10 open: F11 is the menu's (its key rebinding hears it), never
     // the advisor's or the title's.
@@ -491,6 +495,10 @@ fn alert_key_waits_for_the_settings_menu() {
     for vk in [0x09; 3].into_iter().chain(downs).chain([0x0d]) {
         assert!(press(&[vk]).is_empty());
     }
+    // Fullscreen must leave the rebind listening for F11 even if Alt lifts first.
+    assert!(poll(&[0xA4]).is_empty());
+    assert!(poll(&[0xA4, 0x0D]).is_empty());
+    assert!(press(&[0x0D]).is_empty());
     assert_eq!(press(&[ALERT_KEY]), Vec::<u8>::new());
     assert_eq!(mnk::format_binding(mnk::CONTROLS[0].key), advisor::DISMISS_KEY);
     assert_eq!(advisor::status(), "");
@@ -534,6 +542,10 @@ fn menu_chord(pads: &[Option<PadState>; PADS], hid: Option<PadState>) -> bool {
     pads.iter().chain([&hid]).flatten().any(|pad| pad.buttons & (VIEW | MENU) == (VIEW | MENU))
 }
 
+pub(crate) fn is_alt(vk: u8) -> bool {
+    matches!(vk, 0x12 | 0xA4 | 0xA5)
+}
+
 /// Menu inputs held on the host's pads (joined) and keyboard.
 fn menu_held(pad: &PadState, keys: &[KeyState], back: u32, chord: bool) -> u32 {
     use crate::settings as menu;
@@ -565,16 +577,26 @@ fn menu_held(pad: &PadState, keys: &[KeyState], back: u32, chord: bool) -> u32 {
         .iter()
         .filter(|(vk, _)| keys.iter().any(|k| k.virtual_key == *vk))
         .fold(0, |all, (_, action)| all | action);
-    // Choose the direction once per Tab press. Releasing Shift first must
-    // not create a second edge and put the player back on the original page.
-    thread_local! { static TAB: std::cell::Cell<u32> = const { std::cell::Cell::new(0) }; }
-    if !keys.iter().any(|k| k.virtual_key == 0x09) {
-        TAB.set(0);
-    } else if TAB.get() == 0 {
-        let shift = keys.iter().any(|k| matches!(k.virtual_key, 0x10 | 0xA0 | 0xA1));
-        TAB.set(if shift { menu::PREV_PAGE } else { menu::NEXT_PAGE });
+    // Fullscreen owns Enter until it lifts. Mask only keyboard confirmation,
+    // before joining the controller buttons below.
+    thread_local! { static FULLSCREEN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) }; }
+    let alt = keys.iter().any(|k| is_alt(k.virtual_key));
+    FULLSCREEN.set(held & menu::CONFIRM != 0 && (alt || FULLSCREEN.get()));
+    if FULLSCREEN.get() {
+        held &= !menu::CONFIRM;
     }
-    held |= TAB.get();
+    // Latch the direction (or no action for Alt+Tab) until Tab is released.
+    // Releasing Shift or Alt first must not create another page change.
+    thread_local! { static TAB: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) }; }
+    if !keys.iter().any(|k| k.virtual_key == 0x09) {
+        TAB.set(None);
+    } else if alt {
+        TAB.set(Some(0));
+    } else if TAB.get().is_none() {
+        let shift = keys.iter().any(|k| matches!(k.virtual_key, 0x10 | 0xA0 | 0xA1));
+        TAB.set(Some(if shift { menu::PREV_PAGE } else { menu::NEXT_PAGE }));
+    }
+    held |= TAB.get().unwrap_or_default();
     held |= BUTTONS.iter().filter(|(bit, _)| pad.buttons & bit != 0).fold(0, |all, (_, action)| all | action);
     // The left stick as a d-pad.
     for (on, action) in [(pad.left_y > 0.5, menu::UP), (pad.left_y < -0.5, menu::DOWN), (pad.left_x < -0.5, menu::LEFT), (pad.left_x > 0.5, menu::RIGHT)] {
@@ -600,6 +622,20 @@ fn menu_page_and_reset_shortcuts() {
         assert_eq!(held(0, &[shift]), 0);
         assert_eq!(held(0, &[shift, 0x09]), PREV_PAGE);
         assert_eq!(held(0, &[0x09]), PREV_PAGE);
+    }
+    for alt in [0x12, 0xA4, 0xA5] {
+        assert_eq!(held(0, &[alt, 0x0D]), 0);
+        assert_eq!(held(0, &[0x0D]), 0);
+        assert_eq!(held(A, &[0x0D]), crate::settings::CONFIRM);
+        assert_eq!(held(0, &[]), 0);
+        assert_eq!(held(0, &[0x0D]), crate::settings::CONFIRM);
+        assert_eq!(held(0, &[alt]), 0);
+        assert_eq!(held(0, &[alt, 0x09]), 0);
+        assert_eq!(held(0, &[0x09]), 0);
+        assert_eq!(held(0, &[]), 0);
+        assert_eq!(held(0, &[alt, 0x10, 0x09]), 0);
+        assert_eq!(held(0, &[]), 0);
+        assert_eq!(held(0, &[0x09]), NEXT_PAGE);
     }
     assert_eq!(held(0, &[0x2E]), RESET);
     assert_eq!(held(X, &[]), RESET);

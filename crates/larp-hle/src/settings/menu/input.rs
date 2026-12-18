@@ -1,14 +1,28 @@
 //! Edges, repeat and capture for a single GameInput poll.
 
 use super::*;
-use crate::modules::gameinput::mnk;
+use crate::modules::gameinput::{is_alt, mnk};
 use crate::settings::state;
 
 impl Rebind {
     pub(super) fn next_key(&mut self, raw_vks: &[u8]) -> Option<u8> {
         self.ignored.retain(|key| raw_vks.contains(key));
+        if raw_vks.contains(&0x0D) && raw_vks.iter().copied().any(is_alt) {
+            // Ignore both halves of the fullscreen shortcut until each lifts.
+            self.pending_alt = None;
+            for &vk in raw_vks {
+                if (vk == 0x0D || is_alt(vk)) && !self.ignored.contains(&vk) {
+                    self.ignored.push(vk);
+                }
+            }
+        }
         let mut fresh = raw_vks.iter().copied().filter(|vk| *vk != 0 && !self.ignored.contains(vk));
-        fresh.clone().find(|&vk| !matches!(vk, 0x10..=0x12 | 0xA0..=0xA5)).or_else(|| fresh.next())
+        let key = fresh.clone().find(|&vk| !matches!(vk, 0x10..=0x12 | 0xA0..=0xA5)).or_else(|| fresh.next());
+        if key.is_some_and(is_alt) {
+            self.pending_alt = key;
+            return None;
+        }
+        key.or_else(|| self.pending_alt.take())
     }
 }
 
@@ -49,6 +63,7 @@ pub(super) fn suspend_at(s: &mut State, now: Instant) {
     s.menu.held = !0;
     s.menu.repeat = None;
     let mut dirty = mouse::poll(s, None, now) | act(s, Action::Release, now);
+    dirty |= std::mem::take(&mut s.menu.armed);
     if s.menu.rebind.take().is_some() {
         mnk::set_capturing_rebind(false);
         s.menu.report(Ok(()), "Rebind cancelled.");

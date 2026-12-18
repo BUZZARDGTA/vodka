@@ -203,7 +203,7 @@ fn reopening_cancels_the_previous_hold_and_a_new_back_press_is_not_the_old_one()
 fn escape_cancels_even_when_confirm_releases_in_the_same_poll() {
     for confirm in [0, CONFIRM] {
         let mut s = open_menu();
-        s.menu.rebind = Some(Rebind { control_idx: 0, wait_release: true, ignored: Vec::new() });
+        s.menu.rebind = Some(Rebind { wait_release: true, ..Default::default() });
         assert!(poll(&mut s, CONFIRM, true, &[0x0d]));
         assert!(poll(&mut s, confirm | BACK, true, &[0x1b]));
         assert!(s.menu.open && s.menu.rebind.is_none());
@@ -289,9 +289,26 @@ fn escape_beats_a_fresh_key_and_click_on_release_or_during_rebind() {
 }
 
 #[test]
+fn rebind_skips_fullscreen_in_either_release_order_but_accepts_standalone_keys() {
+    for alt in [0x12, 0xA4, 0xA5] {
+        for last in [alt, 0x0D] {
+            let mut rb = Rebind::default();
+            assert_eq!(rb.next_key(&[alt]), None);
+            assert_eq!(rb.next_key(&[alt, 0x0D]), None);
+            assert_eq!(rb.next_key(&[last]), None);
+            assert_eq!(rb.next_key(&[]), None);
+            assert_eq!(rb.next_key(&[0x0D]), Some(0x0D));
+        }
+        let mut rb = Rebind::default();
+        assert_eq!(rb.next_key(&[alt]), None);
+        assert_eq!(rb.next_key(&[]), Some(alt));
+    }
+}
+
+#[test]
 fn rebind_ignores_preexisting_keys_and_f10_can_always_close() {
     let mut s = open_menu();
-    s.menu.rebind = Some(Rebind { control_idx: 0, wait_release: true, ignored: Vec::new() });
+    s.menu.rebind = Some(Rebind { wait_release: true, ..Default::default() });
     assert!(poll(&mut s, CONFIRM, true, &[0x0d, b'W']));
     assert!(poll(&mut s, 0, true, b"W"));
     let rb = s.menu.rebind.as_mut().unwrap();
@@ -309,7 +326,7 @@ fn rebind_ignores_preexisting_keys_and_f10_can_always_close() {
     assert!(!s.menu.open);
     for wait_release in [false, true] {
         let mut s = open_menu();
-        s.menu.rebind = Some(Rebind { control_idx: 0, wait_release, ignored: Vec::new() });
+        s.menu.rebind = Some(Rebind { wait_release, ..Default::default() });
         assert!(poll(&mut s, CONFIRM | TOGGLE, true, &[0x0d, 0x79]));
         assert!(!s.menu.open && s.menu.rebind.is_none());
         s.menu.swallow.as_mut().unwrap().deadline = Instant::now();
@@ -707,11 +724,28 @@ fn a_setting_that_only_appeared_is_not_edited_when_the_change_before_it_is_not_s
 }
 
 #[test]
+fn losing_focus_disarms_the_keyboard_reset_and_refreshes_its_prompt() {
+    if !isolated(&[]) { return }
+    let mut s = menu_with_options();
+    s.menu.armed = true;
+    select(&mut s, Tab::KeyBindings, Item::Control(Id::ResetDefaults));
+    let prompt = |s: &State| {
+        let view = s.menu.shown.as_ref().unwrap();
+        let Row::Setting(row) = &view.rows[view.selected] else { panic!() };
+        row.control.clone()
+    };
+    assert_eq!(prompt(&s), Control::Button("Press again to reset".into()));
+    input::suspend_at(&mut s, Instant::now());
+    assert!(s.menu.open && !s.menu.armed);
+    assert_eq!(prompt(&s), Control::Button("Reset".into()));
+}
+
+#[test]
 fn losing_focus_ends_a_rebind_and_ignores_what_is_still_held_on_return() {
     if !isolated(&[]) { return }
     let mut s = menu_with_options();
     select(&mut s, Tab::KeyBindings, Item::Control(Id::Bind(0)));
-    s.menu.rebind = Some(Rebind { control_idx: 0, wait_release: false, ignored: Vec::new() });
+    s.menu.rebind = Some(Rebind::default());
     input::suspend_at(&mut s, Instant::now());
     assert!(s.menu.open && s.menu.rebind.is_none());
     let page = s.menu.page;

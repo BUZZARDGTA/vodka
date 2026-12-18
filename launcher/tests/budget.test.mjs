@@ -12,7 +12,7 @@ registerHooks({
     return next(specifier === './controls' ? specifier + '.ts' : specifier, context)
   },
 })
-const { evaluateConfigFit, fitSignature, trimEdits, presetAdvice } = await import('../src/budget.ts')
+const { evaluateConfigFit, fitHardware, fitSignature, trimEdits, presetAdvice } = await import('../src/budget.ts')
 const cases = JSON.parse(readFileSync(new URL('budget-cases.json', import.meta.url)))
 const config = (launch = {}) => ({
   launch: { console: 'series-s', resolution: 'default', dlssPreset: 'default', dlssInt8: 'off', ...launch },
@@ -39,6 +39,11 @@ for (const c of cases) {
     assert.ok(fit.reasons.length <= 3)
     assert.equal(fit.reasons.length === 0, c.verdict === 'fits')
     assert.equal(fit.segments.reduce((sum, s) => sum + s.gb * 1024, 0), c.estimate)
+    if (c.wineEstimate != null) {
+      const wine = evaluateConfigFit(hw, { ...cfg, linux: { pins: {} } }, c.settings, observation)
+      assert.equal(wine.estimated_gb * 1024, c.wineEstimate)
+      assert.equal(wine.verdict, c.verdict)
+    }
   })
 }
 
@@ -91,6 +96,25 @@ test('Radeon estimates imported DLSS multi-frame settings as FSR 2x and preserve
       assert.equal(fit.estimated_gb, fsr.estimated_gb)
       assert.deepEqual(fit.segments, fsr.segments)
     }
+  }
+})
+
+test('manual streaming estimates use pager Auto by physical size, available budget and Wine policy', () => {
+  for (const [gb, budget, linux, streamBudget, delta] of [
+    [8, 7200, false, 3600, 0], [8, 7600, false, 3600, 0], [8, 6800, false, 3400, 0],
+    [8, 6801, false, 3405, 1], [10, 7200, false, 3977, 0], [12, 7200, false, 3600, -113],
+    [0, 7200, false, 3600, 0], [0, 11000, false, 3977, 0],
+    [8, 7200, true, 2400, 0], [8, 7200, true, 3600, 360], [12, 11000, true, 3000, 0],
+    [8, 10000, true, 2730, 0], [8, 7201, true, 2405, 1],
+  ]) {
+    const hw = { ...ampere, gpu: 'RTX', driverVersion: '1', vramBytes: gb * 2 ** 30 }
+    const observation = { schema: 1, windows: 3, gpu: hw.gpu, driverVersion: '1', medianBudgetMb: budget }
+    const cfg = config()
+    if (linux) cfg.linux = { pins: {} }
+    const auto = evaluateConfigFit(hw, cfg, {}, observation)
+    cfg.launch.streamBudget = streamBudget
+    const manual = evaluateConfigFit(hw, cfg, {}, observation)
+    assert.equal((manual.estimated_gb - auto.estimated_gb) * 1024, delta, JSON.stringify({ gb, budget, linux, streamBudget }))
   }
 })
 
@@ -147,7 +171,7 @@ const view = modules.find(file => file.fileName === 'vram-fit.ts')
 const presets = modules.find(file => file.fileName === 'graphics-presets.ts')
 const graphics = presets.statements.filter(node => !ts.isImportDeclaration(node))
 const profileHandlers = statements.filter(node => ts.isFunctionDeclaration(node) &&
-  ['profileEditBlocked', 'editProfile', 'profileError', 'isBusyProcess'].includes(node.name?.text))
+  ['profileEditBlocked', 'editProfile', 'profileError', 'isBusyProcess', 'applySetupFix', 'recommendedPreset'].includes(node.name?.text))
 const script = launcherScript([...view.statements.filter(node => !ts.isImportDeclaration(node)), ...graphics, ...profileHandlers]
   .map(node => node.getText().replace(/^export /, '')).join('\n'))
 
@@ -156,7 +180,7 @@ function fixture() {
     config: config({ console: 'series-x', dlssPreset: 'M' }), hardware: ampere, hardwarePending: false,
     isNvidiaGpu: () => true, dlssFgStackState: () => ({}), t: String, refreshSettingsViewPreservingFocus() {},
     settingValue: key => app.pendingSettingWrites[key] ?? app.values[key] ?? 'default',
-    settingsLoaded: true, values: { ...stacked }, pendingSettingWrites: {}, writes: [], evaluateConfigFit, trimEdits, fitSignature,
+    settingsLoaded: true, values: { ...stacked }, pendingSettingWrites: {}, writes: [], evaluateConfigFit, trimEdits, fitHardware, fitSignature,
     tx: (key, ...params) => key.replace(/\{(\d+)\}/g, (_, index) => params[index]), icons: { close: 'X' },
     getLanguage: () => 'en', updateQuickGraphics() {}, saveConfig: async () => {},
     flushSettingWrites() { app.writes.push(app.pendingSettingWrites); app.pendingSettingWrites = {} },
@@ -194,7 +218,65 @@ test('a partial trim leaves the warning in the meter and the confirmation with U
   app.handleFitAction('trim-fit')
   assert.match(app.renderFitBar(app.currentFit()), /Likely too much/)
   assert.match(app.renderFitHint(), /Graphics settings trimmed\..*undo-fit/s)
+  assert.doesNotMatch(app.renderFitHint(), /trim-fit/)
   assert.doesNotMatch(app.renderFitHint(), /Likely too much/)
+})
+
+test('an untouched partial tier trim keeps Undo even with more granular trims available', () => {
+  const app = fixture()
+  app.config = config({ resolution: '3840x2160', cardBudget: 5000 })
+  app.values = {}
+  app.applyGraphicsPreset('quality')
+  app.handleFitAction('trim-fit')
+  const fit = app.currentFit()
+  assert.equal(fit.verdict, 'over')
+  assert.ok(fit.trim_actions.length)
+  assert.match(app.renderFitHint(), /undo-fit/)
+  assert.doesNotMatch(app.renderFitHint(), /trim-fit/)
+  const writes = app.writes.length
+  app.handleFitAction('trim-fit')
+  assert.equal(app.writes.length, writes)
+})
+
+test('a new over-budget edit offers a second trim and Undo restores only that trim', () => {
+  const app = fixture()
+  app.handleFitAction('trim-fit')
+  assert.equal(app.currentFit().verdict, 'tight')
+  assert.match(app.renderFitHint(), /undo-fit/)
+  app.values.neural_rendering = 'on'
+  assert.equal(app.currentFit().verdict, 'over')
+  const before = structuredClone(app.values)
+  assert.match(app.renderFitHint(), /trim-fit/)
+  app.handleFitAction('trim-fit')
+  assert.notEqual(app.currentFit().verdict, 'over')
+  assert.match(app.renderFitHint(), /undo-fit/)
+  app.handleFitAction('undo-fit')
+  assert.deepEqual(app.values, before)
+})
+
+test('changing console after a Pro trim discards all Pro detail Undo fields', async () => {
+  for (const recommended of [true, false]) {
+    const app = fixture()
+    app.values = {}
+    app.config = config({ resolution: '2560x1440' })
+    app.applyConsoleProfile('ps5-pro')
+    app.applyGraphicsPreset('quality')
+    app.handleFitAction('trim-fit')
+    assert.equal(app.activeConsoleProfile(), 'series-x')
+    assert.match(app.renderFitHint(), /undo-fit/)
+    if (recommended) {
+      app.tab = 'System'
+      app.setupResults = {}
+      app.renderPane = () => {}
+      assert.equal(await app.applySetupFix('preset'), true)
+    } else app.config.launch.console = 'series-s'
+    assert.equal(app.activeConsoleProfile(), 'series-s')
+    assert.doesNotMatch(app.renderFitHint(), /undo-fit/)
+    const writes = app.writes.length
+    app.handleFitAction('undo-fit')
+    assert.equal(app.writes.length, writes)
+    assert.equal(app.settingValue('bvh_quality'), 'default')
+  }
 })
 
 test('only over offers a trim and never from temporary startup values', () => {
@@ -238,7 +320,7 @@ test('only over offers a trim and never from temporary startup values', () => {
   assert.match(bar, /Fits. Full texture detail./)
 })
 
-test('one click trim and Undo preserve intervening FPS edits and discard stale Undo', () => {
+test('one click trim and Undo preserve intervening FPS and frame generation edits', () => {
   const app = fixture()
   const original = structuredClone(app.config)
   app.handleFitAction('trim-fit')
@@ -256,9 +338,10 @@ test('one click trim and Undo preserve intervening FPS edits and discard stale U
   assert.ok(app.writes.every(batch => !('frame_rate' in batch)))
   app.handleFitAction('trim-fit')
   app.values.frame_generation = '2x'
-  assert.doesNotMatch(app.renderFitHint(), /undo-fit/)
+  assert.match(app.renderFitHint(), /undo-fit/)
   app.handleFitAction('undo-fit')
-  assert.equal(app.values.frame_generation, '2x')
+  assert.deepEqual(app.values, { ...stacked, frame_rate: '40', frame_generation: '2x' })
+  assert.ok(!('frame_generation' in app.writes.at(-1)))
 })
 
 test('trim clears INT8 on the launch config, undo restores it', () => {
@@ -273,6 +356,18 @@ test('trim clears INT8 on the launch config, undo restores it', () => {
   assert.equal(app.currentFit().verdict, 'tight')
   app.handleFitAction('undo-fit')
   assert.equal(app.config.launch.dlssInt8, 'm-int8')
+  assert.equal(app.values.ray_reconstruction, 'on')
+})
+
+test('editing a trimmed launch option preserves that edit while Undo still restores RR', () => {
+  const app = fixture()
+  app.config = config({ console: 'series-x', dlssInt8: 'm-int8' })
+  app.values = { ray_reconstruction: 'on' }
+  app.handleFitAction('trim-fit')
+  assert.equal(app.config.launch.dlssInt8, 'off')
+  app.config.launch.dlssInt8 = 'l-perf'
+  app.handleFitAction('undo-fit')
+  assert.equal(app.config.launch.dlssInt8, 'l-perf')
   assert.equal(app.values.ray_reconstruction, 'on')
 })
 
@@ -414,6 +509,43 @@ test('Series S at Max FPS still offers granular Trim and Undo when over budget',
   app.handleFitAction('undo-fit')
   assert.deepEqual(app.values, original)
   assert.equal(app.currentFit().verdict, 'over')
+})
+
+test('tier Undo skips manual draw, LOD, crowd and traffic edits, including pending writes', () => {
+  const app = fixture()
+  app.values = {}
+  app.config = config({ resolution: '3840x2160' })
+  app.applyConsoleProfile('ps5-pro')
+  app.applyGraphicsPreset('quality')
+  app.handleFitAction('trim-fit')
+  assert.equal(app.graphicsPresets().find(app.matchesPreset).id, 'max-fps')
+  const edits = { lod_scale: '75%', crowd_density: '50%', traffic_density: '75%' }
+  Object.assign(app.values, edits)
+  app.pendingSettingWrites.draw_scale = '80%'
+  assert.match(app.renderFitHint(), /undo-fit/)
+  app.handleFitAction('undo-fit')
+  assert.equal(app.activeConsoleProfile(), 'ps5-pro')
+  assert.equal(app.values.texture_detail, 'full')
+  assert.equal(app.values.upscaler_mode, 'quality')
+  assert.equal(app.writes.at(-1).draw_scale, '80%')
+  for (const [key, value] of Object.entries(edits)) {
+    assert.equal(app.values[key], value)
+    assert.ok(!(key in app.writes.at(-1)))
+  }
+})
+
+test('Undo disappears after all actual trim changes are replaced, even if the tier wrote unchanged defaults', () => {
+  const app = fixture()
+  app.values = {}
+  app.config = config({ resolution: '3840x2160', cardBudget: 6900 })
+  app.applyGraphicsPreset('quality')
+  const original = { ...app.values }
+  app.handleFitAction('trim-fit')
+  assert.match(app.renderFitHint(), /undo-fit/)
+  app.values = original
+  assert.doesNotMatch(app.renderFitHint(), /undo-fit/)
+  app.handleFitAction('undo-fit')
+  assert.equal(app.writes.length, 2)
 })
 
 test('Trim simulates whole profile and tier steps and restores both with one Undo', () => {
