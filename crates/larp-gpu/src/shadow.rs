@@ -2266,7 +2266,7 @@ fn direct_slab_uploads_preserve_adjacent_objects_and_descriptor_bounds() {
             let object = Object::new(bytes.as_ptr() as usize, bytes.len(), 0, 0, Heap::Coherent, false, false);
             let shadow = Arc::new(Shadow::uploaded_copy(object).expect("uploaded copy"));
             assert!(shadow.direct_slab.is_some() && shadow.object_direct.is_none());
-            owned_upload(&shadow, Upload::First);
+            owned_upload(shadow.clone(), Upload::First);
             (bytes, shadow)
         };
         let (_first_bytes, first) = upload(0x35);
@@ -4593,7 +4593,7 @@ pub(crate) fn object_written(object: &Arc<crate::bufobj::Object>) -> crate::bufo
     };
     match shadow {
         Some(shadow) => {
-            owned_upload(&shadow, Upload::Written);
+            owned_upload(shadow, Upload::Written);
             crate::bufobj::Closed::Sent
         }
         None => crate::bufobj::Closed::BeforeUse,
@@ -4613,7 +4613,7 @@ pub(crate) fn taken_written(start: u64) -> Option<bool> {
         .find(|e| e.taken)
         .and_then(|e| e.shadow.clone().filter(|s| s.taken));
     if let Some(shadow) = made {
-        owned_upload(&shadow, Upload::Written);
+        owned_upload(shadow, Upload::Written);
         return Some(true);
     }
     let shadow = {
@@ -4627,7 +4627,7 @@ pub(crate) fn taken_written(start: u64) -> Option<bool> {
             }
         }
     };
-    owned_upload(&shadow, Upload::Written);
+    owned_upload(shadow, Upload::Written);
     Some(true)
 }
 
@@ -4644,7 +4644,7 @@ pub(crate) fn readback_written(start: u64) -> bool {
         .find(|e| e.taken)
         .and_then(|e| e.shadow.clone().filter(|s| s.readback.is_some()));
     if let Some(shadow) = made {
-        owned_upload(&shadow, Upload::Readback);
+        owned_upload(shadow, Upload::Readback);
         return true;
     }
     let shadow = {
@@ -4660,7 +4660,7 @@ pub(crate) fn readback_written(start: u64) -> bool {
             }
         }
     };
-    owned_upload(&shadow, Upload::Readback);
+    owned_upload(shadow, Upload::Readback);
     true
 }
 
@@ -4800,12 +4800,12 @@ fn first_sends(
 /// queued in one section of [`OWNED_SENDS`]: a later upload holds later
 /// bytes, whichever threads make them. Upload memory is made with the lock
 /// let go (`crate::staging`): the submitting thread waits for this lock.
-fn owned_upload(shadow: &Arc<Shadow>, why: Upload) {
+fn owned_upload(shadow: Arc<Shadow>, why: Upload) {
     // `LARP_OBJECT_DIRECT`: a close's bytes written in place where the marks
     // allow it (falls through to the queued upload otherwise).
     if matches!(why, Upload::Written)
         && shadow.object_direct.is_some()
-        && let Some(write) = objdirect::begin(shadow, crate::bufobj::Sent::Close)
+        && let Some(write) = objdirect::begin(&shadow, crate::bufobj::Sent::Close)
     {
         write.finish();
         return;
@@ -4826,7 +4826,7 @@ fn owned_upload(shadow: &Arc<Shadow>, why: Upload) {
                 match want.make_for_close() {
                     Some(m) => made = Some(m),
                     None => {
-                        no_upload(shadow);
+                        no_upload(&shadow);
                         return;
                     }
                 }
@@ -4879,7 +4879,7 @@ fn write_object(object: &crate::bufobj::Object, why: crate::bufobj::Sent, into: 
 fn owned_upload_held(
     mut sends: std::sync::MutexGuard<'static, Sends>,
     piece: crate::staging::Piece,
-    shadow: &Arc<Shadow>,
+    shadow: Arc<Shadow>,
     why: Upload,
 ) {
     let len = shadow.len;
@@ -4919,8 +4919,10 @@ fn owned_upload_held(
         }
     }
     let dst_at = shadow.base_offset();
-    sends.sends.push(OwnedSend { copy: shadow.clone(), upload, dst_at, offset, len, arena });
-    objdirect::queued(shadow);
+    // A close transfers its lookup reference to the queue. Only first use
+    // needs another reference because lookup also returns the copy.
+    objdirect::queued(&shadow);
+    sends.sends.push(OwnedSend { copy: shadow, upload, dst_at, offset, len, arena });
     OWNED_WAITING.store(true, Ordering::Release);
 }
 
@@ -5034,6 +5036,31 @@ pub(crate) fn try_find(address: u64, len: u64) -> Result<Option<Arc<Shadow>>, Up
     Ok(try_found(address, len)?.map(Found::shared))
 }
 
+// A dedicated piece buffer may end midway through its last reserved slot.
+// Preserve the exact answer for padding and overlong asks without extending
+// the memo's reusable range beyond the backing resource.
+fn piece_span((start, len): (u64, u64), address: u64, end: u64) -> (u64, u64, u64) {
+    let limit = start.saturating_add(len);
+    if start <= address && end <= limit {
+        (start, limit, limit)
+    } else {
+        (address, address.saturating_add(1), end)
+    }
+}
+
+#[test]
+fn piece_memo_covers_only_the_published_buffer() {
+    let start = 0x1_0000;
+    let len = crate::pieces::LARGE + 0x1_0000;
+    let limit = start + len;
+    for at in [start, start + 256, start + crate::pieces::LARGE, limit - 1] {
+        assert_eq!(piece_span((start, len), at, at + 1), (start, limit, limit));
+    }
+    for (at, end) in [(limit - 16, limit + 1), (limit, limit + 1), (limit + 16, limit + 32)] {
+        assert_eq!(piece_span((start, len), at, end), (at, at + 1, end));
+    }
+}
+
 /// Like [`find`], also returning the valid address span `(from, until, end)`
 /// over which the same registered non-object buffer answers any query
 /// `[a, a + l)` with `from <= a < until` and `a + l <= end` until `stage::seq()`
@@ -5047,8 +5074,12 @@ pub(crate) fn try_find_with_span(
 ) -> Result<Option<(Arc<Shadow>, u64, u64, u64)>, UploadUnavailable> {
     let Some(end) = address.checked_add(len.max(1)) else { return Ok(None) };
     if crate::pieces::holds(address, len) {
-        return Ok(crate::pieces::answer(address)
-            .map(|s| (s, address, address.saturating_add(1), end)));
+        return Ok(crate::pieces::answer(address).map(|s| {
+            // All offsets in a piece buffer share one shadow. Slot publication
+            // and retirement invalidate the draw memo under the slot lock.
+            let (from, until, limit) = piece_span(s.span(), address, end);
+            (s, from, until, limit)
+        }));
     }
     #[cfg(feature = "diagnostics")]
     if crate::pager::in_arena(address as usize, 1) {
@@ -5721,7 +5752,7 @@ fn lookup(address: u64, len: u64, end: u64) -> Result<Option<Arc<Shadow>>, Uploa
             drop(map);
             match (direct, sends) {
                 (Some(write), _) => write.finish(),
-                (_, Some((sends, piece))) => owned_upload_held(sends, piece, copy, Upload::First),
+                (_, Some((sends, piece))) => owned_upload_held(sends, piece, copy.clone(), Upload::First),
                 _ => {}
             }
             if let Some(old) = old {
