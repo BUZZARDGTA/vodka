@@ -5,7 +5,7 @@ import { Script } from 'node:vm'
 import ts from 'typescript'
 import { launcherScript, statements } from './launcher-source.mjs'
 
-const names = ['pairKey', 'updateCoreMismatch', 'keepSelectedCore', 'drawCoreMismatch',
+const names = ['sameCoreMismatch', 'pairKey', 'updateCoreMismatch', 'keepSelectedCore', 'drawCoreMismatch',
   'resolveCoreMismatch', 'pickPath', 'changePath', 'savePath', 'saveConfig', 'refreshReady',
   'refreshPcChecks', 'refreshRuntimes', 'eligible', 'candidates', 'automaticRuntimeIds']
 const functions = statements.filter(node => ts.isFunctionDeclaration(node) && names.includes(node.name?.text))

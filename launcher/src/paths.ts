@@ -10,7 +10,7 @@ import { refreshSettings, saveConfig } from './persistence'
 import { el, pathIndicator } from './render'
 import { state, type CacheEdit } from './state'
 import { type Paths, type RuntimeStatus } from './types'
-import { drawCoreMismatch, keepSelectedCore, updateCoreMismatch } from './core-pairing'
+import { drawCoreMismatch, keepSelectedCore, sameCoreMismatch, updateCoreMismatch } from './core-pairing'
 import { views } from './views'
 import { invoke } from '@tauri-apps/api/core'
 import { open } from '@tauri-apps/plugin-dialog'
@@ -252,7 +252,7 @@ export async function resolveCoreMismatch(action: string): Promise<void> {
     } else if (action === 'switch' && pair.bundled) {
       // The ZIP may have been moved or replaced while the notice was open.
       const { mismatch } = await invoke<RuntimeStatus>('runtime_status', { larpExe: pair.selected })
-      if (state.coreMismatch !== pair || state.config.paths.larpExe !== pair.selected) return
+      if (!sameCoreMismatch(state.coreMismatch, pair) || state.config.paths.larpExe !== pair.selected) return
       if (mismatch?.bundled !== pair.bundled || mismatch.selectedBuild !== pair.selectedBuild ||
           mismatch.launcherBuild !== pair.launcherBuild) {
         await refreshRuntimes()
