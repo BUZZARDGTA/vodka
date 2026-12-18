@@ -2,7 +2,7 @@
 
 ## 0.7.8 - Independent graphics presets, VRAM feedback and ray-traced reflection fixes
 
-**Upgrade from v0.7.7.** Keep your shader cache. Across all 25,904 verified programs, only 190 NVIDIA shader outputs (99.3% unchanged) and 9 AMD shader outputs (99.97% unchanged) differ from v0.7.7, so compatible cached translations and driver pipelines stay reusable. Allow a brief first-launch pass to prepare the changed shaders.
+**Upgrade from v0.7.7.** Keep your shader cache. Across all 25,904 verified programs, 190 NVIDIA shader outputs (99.3% unchanged) and 9,073 to 9,863 AMD shader outputs (61.9% to 65.0% unchanged, due to the global AMD plain-branch terrain fix) differ from v0.7.7, so compatible cached translations and driver pipelines stay reusable. Allow a brief first-launch pass to prepare the changed shaders.
 
 ### Launcher and controls
 - The redesigned single-window launcher opens with H5 branding and the Dawn startup splash. Find resolution and HDR in **Settings → Display** and game, save and cache paths in **Settings → Launcher → Folders**. Simplify the wording across all 13 locales.
