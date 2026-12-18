@@ -328,7 +328,7 @@ function drawSettingsTabContent(): void {
   const notes = el('inspector-notes')
   if (notes) notes.innerHTML = renderInspectorNotes(filtering, host)
   if (sameView) {
-    if (selected && prevRowKey && selected.dataset.rowKey === prevRowKey && prevRowOffset !== null
+    if (prevScrollTop > 0 && selected && prevRowKey && selected.dataset.rowKey === prevRowKey && prevRowOffset !== null
         && typeof selected.getBoundingClientRect === 'function' && typeof host.getBoundingClientRect === 'function') {
       const nextHostRect = host.getBoundingClientRect()
       if (nextHostRect.height > 0) {

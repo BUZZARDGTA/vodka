@@ -486,3 +486,13 @@ test('renderInspectorNotes shows frame generation warnings and runtime callouts 
   assert.equal(s.renderInspectorNotes(true, { querySelector: () => ({}) }),
     '<div class="experimental-warning">openNR paused</div><div class="quick-runtime">Installing Streamline</div>')
 })
+
+test('index.html avoids inline <style> tags and Tauri CSP explicitly allows style-src-attr so VRAM bar inline styles always apply', () => {
+  const html = rust('../index.html')
+  const tauriConf = JSON.parse(rust('../src-tauri/tauri.conf.json'))
+  const settingsSrc = rust('../src/pages/settings.ts')
+  assert.doesNotMatch(html, /<style[\s>]/i)
+  assert.match(html, /<link\s+rel="stylesheet"\s+href="\/boot-splash\.css"/)
+  assert.match(tauriConf.app.security.csp, /style-src-attr\s+'unsafe-inline'/)
+  assert.match(settingsSrc, /if \(prevScrollTop > 0 && selected && prevRowKey/)
+})
