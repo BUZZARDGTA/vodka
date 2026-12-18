@@ -219,6 +219,7 @@ pub fn hooked() {
 
 /// Whether the heap is fed here (or is to be, once its title buffer is
 /// asked for): otherwise a hook has nothing to tell.
+#[inline]
 pub fn on() -> bool {
     HOOKED.load(Ordering::Relaxed) && !NOT_FED.load(Ordering::Acquire)
 }
@@ -1736,29 +1737,58 @@ const MAX_SHARDS: usize = 32;
 /// Whether [`CARDS_OWN`] holds any range: when not, an announcement skips it.
 static CARDS_OWN_ANY: AtomicBool = AtomicBool::new(false);
 
-fn shards() -> &'static [Mutex<Shard>] {
-    static SHARDS: OnceLock<Box<[Mutex<Shard>]>> = OnceLock::new();
+impl Shard {
+    fn new() -> Self {
+        Self {
+            staging: Staging::new("upload memory of the fed graphics heap", uploads_made),
+            queued: Vec::new(),
+            pending_small: Vec::new(),
+            scratch: Vec::new(),
+            pending_min_at: u64::MAX,
+            pending_max_end: 0,
+            counts: [0; 2 * EVENTS + 6],
+        }
+    }
+
+    /// Snapshot and number a small write under the same shard lock. If
+    /// scratch is full the caller stages it without dropping that lock.
+    #[inline]
+    fn snapshot(&mut self, index: usize, start: usize, from: usize, len: usize, event: Event) -> bool {
+        debug_assert!(len <= SMALL_MAX);
+        if self.scratch.len() + len > SHARD_SCRATCH_CAP {
+            return false;
+        }
+        let scratch_off = append_taken(&mut self.scratch, from, len);
+        let at = (from - start) as u64;
+        let seq = next_seq();
+        self.pending_min_at = self.pending_min_at.min(at);
+        self.pending_max_end = self.pending_max_end.max(at + len as u64);
+        self.pending_small.push(ShardedSmallWrite {
+            at,
+            seq,
+            scratch_off: scratch_off as u32,
+            len: len as u16,
+            shard: index as u8,
+        });
+        self.counts[2 * event as usize] += 1;
+        self.counts[2 * event as usize + 1] += len as u64;
+        true
+    }
+}
+
+type Shards = [Mutex<Shard>; SHARDS_MADE];
+
+fn shards() -> &'static Shards {
+    const { assert!(SHARDS_MADE > 0 && SHARDS_MADE <= MAX_SHARDS); }
+    static SHARDS: OnceLock<Shards> = OnceLock::new();
     SHARDS.get_or_init(|| {
-        let n = SHARDS_MADE.min(MAX_SHARDS);
-        tracing::info!(shards = n, "the fed graphics heap: announcements through shards of their own");
-        (0..n)
-            .map(|_| {
-                Mutex::new(Shard {
-                    staging: Staging::new("upload memory of the fed graphics heap", uploads_made),
-                    queued: Vec::new(),
-                    pending_small: Vec::new(),
-                    scratch: Vec::new(),
-                    pending_min_at: u64::MAX,
-                    pending_max_end: 0,
-                    counts: [0; 2 * EVENTS + 6],
-                })
-            })
-            .collect()
+        tracing::info!(shards = SHARDS_MADE, "the fed graphics heap: announcements through shards of their own");
+        std::array::from_fn(|_| Mutex::new(Shard::new()))
     })
 }
 
 /// This thread's shard, and its index.
-fn my_shard(shards: &'static [Mutex<Shard>]) -> (usize, &'static Mutex<Shard>) {
+fn my_shard(shards: &'static Shards) -> (usize, &'static Mutex<Shard>) {
     static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
     thread_local! {
         static MINE: std::cell::Cell<usize> = const { std::cell::Cell::new(usize::MAX) };
@@ -1804,9 +1834,6 @@ fn written_sharded(address: usize, end: usize, start: usize, stop: usize, event:
         return false;
     }
     let shards = shards();
-    if shards.is_empty() {
-        return false;
-    }
     #[cfg(feature = "diagnostics")]
     if check_on() {
         return false;
@@ -1820,26 +1847,58 @@ fn written_sharded(address: usize, end: usize, start: usize, stop: usize, event:
     if from >= to {
         return true;
     }
-    // The usual case, no card's own range met: one piece, nothing allocated.
     let split = if CARDS_OWN_ANY.load(Ordering::Acquire) {
         cards_own_mine(|own| {
             let own = own?;
-            let i = own.partition_point(|&(_, b)| b <= from);
-            own.get(i).is_some_and(|&(a, _)| a < to).then(|| outside(from, to, own).into_iter().collect::<Vec<_>>())
+            intersects_sorted(from, to, own).then(|| outside(from, to, own))
         })
     } else {
         None
     };
     let single = [(from, to)];
-    let pieces: &[(usize, usize)] = split.as_deref().unwrap_or(&single);
-    let kept: usize = pieces.iter().map(|&(a, b)| b - a).sum();
-    if kept < to - from {
+    let pieces = if let Some(split) = &split {
+        let kept: usize = split.iter().map(|&(a, b)| b - a).sum();
         count(REFUSED, 1);
         count(REFUSED + 1, (to - from - kept) as u64);
-    }
+        if split.is_empty() {
+            return true;
+        }
+        split.as_slice()
+    } else {
+        &single
+    };
     let (index, shard) = my_shard(shards);
-    let writing = &SHARD_WRITING[index].0;
     let limit = if coalesce_on() { scratch_limit(heap_scatter_enabled()) } else { 0 };
+    let mut held = shard.lock().unwrap_or_else(|e| e.into_inner());
+    // Draw records and other unsplit small writes need neither an upload
+    // allocation nor the pending writer array and retry loop.
+    if split.is_none() && to - from <= limit && held.snapshot(index, start, from, to - from, event) {
+        publish_queued();
+    } else {
+        stage_pieces(held, index, start, pieces, event, limit);
+    }
+    true
+}
+
+#[inline]
+fn publish_queued() {
+    if !QUEUED.load(Ordering::Relaxed) {
+        QUEUED.store(true, Ordering::Release);
+    }
+}
+
+/// Large and split announcements. Keep the first lock through the first
+/// cut, then release it before copying or obtaining new staging memory.
+fn stage_pieces(
+    first: std::sync::MutexGuard<'static, Shard>,
+    index: usize,
+    start: usize,
+    pieces: &[(usize, usize)],
+    event: Event,
+    limit: usize,
+) {
+    let mut first = Some(first);
+    let writing = &SHARD_WRITING[index].0;
     let mut made: Option<Made> = None;
     let mut pending: [Option<Pending>; 4] = [const { None }; 4];
     let mut i = 0;
@@ -1847,29 +1906,11 @@ fn written_sharded(address: usize, end: usize, start: usize, stop: usize, event:
         let mut want = None;
         let mut n = 0;
         {
-            let mut s = shard.lock().unwrap_or_else(|e| e.into_inner());
+            let mut s = first.take().unwrap_or_else(|| shards()[index].lock().unwrap_or_else(|e| e.into_inner()));
             while i < pieces.len() && n < pending.len() {
                 let (a, b) = pieces[i];
                 let byte_len = b - a;
-                // Fast path: snapshot small writes directly into this shard's
-                // cached-RAM scratch buffer under its uncontended lock, zero
-                // write-combined stalls, zero `writers_done` waits, and full
-                // cross-shard coalescing at `send()` time.
-                if byte_len <= limit && s.scratch.len() + byte_len <= SHARD_SCRATCH_CAP {
-                    let scratch_off = append_taken(&mut s.scratch, a, byte_len);
-                    let at = (a - start) as u64;
-                    let seq = next_seq();
-                    s.pending_min_at = s.pending_min_at.min(at);
-                    s.pending_max_end = s.pending_max_end.max(at + byte_len as u64);
-                    s.pending_small.push(ShardedSmallWrite {
-                        at,
-                        seq,
-                        scratch_off: scratch_off as u32,
-                        len: byte_len as u16,
-                        shard: index as u8,
-                    });
-                    s.counts[2 * event as usize] += 1;
-                    s.counts[2 * event as usize + 1] += byte_len as u64;
+                if byte_len <= limit && s.snapshot(index, start, a, byte_len, event) {
                     i += 1;
                     continue;
                 }
@@ -1910,9 +1951,7 @@ fn written_sharded(address: usize, end: usize, start: usize, stop: usize, event:
                     }
                 }
             }
-            if !QUEUED.load(Ordering::Relaxed) {
-                QUEUED.store(true, Ordering::Release);
-            }
+            publish_queued();
         }
         for p in pending.iter_mut().take(n) {
             if let Some(p) = p.take() {
@@ -1925,12 +1964,11 @@ fn written_sharded(address: usize, end: usize, start: usize, stop: usize, event:
                 Some(m) => made = Some(m),
                 None => {
                     no_upload_memory();
-                    return true;
+                    return;
                 }
             }
         }
     }
-    true
 }
 
 /// Every shard's large-write queue and small-write scratch, taken for submission
@@ -2330,73 +2368,9 @@ pub(crate) fn card_buffer() -> Option<(ID3D12Resource, u64, u64)> {
 
 const OUTSIDE_INLINE: usize = 4;
 
-/// Stack-first storage for the disjoint pieces returned by [`outside`].
-/// `cards_own` holds only frame heaps 4 and 5 (typically 2–4 ranges), so
-/// announcements never heap-allocate under `FEED`.
-struct OutsidePieces {
-    inline: [(usize, usize); OUTSIDE_INLINE],
-    inline_len: usize,
-    spilled: Vec<(usize, usize)>,
-}
-
-impl OutsidePieces {
-    #[inline]
-    fn new() -> Self {
-        Self { inline: [(0, 0); OUTSIDE_INLINE], inline_len: 0, spilled: Vec::new() }
-    }
-
-    #[inline]
-    fn push(&mut self, piece: (usize, usize)) {
-        if self.inline_len < OUTSIDE_INLINE {
-            self.inline[self.inline_len] = piece;
-            self.inline_len += 1;
-        } else {
-            self.spilled.push(piece);
-        }
-    }
-
-    #[cfg(any(feature = "diagnostics", test))]
-    fn iter(&self) -> impl Iterator<Item = &(usize, usize)> {
-        self.inline[..self.inline_len].iter().chain(self.spilled.iter())
-    }
-}
-
-struct OutsideIntoIter {
-    inline: [(usize, usize); OUTSIDE_INLINE],
-    inline_idx: usize,
-    inline_len: usize,
-    spilled: std::vec::IntoIter<(usize, usize)>,
-}
-
-impl Iterator for OutsideIntoIter {
-    type Item = (usize, usize);
-
-    #[inline]
-    fn next(&mut self) -> Option<Self::Item> {
-        if self.inline_idx < self.inline_len {
-            let item = self.inline[self.inline_idx];
-            self.inline_idx += 1;
-            Some(item)
-        } else {
-            self.spilled.next()
-        }
-    }
-}
-
-impl IntoIterator for OutsidePieces {
-    type Item = (usize, usize);
-    type IntoIter = OutsideIntoIter;
-
-    #[inline]
-    fn into_iter(self) -> Self::IntoIter {
-        OutsideIntoIter {
-            inline: self.inline,
-            inline_idx: 0,
-            inline_len: self.inline_len,
-            spilled: self.spilled.into_iter(),
-        }
-    }
-}
+/// Keep the usual splits inline, with a contiguous slice for staging
+/// even when a large announcement spills beyond four pieces.
+type OutsidePieces = smallvec::SmallVec<[(usize, usize); OUTSIDE_INLINE]>;
 
 /// `[from, to)` without the ranges in `skip` (sorted and apart), in order.
 fn outside(from: usize, to: usize, skip: &[(usize, usize)]) -> OutsidePieces {
@@ -3929,6 +3903,30 @@ mod coalesce_tests {
     }
 
     #[test]
+    fn draw_record_snapshots_preserve_order_bounds_and_full_shard_fallback() {
+        let mut shard = Shard::new();
+        let mut source = [0x73u8; 128];
+        let base = source.as_ptr() as usize;
+        assert!(shard.snapshot(3, base, base + 16, 92, Event::WriteBack));
+        source.fill(0x91);
+        assert!(shard.snapshot(3, base, base + 8, 92, Event::WriteBack));
+        assert_eq!(&shard.scratch[..92], &[0x73; 92]);
+        assert_eq!(&shard.scratch[92..], &source[8..100]);
+        let writes = &shard.pending_small;
+        assert_eq!(writes.len(), 2);
+        assert!(writes[0].seq < writes[1].seq);
+        assert_eq!((writes[0].at, writes[0].shard, writes[0].scratch_off), (16, 3, 0));
+        assert_eq!((writes[1].at, writes[1].shard, writes[1].scratch_off), (8, 3, 92));
+        assert_eq!((shard.pending_min_at, shard.pending_max_end), (8, 108));
+        shard.scratch.resize(SHARD_SCRATCH_CAP - 92, 0);
+        assert!(shard.snapshot(3, base, base, 92, Event::WriteBack));
+        assert!(!shard.snapshot(3, base, base, 1, Event::WriteBack));
+        assert_eq!(shard.pending_small.len(), 3);
+        assert_eq!(shard.scratch.len(), SHARD_SCRATCH_CAP);
+        assert_eq!(&shard.counts[..2], &[3, 276]);
+    }
+
+    #[test]
     fn chunk_preserves_shard_snapshots_gaps_overlap_order_and_cut_accounting() {
         let heap = [0xadu8; 128];
         let base = heap.as_ptr() as usize;
@@ -4663,7 +4661,7 @@ mod tests {
         // Common no-overlap fast path: 0 heap allocation.
         let skip = [(0x1000, 0x2000), (0x5000, 0x6000)];
         let pieces = outside(0x2000, 0x5000, &skip);
-        assert_eq!(pieces.spilled.capacity(), 0);
+        assert!(!pieces.spilled());
         assert_eq!(pieces.into_iter().collect::<Vec<_>>(), vec![(0x2000, 0x5000)]);
 
         // Empty range or fully skipped range.

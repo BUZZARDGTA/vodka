@@ -135,69 +135,88 @@ std::arch::global_asm!(
     ".def larp_read_in_place_avx2; .scl 2; .type 32; .endef",
     ".seh_proc larp_read_in_place_avx2",
     "larp_read_in_place_avx2:",
-    "push rdi",
-    ".seh_pushreg rdi",
-    "push rsi",
-    ".seh_pushreg rsi",
     ".seh_endprologue",
-    "mov rdi, rcx",
-    "mov rsi, rdx",
-    "mov rcx, r8",
-    "shr rcx, 7",
     ".globl larp_read_in_place_avx2_at",
     "larp_read_in_place_avx2_at:",
-    "jz 3f",
-    "4:",
-    // Only prefetch inside the source range, even at a page boundary.
-    "cmp rcx, 2",
-    "jbe 8f",
-    "prefetcht0 [rsi + 256]",
+    // Keep the Windows x64 arguments in volatile registers, including on
+    // the fault exit. Two cache-line pairs per iteration, in store order.
+    "cmp r8, 256",
+    "jb 3f",
+    "2:",
+    "cmp r8, 512",
+    "jb 8f",
+    "prefetcht0 [rdx + 256]",
+    "prefetcht0 [rdx + 384]",
     "8:",
-    "vmovdqu ymm0, ymmword ptr [rsi]",
-    "vmovdqu ymm1, ymmword ptr [rsi + 32]",
-    "vmovdqu ymm2, ymmword ptr [rsi + 64]",
-    "vmovdqu ymm3, ymmword ptr [rsi + 96]",
-    "vmovdqu ymmword ptr [rdi], ymm0",
-    "vmovdqu ymmword ptr [rdi + 32], ymm1",
-    "vmovdqu ymmword ptr [rdi + 64], ymm2",
-    "vmovdqu ymmword ptr [rdi + 96], ymm3",
-    "add rsi, 128",
-    "add rdi, 128",
-    "dec rcx",
-    "jnz 4b",
+    "vmovdqu ymm0, [rdx]",
+    "vmovdqu ymm1, [rdx + 32]",
+    "vmovdqu ymm2, [rdx + 64]",
+    "vmovdqu ymm3, [rdx + 96]",
+    "vmovdqu [rcx], ymm0",
+    "vmovdqu [rcx + 32], ymm1",
+    "vmovdqu [rcx + 64], ymm2",
+    "vmovdqu [rcx + 96], ymm3",
+    "vmovdqu ymm0, [rdx + 128]",
+    "vmovdqu ymm1, [rdx + 160]",
+    "vmovdqu ymm2, [rdx + 192]",
+    "vmovdqu ymm3, [rdx + 224]",
+    "vmovdqu [rcx + 128], ymm0",
+    "vmovdqu [rcx + 160], ymm1",
+    "vmovdqu [rcx + 192], ymm2",
+    "vmovdqu [rcx + 224], ymm3",
+    "add rdx, 256",
+    "add rcx, 256",
+    "sub r8, 256",
+    "cmp r8, 256",
+    "jae 2b",
+    "test r8, r8",
+    "jz 6f",
     "3:",
-    "mov rcx, r8",
-    "and rcx, 127",
-    "shr rcx, 5",
+    "test r8b, 128",
+    "jz 4f",
+    "vmovdqu ymm0, [rdx]",
+    "vmovdqu ymm1, [rdx + 32]",
+    "vmovdqu ymm2, [rdx + 64]",
+    "vmovdqu ymm3, [rdx + 96]",
+    "vmovdqu [rcx], ymm0",
+    "vmovdqu [rcx + 32], ymm1",
+    "vmovdqu [rcx + 64], ymm2",
+    "vmovdqu [rcx + 96], ymm3",
+    "add rdx, 128",
+    "add rcx, 128",
+    "4:",
+    "test r8b, 64",
     "jz 5f",
-    "1:",
-    "vmovdqu ymm0, ymmword ptr [rsi]",
-    "vmovdqu ymmword ptr [rdi], ymm0",
-    "add rsi, 32",
-    "add rdi, 32",
-    "dec rcx",
-    "jnz 1b",
+    "vmovdqu ymm0, [rdx]",
+    "vmovdqu ymm1, [rdx + 32]",
+    "vmovdqu [rcx], ymm0",
+    "vmovdqu [rcx + 32], ymm1",
+    "add rdx, 64",
+    "add rcx, 64",
     "5:",
-    // At least 64 bytes on entry. Back up into the preceding vector
-    // instead of looking beyond the last readable byte.
+    "test r8b, 32",
+    "jz 7f",
+    "vmovdqu ymm0, [rdx]",
+    "vmovdqu [rcx], ymm0",
+    "add rdx, 32",
+    "add rcx, 32",
+    "7:",
+    // Entry is at least 64 bytes, so even a one-byte remainder has a
+    // complete final vector inside the original range.
     "and r8, 31",
     "jz 6f",
-    "vmovdqu ymm0, [rsi + r8 - 32]",
-    "vmovdqu [rdi + r8 - 32], ymm0",
+    "vmovdqu ymm0, [rdx + r8 - 32]",
+    "vmovdqu [rcx + r8 - 32], ymm0",
     "6:",
     "vzeroupper",
     ".globl larp_read_in_place_avx2_end",
     "larp_read_in_place_avx2_end:",
     "xor eax, eax",
-    "pop rsi",
-    "pop rdi",
     "ret",
     ".globl larp_read_in_place_avx2_fault",
     "larp_read_in_place_avx2_fault:",
     "vzeroupper",
     "mov eax, 1",
-    "pop rsi",
-    "pop rdi",
     "ret",
     ".seh_endproc",
 );
@@ -560,6 +579,28 @@ mod tests {
         assert_eq!(sse2_cutoff(Some("0"), true), 64);
         assert_eq!(sse2_cutoff(Some("513"), true), 513);
         assert_eq!(sse2_cutoff(Some("64"), false), usize::MAX);
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn avx2_exact_tails_across_multiple_blocks_and_short_overrides() {
+        if !std::arch::is_x86_feature_detected!("avx2") {
+            return;
+        }
+        install();
+        let src: Vec<u8> = (0..2048).map(|i| (i ^ (i >> 7)) as u8).collect();
+        let mut dst = [0xcc; 2048];
+        for len in 64..=1536 {
+            let from = len % 31;
+            let to = 1 + len % 37;
+            dst.fill(0xcc);
+            // SAFETY: installed VEH, AVX2, at least 64 bytes and both
+            // independent buffers have room for the complete range.
+            let result = unsafe { larp_read_in_place_avx2(dst[to..].as_mut_ptr(), src[from..].as_ptr(), len) };
+            assert_eq!(result, 0);
+            assert_eq!(&dst[to..to + len], &src[from..from + len]);
+            assert!(dst[..to].iter().chain(&dst[to + len..]).all(|&b| b == 0xcc));
+        }
     }
 
     #[cfg(target_arch = "x86_64")]
