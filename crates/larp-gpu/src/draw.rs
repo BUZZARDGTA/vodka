@@ -9,13 +9,15 @@
 //! title sets it.
 
 use std::collections::hash_map::Entry as HashEntry;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use larp_shader::{ResourceType, RootType, UsedResource};
 
 use crate::askwhy::{Ask, Who};
-use crate::descriptor::host::{HeldView, HeldViewKind, Mirrored};
+use crate::descriptor::host::{BufferCopy, HeldView, HeldViewKind, KeptResource, Mirrored};
 use crate::descriptor::{DecodedRecord, View};
+use crate::directslab::DirectLease;
 use windows::Win32::Foundation::RECT;
 use windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY;
 use windows::Win32::Graphics::Direct3D12::*;
@@ -849,7 +851,7 @@ type InputKey = ((u64, u64), u64, u64, u32);
 
 /// The host resource of a view made at a single slot of a list's own
 /// ([`State::held`]).
-struct HeldResource(#[allow(dead_code)] ID3D12Resource);
+struct HeldResource(#[allow(dead_code)] KeptResource);
 // SAFETY: D3D12 resources are free-threaded.
 unsafe impl Send for HeldResource {}
 
@@ -3819,7 +3821,7 @@ fn piece_constants(list: &HostList, address: u64, size: u32) -> Option<Constants
     if !crate::host::read_title(from as *const u8, into) {
         return None;
     }
-    Some(Constants::At(buffer.to_owned(), offset))
+    Some(Constants::At(buffer.to_owned(), offset, None))
 }
 
 /// Where a draw reads the constants of a table's constant view
@@ -3830,7 +3832,7 @@ enum Constants {
     InHeap(u32),
     /// At this byte of a buffer of the host's, on 256 bytes with room for
     /// the view: a raw view is made of them at a slot of the list's own.
-    At(ID3D12Resource, u64),
+    At(ID3D12Resource, u64, Option<Arc<DirectLease>>),
 }
 
 /// Where a table's constant view of `size` bytes at `address` reads its
@@ -3896,7 +3898,7 @@ fn table_constants(
             && let Some(offset) = shadow.offset_in(address).filter(|at| at.is_multiple_of(256))
         {
             hold_fed_once(fed_held, list, shadow, address, u64::from(size), Who::TableCbv);
-            return Ok(Some(Constants::At(shadow.buffer.clone(), offset)));
+            return Ok(Some(Constants::At(shadow.buffer.clone(), offset, shadow.direct_lease().cloned())));
         }
         #[cfg(feature = "diagnostics")]
         drawstat::add(drawstat::CONSTANTS_NOT_VIEWED, 1);
@@ -3933,7 +3935,7 @@ fn table_constants(
             "no room for the view in the host buffer"
         } else if let Some(offset) = shadow.offset_in(address).filter(|at| at.is_multiple_of(256)) {
             inc_card_constants(which);
-            return Some(Constants::At(shadow.buffer.clone(), offset));
+            return Some(Constants::At(shadow.buffer.clone(), offset, shadow.direct_lease().cloned()));
         } else {
             "not on 256 bytes of the host buffer's own bytes"
         };
@@ -3971,7 +3973,7 @@ fn table_constants(
                 );
             }
         }
-        list.card_constants_at(shadow, address, u64::from(size)).map(|(buffer, at)| Constants::At(buffer, at))
+        list.card_constants_at(shadow, address, u64::from(size)).map(|(buffer, at)| Constants::At(buffer, at, None))
     };
     if crate::host::late()
         && crate::host::flights_write(address as usize, address as usize + size as usize)
@@ -3998,7 +4000,7 @@ fn table_constants(
     list.defer_fill(to, address as *const u8, size as usize, crate::host::StepFrom::FillTable);
     #[cfg(feature = "diagnostics")]
     drawstat::add(drawstat::CONSTANTS_FILLED, 1);
-    Ok(Some(Constants::At(buffer.to_owned(), offset)))
+    Ok(Some(Constants::At(buffer.to_owned(), offset, None)))
 }
 
 /// Diagnostics: the hash of the program of `pipeline` translated as `t`.
@@ -4839,12 +4841,15 @@ impl<T> Picks<T> {
         &mut self,
         slot: u32,
         mirrored: Mirrored,
-        inspect: impl FnOnce(&Self, Option<View>) -> Option<Picked<T>>,
+        inspect: impl FnOnce(&Self, Option<View>, Option<BufferCopy>) -> Option<Picked<T>>,
     ) {
-        if let Mirrored::Resolved(view) = mirrored {
-            let now = inspect(self, view);
-            self.update(slot, now);
-        }
+        let (view, copy) = match mirrored {
+            Mirrored::Held => return,
+            Mirrored::Resolved(view) => (view, None),
+            Mirrored::Buffer(view, copy) => (Some(view), Some(copy)),
+        };
+        let now = inspect(self, view, copy);
+        self.update(slot, now);
     }
 
     /// Updates `slot` to `now`, skipping all index/span mutations when nothing
@@ -7717,7 +7722,7 @@ impl State {
                 .then(|| (host.buffer_changed(index), crate::descriptor::stage::seq(), crate::descriptor::ended_count()));
             let handle = heap.handle(index);
             let mirrored = handle.map_or(Mirrored::Resolved(None), |handle| host.mirror_for_heap_pass(index, handle));
-            picks.refresh(index, mirrored, |_picks, view| {
+            picks.refresh(index, mirrored, |_picks, view, shown| {
                 let now = match (&view, handle) {
                     (Some(view), Some(handle)) => {
                         // Every 64 views while the device lives (a cheap query).
@@ -7737,10 +7742,10 @@ impl State {
                         }
                         // The copy the slot shows (`buffer_copy`), not the one
                         // the view's range alone would find.
-                        crate::descriptor::host::buffer_copy_watched(view).ok().flatten().map(|(found, watch)| {
+                        crate::descriptor::host::buffer_copy_watched(view, shown).ok().flatten().map(|(found, watch)| {
                             let copy = found.map(|(shadow, address, len)| {
                                 #[cfg(feature = "diagnostics")]
-                                if host.shows(index, &shadow.buffer) == Some(false) {
+                                if host.shows(index, &shadow) == Some(false) {
                                     HEAP_VIEWS_ELSEWHERE.fetch_add(1, Ordering::Relaxed);
                                 }
                                 (shadow.shared(), address, address + len)
@@ -9222,18 +9227,23 @@ impl State {
     }
 
     #[inline]
+    #[allow(clippy::too_many_arguments)]
     fn write_raw_srv(
         &mut self,
         host: &crate::descriptor::host::HostHeap,
         slot: u32,
         buffer: &ID3D12Resource,
+        direct_lease: Option<&Arc<DirectLease>>,
         offset: u64,
         len: u64,
         write_shadow: bool,
     ) {
-        // State owns both the dynamic allocation and its COM reference.
-        // A cut forgets the pointer index only, never the earlier list's holds.
-        self.held_raw_bufs.hold(buffer.as_raw() as usize, || self.held.push(HeldResource(buffer.clone())));
+        // Distinct slices share a COM pointer. Deduplicate by the allocation
+        // we keep alive until this list retires, including across list cuts.
+        let id = direct_lease.map_or_else(|| buffer.as_raw() as usize, |lease| Arc::as_ptr(lease) as usize);
+        self.held_raw_bufs.hold(id, || {
+            self.held.push(HeldResource(KeptResource::new(buffer.clone(), direct_lease.cloned())));
+        });
         host.raw_at_fast(slot, buffer, offset, len, write_shadow, false);
     }
 
@@ -9256,18 +9266,20 @@ impl State {
         Some((slot, true))
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn table_raw_at(
         &mut self,
         heap_key: usize,
         host: &crate::descriptor::host::HostHeap,
         buffer: &ID3D12Resource,
+        direct_lease: Option<&Arc<DirectLease>>,
         offset: u64,
         len: u64,
         in_bundle: bool,
     ) -> Option<(u32, bool)> {
         self.table_raw_slot((heap_key, buffer.as_raw() as usize, offset, len, in_bundle), |state| {
             let slot = state.single(heap_key, host)?;
-            state.write_raw_srv(host, slot, buffer, offset, len, in_bundle);
+            state.write_raw_srv(host, slot, buffer, direct_lease, offset, len, in_bundle);
             Some(slot)
         })
     }
@@ -10144,7 +10156,7 @@ impl State {
                 // can change without a refresh epoch bump (defer_refresh).
                 if let Some(shadow) = self.promoted_constant_shadow(list, address, u64::from(size)).ok()? {
                     let (buf, off) = list.card_constants_at(shadow, address, u64::from(size))?;
-                    let (slot, made) = self.table_raw_at(heap_key, host, &buf, off, u64::from(size), in_bundle)?;
+                    let (slot, made) = self.table_raw_at(heap_key, host, &buf, None, off, u64::from(size), in_bundle)?;
                     inc_promoted_table_srv(if made { 3 } else { 9 });
                     return Some((slot, 0));
                 }
@@ -10159,7 +10171,7 @@ impl State {
                     list.defer_fill(to, address as *const u8, size as usize, crate::host::StepFrom::FillTable);
                     let slot = self.single(heap_key, host)?;
                     // const_raw_srv is shared by direct and bundled bindings.
-                    self.write_raw_srv(host, slot, &buf, off, u64::from(size), true);
+                    self.write_raw_srv(host, slot, &buf, None, off, u64::from(size), true);
                     self.const_raw_srv.insert(key, slot);
                     inc_promoted_table_srv(3);
                     return Some((slot, 0));
@@ -10193,7 +10205,15 @@ impl State {
                 if offset >= u64::from(bias) && avail > 0 {
                     hold_fed_once(&mut self.fed_held, list, copy, at, avail, Who::TableSrv);
                     let slot = self.single(heap_key, host)?;
-                    self.write_raw_srv(host, slot, &copy.buffer, offset - u64::from(bias), avail + u64::from(bias), in_bundle);
+                    self.write_raw_srv(
+                        host,
+                        slot,
+                        &copy.buffer,
+                        copy.direct_lease(),
+                        offset - u64::from(bias),
+                        avail + u64::from(bias),
+                        in_bundle,
+                    );
                     self.fed_table_srv_cache.insert(fed_key, slot, bias, in_bundle);
                     inc_promoted_table_srv(1);
                     return Some((slot, bias));
@@ -10362,7 +10382,7 @@ impl State {
                 if offset >= u64::from(bias) && avail >= 4 {
                     let slot = self.single(heap_key, host)?;
                     // Both fallback raw paths share table_srv_slot_cache with bundles.
-                    self.write_raw_srv(host, slot, &buf, offset - u64::from(bias), avail + u64::from(bias), true);
+                    self.write_raw_srv(host, slot, &buf, None, offset - u64::from(bias), avail + u64::from(bias), true);
                     return Some(self.insert_promoted_raw_srv(slot_key, slot, bias, steady_out));
                 }
             }
@@ -10388,6 +10408,7 @@ impl State {
                             host,
                             slot,
                             &shadow.buffer,
+                            shadow.direct_lease(),
                             offset - u64::from(bias),
                             refresh_len + u64::from(bias),
                             true,
@@ -11499,7 +11520,7 @@ impl State {
                 let view = self.single(heap_key, host)?;
                 // SAFETY: a live buffer.
                 let width = unsafe { buffer.GetDesc() }.Width;
-                self.write_raw_srv(host, view, buffer, 0, width, false);
+                self.write_raw_srv(host, view, buffer, None, 0, width, false);
                 self.list_views.insert((heap_key, chunk), view);
                 self.last_list_view = (heap_key, chunk, view);
                 Some(())
@@ -11773,10 +11794,10 @@ impl State {
                     }
                     constants(larp_shader::emit::CONSTANTS_IN_HEAP | units)
                 }
-                Ok(Some(Constants::At(buffer, offset))) => {
+                Ok(Some(Constants::At(buffer, offset, lease))) => {
                     // Preserve the full room of the original constant buffer view.
                     let len = u64::from(size).next_multiple_of(256);
-                    let (index, made) = self.table_raw_at(heap_key, host, &buffer, offset, len, false)?;
+                    let (index, made) = self.table_raw_at(heap_key, host, &buffer, lease.as_ref(), offset, len, false)?;
                     count(constant_kind);
                     if made {
                         count(constant_made_kind);
@@ -15949,7 +15970,7 @@ mod picks_tests {
         picks.update(7, Some(Picked { copy: Some((Arc::new(1), 100, 200)), watch: (80, 256), entry: Some(3) }));
         let spans = picks.published_spans();
         for _ in 0..3 {
-            picks.refresh(7, Mirrored::Held, |_, _| panic!("a held slot must skip inspection"));
+            picks.refresh(7, Mirrored::Held, |_, _, _| panic!("a held slot must skip inspection"));
             assert!(Arc::ptr_eq(&spans, &picks.published_spans()));
             assert_eq!(picks.views, 1);
             assert!(picks.by_entry.contains(&(3, 7)));
@@ -15958,7 +15979,7 @@ mod picks_tests {
             assert_eq!(matching, [7]);
         }
 
-        picks.refresh(7, Mirrored::Resolved(None), |_, view| {
+        picks.refresh(7, Mirrored::Resolved(None), |_, view, _| {
             assert!(view.is_none());
             None
         });
@@ -15974,9 +15995,9 @@ mod picks_tests {
     fn held_pick_replaced_when_slot_reused_before_next_pass() {
         let mut picks = Picks::<u32>::default();
         picks.update(7, Some(Picked { copy: Some((Arc::new(1), 100, 200)), watch: (80, 256), entry: Some(3) }));
-        picks.refresh(7, Mirrored::Held, |_, _| panic!("a held slot must skip inspection"));
+        picks.refresh(7, Mirrored::Held, |_, _, _| panic!("a held slot must skip inspection"));
         // The drain and the following write can name the same slot in a single batch.
-        picks.refresh(7, Mirrored::Resolved(Some(View::Constant(512, 64))), |_, view| {
+        picks.refresh(7, Mirrored::Resolved(Some(View::Constant(512, 64))), |_, view, _| {
             assert!(view.is_some());
             Some(Picked { copy: Some((Arc::new(2), 512, 576)), watch: (512, 576), entry: Some(4) })
         });

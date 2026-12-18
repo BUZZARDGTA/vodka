@@ -361,7 +361,7 @@ pub(crate) fn depth_and_unordered(this: This) -> bool {
 /// access layout and out of it (`crate::barriers`, `HostList::twin_in`,
 /// `twin_out`). Its textures are the layer's own: they rest in the
 /// unordered access state, and each copy brackets them in its list.
-/// A depth texture with a stencil plane gets a twin for each plane (
+/// A depth texture with a stencil plane can have a twin for each plane (
 /// the title's tiled lighting writes each pixel's material class into
 /// the depth plane and masks into the stencil plane, then draws each class
 /// with the depth test "equal"): the stencil plane's is copied through a
@@ -381,7 +381,10 @@ pub(crate) struct Twin {
     /// formats and a 32-bit float otherwise. No host colour format holds
     /// the bits of a 24-bit depth plane, so the two are not copied: a pass
     /// draws the twin into the plane.
-    pub(crate) plane: Option<std::sync::Arc<HostTexture>>,
+    /// Only a depth-plane UAV requests storage. Cache a failed allocation too.
+    plane: OnceLock<Option<Arc<HostTexture>>>,
+    /// Present for split formats even before the first depth-plane UAV.
+    plane_desc: Option<ResourceDesc>,
     /// Diagnostics: `colour` and `plane` were handed out for an unordered
     /// access view or an unordered access barrier ([`twin_resource`],
     /// [`twin_plane_resource`]) since they were made: what shaders write a
@@ -389,6 +392,54 @@ pub(crate) struct Twin {
     /// their depth texture that nothing ever asked for.
     #[cfg(feature = "diagnostics")]
     asked: [std::sync::atomic::AtomicBool; 2],
+}
+
+impl Twin {
+    /// Stencil copies alone cannot prove the depth plane is in sync.
+    pub(crate) fn has_plane(&self) -> bool {
+        self.plane_desc.is_some()
+    }
+
+    /// Barrier recording and memory accounting must never allocate a plane.
+    pub(crate) fn plane_if_made(&self) -> Option<&Arc<HostTexture>> {
+        self.plane.get().and_then(Option::as_ref)
+    }
+
+    fn plane_or_make(&self) -> Option<&Arc<HostTexture>> {
+        use windows::Win32::Graphics::Direct3D12::*;
+        const UNORDERED_ACCESS: u32 = 0x8;
+        let d = self.plane_desc?;
+        self.plane.get_or_init(|| {
+            let host = crate::host::host()?;
+            let heap = D3D12_HEAP_PROPERTIES {
+                Type: D3D12_HEAP_TYPE_DEFAULT,
+                ..Default::default()
+            };
+            let mut texture: Option<ID3D12Resource> = None;
+            // SAFETY: the saved description has the host layout, as in
+            // `twin_texture`, and the out pointer is ours.
+            let made = unsafe {
+                host.device.CreateCommittedResource(
+                    &heap,
+                    D3D12_HEAP_FLAG_NONE,
+                    (&raw const d).cast(),
+                    D3D12_RESOURCE_STATES(UNORDERED_ACCESS as i32),
+                    None,
+                    &mut texture,
+                )
+            };
+            if let Err(e) = made {
+                tracing::warn!(error = %e, desc = ?d, "no twin for a depth plane");
+                return None;
+            }
+            let texture = texture?;
+            crate::hostmem::committed(crate::hostmem::Pool::Textures, &heap, &texture);
+            crate::host::name(&texture, || {
+                format!("depth plane twin {}x{} f{}", d.width, d.height, d.format)
+            });
+            Some(Arc::new(HostTexture::own(texture, UNORDERED_ACCESS)))
+        }).as_ref()
+    }
 }
 
 impl Drop for Twin {
@@ -436,14 +487,21 @@ pub(crate) fn twin_plane_resource<'a>(
     }
     let (_, twin) = hosted(this, true)?;
     let twin = twin?;
+    let plane = twin.plane_or_make()?;
     #[cfg(feature = "diagnostics")]
-    if twin.plane.is_some() {
-        twin.asked[1].store(true, std::sync::atomic::Ordering::Relaxed);
+    twin.asked[1].store(true, std::sync::atomic::Ordering::Relaxed);
+    // SAFETY: as in `twin_resource`. The OnceLock retains the same plane
+    // for the lifetime of the twin.
+    Some(unsafe { &*std::ptr::from_ref(&plane.texture) })
+}
+
+/// The console's 16-bit depth-stencil formats use R16 typeless for the
+/// shader's 16-bit steps. Other split formats use R32 typeless.
+fn twin_plane_format(format: u32) -> Option<u32> {
+    match family(pc_format(format)) {
+        19 | 44 => Some(if (118..=120).contains(&format) { 53 } else { 39 }),
+        _ => None,
     }
-    // SAFETY: as in `twin_resource`.
-    twin.plane
-        .as_ref()
-        .map(|p| unsafe { &*std::ptr::from_ref(&p.texture) })
 }
 
 /// The colour twin for a texture described by `desc` whose host copy is
@@ -451,9 +509,8 @@ pub(crate) fn twin_plane_resource<'a>(
 /// host can copy between the two: the same size, mips and slices in the
 /// depth format's typeless family (R16 for 16-bit depth, R32 for 32-bit),
 /// or R8 for the stencil plane of a format that has one, with unordered
-/// access only. A format with a stencil plane gets a twin for its depth
-/// plane too, R16 for the console's 16-bit depth-stencil formats and R32
-/// otherwise. Without a twin such views stay null.
+/// access only. A split format reserves a description for the first
+/// depth-plane UAV. Without a twin such views stay null.
 fn twin_texture(
     desc: &ResourceDesc,
     depth: &windows::Win32::Graphics::Direct3D12::ID3D12Resource,
@@ -470,10 +527,10 @@ fn twin_texture(
     }
     // R32G8X24 and R24G8 typeless: depth with a stencil plane, whose twin
     // is R8 typeless.
-    const WITH_STENCIL: [u32; 2] = [19, 44];
     const R8_TYPELESS: u32 = 60;
     let typeless = family(pc_format(desc.format));
-    let stencil = WITH_STENCIL.contains(&typeless);
+    let plane_format = twin_plane_format(desc.format);
+    let stencil = plane_format.is_some();
     if !(stencil || ONE_PLANE.contains(&typeless)) || desc.sample_count > 1 {
         TWINS[1].fetch_add(1, Relaxed);
         return None;
@@ -542,48 +599,103 @@ fn twin_texture(
     } else {
         None
     };
-    // The twin of the depth plane of a format with a stencil plane: R16
-    // typeless (53) for the console's 16-bit depth-stencil formats (118 to
-    // 120), whose shaders write 16-bit steps, R32 typeless (39) otherwise.
-    let plane = if stencil {
-        d.format = if (118..=120).contains(&desc.format) {
-            53
-        } else {
-            39
-        };
-        let mut texture: Option<ID3D12Resource> = None;
-        // SAFETY: as for the first twin.
-        let made = unsafe {
-            host.device.CreateCommittedResource(
-                &heap,
-                D3D12_HEAP_FLAG_NONE,
-                (&raw const d).cast(),
-                D3D12_RESOURCE_STATES(UNORDERED_ACCESS as i32),
-                None,
-                &mut texture,
-            )
-        };
-        if let Err(e) = made {
-            tracing::warn!(error = %e, desc = ?d, "no twin for a depth plane");
-        }
-        texture.map(|texture| {
-            crate::hostmem::committed(crate::hostmem::Pool::Textures, &heap, &texture);
-            crate::host::name(&texture, || {
-                format!("depth plane twin {}x{} f{}", d.width, d.height, d.format)
-            });
-            std::sync::Arc::new(HostTexture::own(texture, UNORDERED_ACCESS))
-        })
-    } else {
-        None
-    };
     TWINS[0].fetch_add(1, Relaxed);
     Some(std::sync::Arc::new(Twin {
         colour: std::sync::Arc::new(HostTexture::own(texture, UNORDERED_ACCESS)),
         through,
-        plane,
+        plane: OnceLock::new(),
+        plane_desc: plane_format.map(|format| ResourceDesc { format, ..d }),
         #[cfg(feature = "diagnostics")]
         asked: Default::default(),
     }))
+}
+
+#[cfg(test)]
+mod twin_tests {
+    use super::*;
+
+    fn depth(format: u32) -> ResourceDesc {
+        ResourceDesc {
+            dimension: 3, alignment: 0, width: 4, height: 4, depth_or_array_size: 1,
+            mip_levels: 1, format, sample_count: 1, sample_quality: 0, layout: 0, flags: 6,
+        }
+    }
+
+    #[test]
+    fn only_split_depth_formats_have_a_plane_description() {
+        for format in [118, 119, 120] {
+            assert_eq!(twin_plane_format(format), Some(53));
+        }
+        for format in [19, 20, 44, 45] {
+            assert_eq!(twin_plane_format(format), Some(39));
+        }
+        for format in [39, 40, 53, 55] {
+            assert_eq!(twin_plane_format(format), None);
+        }
+    }
+
+    #[test]
+    fn split_uav_mirroring_cannot_wait_until_submission() {
+        use crate::descriptor::host::has_registered_depth_plane_uav;
+        use std::ptr::null;
+        for format in [40, 45, 55, 118, 20] {
+            let memory = [0u8; 256];
+            let r = new_address_resource(memory.as_ptr() as u64, depth(format), 0, null());
+            let this = std::ptr::from_ref(&*r).cast();
+            // Register views outside a shader-visible heap so no device is needed.
+            let mut slot = [0u64; 4];
+            let handle = slot.as_mut_ptr() as u64;
+            crate::descriptor::create_srv(null(), this, null(), handle);
+            assert!(host_waits(this));
+            if twin_plane_format(format).is_some() {
+                // Stencil needs prompt mirroring but no depth-plane allocation.
+                // Test both PlaneSlice layouts and the console format alias.
+                let stencil = match format {
+                    20 => 22,
+                    118 => 120,
+                    _ => 47,
+                };
+                for desc in [
+                    [stencil, 4, 0, 0, 0, 0, 0, 0, 0, 0],
+                    [0, 4, 0, 1, 0, 0, 0, 0, 0, 0],
+                    [0, 5, 0, 0, 1, 1, 0, 0, 0, 0],
+                ] {
+                    crate::descriptor::create_uav(null(), this, null(), &desc, handle);
+                    assert!(!host_waits(this));
+                    assert!(!has_registered_depth_plane_uav(this as usize));
+                }
+                // ArraySize 1 must not be mistaken for PlaneSlice 1.
+                let depth_array = [stencil - 1, 5, 0, 0, 1, 0, 0, 0, 0, 0];
+                crate::descriptor::create_uav(null(), this, null(), &depth_array, handle);
+                assert!(has_registered_depth_plane_uav(this as usize));
+            }
+            crate::descriptor::create_uav(null(), this, null(), null(), handle);
+            assert_eq!(host_waits(this), matches!(format, 40 | 55));
+            assert!(has_registered_depth_plane_uav(this as usize));
+            assert!(r.host.made.get().is_none());
+        }
+    }
+
+    #[test]
+    #[ignore = "requires an isolated D3D12 device"]
+    fn depth_plane_is_absent_until_first_request_and_then_shared() {
+        for (format, split) in [(55, false), (40, false), (118, true), (45, true)] {
+            let desc = depth(format);
+            let (texture, _) = host_texture(&desc, 0, std::ptr::null(), Some(&[]), 0, None).unwrap();
+            let twin = twin_texture(&desc, &texture).unwrap();
+            assert_eq!(twin.has_plane(), split);
+            assert!(twin.plane_if_made().is_none());
+            assert!(twin.plane.get().is_none());
+            if split {
+                let plane = twin.plane_or_make().unwrap();
+                assert!(Arc::ptr_eq(plane, twin.plane_if_made().unwrap()));
+                assert!(Arc::ptr_eq(plane, twin.plane_or_make().unwrap()));
+            } else {
+                assert!(twin.plane_or_make().is_none());
+                assert!(twin.plane.get().is_none());
+            }
+        }
+    }
 }
 
 /// The typeless format of a format's family (itself if it has none).
@@ -1651,9 +1763,24 @@ pub(crate) fn shape(this: This) -> String {
     )
 }
 
-/// Whether `this` is a texture whose host copy is not made yet (and may
-/// still be; host copies are made on first use): a descriptor slot written
-/// with a view of it waits (`crate::descriptor::make_waiting`).
+/// A shader can index a title heap directly without a draw-time table bind.
+/// Waiting for `descriptor::make_waiting` at submission would miss the
+/// exit barrier's depth pass. Views are registered before mirroring, so
+/// textures with only SRVs can still defer their host copies. Both planes
+/// need prompt mirroring, even when only the stencil twin is needed.
+fn split_uav_registered(this: This, desc: &ResourceDesc) -> bool {
+    use crate::descriptor::{Record, View, pool_view_keys, view_of_record};
+    if desc.flags & 6 != 6 || desc.sample_count > 1 || twin_plane_format(desc.format).is_none() {
+        return false;
+    }
+    pool_view_keys(this as usize).into_iter().any(|key| {
+        let record = Record { i: key as u32, generation: (key >> 32) as u32, carried: [0; 5] };
+        matches!(view_of_record(&record), Some(View::Unordered(r, ..)) if r == this as usize)
+    })
+}
+
+/// Whether a descriptor slot can wait for the texture's first use
+/// (`crate::descriptor::make_waiting`).
 pub(crate) fn host_waits(this: This) -> bool {
     if this.is_null() {
         return false;
@@ -1662,6 +1789,7 @@ pub(crate) fn host_waits(this: This) -> bool {
     r.desc.dimension != BUFFER
         && !r.host.refused.load(std::sync::atomic::Ordering::Relaxed)
         && r.host.made.get().is_none()
+        && !split_uav_registered(this, &r.desc)
 }
 
 /// The host side of title texture `this`: made now if it is not there and
@@ -1931,7 +2059,7 @@ pub(crate) fn census() -> Census {
                         c.twins[7] += t.colour.bytes;
                     }
                     let mut plane_asked = false;
-                    if let Some(p) = &t.plane {
+                    if let Some(p) = t.plane_if_made() {
                         all_bytes += p.bytes;
                         c.twins[2] += 1;
                         c.twins[3] += p.bytes;
@@ -1975,7 +2103,7 @@ pub(crate) fn census() -> Census {
             .host
             .made
             .get()
-            .and_then(|(_, t)| t.as_ref().map(|t| t.colour.bytes + t.plane.as_ref().map_or(0, |p| p.bytes)));
+            .and_then(|(_, t)| t.as_ref().map(|t| t.colour.bytes + t.plane_if_made().map_or(0, |p| p.bytes)));
         c.largest.push((
             bytes,
             format!(

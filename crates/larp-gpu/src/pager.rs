@@ -418,10 +418,11 @@ pub fn install(title: Title, in_flight: fn(usize, usize) -> bool, budget: Option
 }
 
 /// The target for scaling streaming categories. Use the explicit target when
-/// present. For an adapter under 10 GiB, otherwise use a third of the lesser
-/// of its dedicated memory and the current process budget, rounded to 64 KiB.
+/// present. For an adapter under 10 GiB, use half the lesser of dedicated
+/// memory and the process budget, rounded down to 64 KiB. Cap at 3600 MiB
+/// so scaling stays active below the Series S native pool of 3977 MiB.
 ///
-/// `nvidia_wine` (a discrete NVIDIA card under Wine/Proton): the same third
+/// `nvidia_wine` (a discrete NVIDIA card under Wine/Proton): keep one third
 /// on a card of any size, but at most [`NVIDIA_WINE_MOST`]. There the title's
 /// own budgets stream so much that the NVIDIA kernel driver fails a GPU
 /// mapping (`intermapRegisterDmaMapping: Failed to insert new mapping node`,
@@ -434,24 +435,22 @@ fn auto_category_target(asked: u64, process_budget: u64, physical: u64, nvidia_w
     if physical == 0 {
         return 0;
     }
-    let third = (process_budget.min(physical) / 3) & !0xFFFF;
+    let avail = process_budget.min(physical);
     if nvidia_wine {
-        return third.min(NVIDIA_WINE_MOST);
+        return (avail / 3).min(NVIDIA_WINE_MOST) & !0xFFFF;
     }
     if physical >= (10 << 30) {
         return 0;
     }
-    third
+    (avail / 2).min(3600 << 20) & !0xFFFF
 }
 
 /// [`auto_category_target`]'s most on a discrete NVIDIA card under Wine.
 const NVIDIA_WINE_MOST: u64 = 3000 << 20;
 
 /// The target the launch asked for (`larp run --stream-budget`) lowers
-/// the category budgets in its ratio to the console pool. Where the
-/// launch asked for none and the adapter's dedicated
-/// memory is under 10 GiB, a third of the smaller of that and the
-/// process's card budget is used instead ([`auto_category_target`]).
+/// the larger category budgets relative to the console pool. Without an
+/// explicit target, use the card policy in [`auto_category_target`].
 ///
 /// The title's budgets are constants its graphics init sets by the console
 /// it sees (`xmem_set_stream_budgets`). When a category is over budget,
@@ -469,26 +468,33 @@ const NVIDIA_WINE_MOST: u64 = 3000 << 20;
 /// that call's arguments, and no hand-out comes before it. A budget is a
 /// multiple of 64 KiB. A target at or above the native pool changes nothing.
 fn lower_categories() {
-    let asked = ASKED.load(Relaxed) & !0xFFFF;
-    let source = if asked != 0 { "--stream-budget" } else { "auto for this card's memory" };
+    let requested = ASKED.load(Relaxed) & !0xFFFF;
+    let source = if requested != 0 { "--stream-budget" } else { "auto for this card's memory" };
     let physical = crate::host::host().map_or(0, |h| h.adapter_memory());
     let process = crate::cardmem::figures().map_or(0, |f| f.budget);
     // Apply PR #746 only to a discrete NVIDIA adapter under Wine.
     let nvidia_wine = physical != 0 && crate::vendor::policy().limit_pager_budget;
-    let asked = auto_category_target(asked, process, physical, nvidia_wine);
+    let asked = auto_category_target(requested, process, physical, nvidia_wine);
     if asked == 0 {
         return;
     }
     let t = title();
     // SAFETY: init is paused and the title's native pool counter is live.
     let own = unsafe { (t.budget as *const u64).read_volatile() };
-    if own == 0 || asked >= own {
-        tracing::warn!(
-            asked_mb = asked >> 20,
-            title_mb = own >> 20,
-            "streamed memory: the category target ({}) is not below the native pool; category budgets stay unchanged",
-            source
-        );
+    if asked >= own {
+        if requested > own {
+            tracing::warn!(
+                asked_mb = asked >> 20,
+                title_mb = own >> 20,
+                "streamed memory: --stream-budget exceeds the native pool, leaving category budgets unchanged"
+            );
+        } else {
+            tracing::info!(
+                asked_mb = asked >> 20,
+                title_mb = own >> 20,
+                "streamed memory: the category target ({source}) is at or above the native pool, leaving category budgets unchanged"
+            );
+        }
         return;
     }
     // SAFETY: init is paused in the pager's open, before any hand-out;
@@ -505,6 +511,9 @@ fn lower_categories() {
     );
 }
 
+/// LMB v0.6.3 protects small categories and keeps this much of larger ones.
+const CATEGORY_FLOOR: u64 = 16 << 20;
+
 /// Lowers category targets without restricting the admission of required loads.
 /// Returns each category's old and new budget, or None for no reduction.
 ///
@@ -518,16 +527,27 @@ unsafe fn scale_categories(t: &Title, asked: u64) -> Option<[[u64; 2]; CATEGORIE
         return None;
     }
     let mut categories = [[0u64; 2]; CATEGORIES];
+    let mut protected = 0;
     for (i, c) in categories.iter_mut().enumerate() {
-        let at = (t.categories + i * 8) as *mut u64;
-        // SAFETY: the title's ten budgets, eight bytes each, in its mapped
-        // image; its init thread is in the pager's init and nothing reads
-        // them before a hand-out.
-        unsafe {
-            c[0] = at.read_volatile();
-            c[1] = ((u128::from(c[0]) * u128::from(asked) / u128::from(own)) as u64) & !0xFFFF;
-            at.write_volatile(c[1]);
+        // SAFETY: the caller provides all ten live category budgets.
+        let native = unsafe { ((t.categories + i * 8) as *const u64).read_volatile() };
+        *c = [native, native];
+        if native <= CATEGORY_FLOOR {
+            protected += native;
         }
+    }
+    // The categories cover only part of the pool. Reserve small ones on
+    // both sides of the ratio so the rest still leaves room for other loads.
+    let remaining = u128::from(asked.saturating_sub(protected));
+    let base = u128::from(own.saturating_sub(protected).max(1));
+    for (i, [native, scaled]) in categories.iter_mut().enumerate() {
+        if *native <= CATEGORY_FLOOR {
+            continue;
+        }
+        let share = (u128::from(*native) * remaining / base) as u64;
+        *scaled = (share & !0xFFFF).max(CATEGORY_FLOOR);
+        // SAFETY: init is still paused and the category is live and writable.
+        unsafe { ((t.categories + i * 8) as *mut u64).write_volatile(*scaled) };
     }
     Some(categories)
 }
@@ -2257,10 +2277,10 @@ mod tests {
             let title = Title { categories: (&raw mut categories) as usize, ..*t.0 };
             // SAFETY: isolated live counters and category array, no workers.
             let changed = unsafe { scale_categories(&title, 2500 * MIB) }.unwrap();
-            assert_eq!(categories, [
-                678232064, 63242240, 65863680, 52690944, 65863680,
-                10485760, 5242880, 10485760, 655360, 0,
-            ]);
+            // Reserve the 41 MiB in small categories first. The remaining
+            // ratio is 2459/3936, rounded down to whole pages.
+            assert_eq!(categories[..5], [10285, 959, 999, 799, 999].map(|pages| pages * PAGE as u64));
+            assert_eq!(categories[5..], [16, 8, 16, 1, 0].map(|mb| mb * MIB));
             assert_eq!(changed[0], [1029 * MIB, categories[0]]);
             assert_eq!(t.budget(), 3977 * MIB);
             // The recovered session needed about 3799 MiB despite those
@@ -2270,11 +2290,66 @@ mod tests {
     }
 
     #[test]
+    fn eight_gb_auto_target_reserves_small_categories_before_scaling() {
+        const MIB: u64 = 1 << 20;
+        let target = auto_category_target(0, 7200 * MIB, 8 << 30, false);
+        assert_eq!(target, 3600 * MIB);
+        // A 6000 MiB native pool leaves 5976 MiB after the small categories.
+        with_map_pool(6000 * MIB, 1, |t, _| {
+            let mut categories = [3984, 1992, 16, 8, 0, 0, 0, 0, 0, 0].map(|mb| mb * MIB);
+            let title = Title { categories: (&raw mut categories) as usize, ..*t.0 };
+            // SAFETY: isolated live counters and category array, no workers.
+            unsafe { scale_categories(&title, target) }.unwrap();
+            let remaining = target - 24 * MIB;
+            assert_eq!(categories[0], (remaining * 2 / 3) & !0xFFFF);
+            assert_eq!(categories[1], (remaining / 3) & !0xFFFF);
+            assert_eq!(categories[2..], [16 * MIB, 8 * MIB, 0, 0, 0, 0, 0, 0]);
+            assert_eq!(t.budget(), 6000 * MIB);
+        });
+    }
+
+    #[test]
+    fn eight_gb_auto_target_scales_series_s_without_cutting_small_categories() {
+        const MIB: u64 = 1 << 20;
+        // Half of 6629 MiB still includes the final half MiB at 64 KiB granularity.
+        for (available, expected, pages) in [
+            (6629, 3314 * MIB + MIB / 2, [13692, 1277, 1330, 1064, 1330]),
+            (7200, 3600 * MIB, [14887, 1388, 1446, 1157, 1446]),
+        ] {
+            let target = auto_category_target(0, available * MIB, 8 << 30, false);
+            assert_eq!(target, expected);
+            with_map_pool(3977 * MIB, 1, |t, _| {
+                let mut categories = [1029, 96, 100, 80, 100, 16, 8, 16, 1, 0].map(|mb| mb * MIB);
+                let title = Title { categories: (&raw mut categories) as usize, ..*t.0 };
+                // SAFETY: isolated live counters and category array, no workers.
+                unsafe { scale_categories(&title, target) }.unwrap();
+                assert_eq!(categories[..5], pages.map(|n| n * PAGE as u64));
+                assert_eq!(categories[5..], [16, 8, 16, 1, 0].map(|mb| mb * MIB));
+                assert_eq!(t.budget(), 3977 * MIB);
+            });
+        }
+    }
+
+    #[test]
+    fn a_target_below_the_protected_sum_cannot_erase_categories() {
+        const MIB: u64 = 1 << 20;
+        with_map_pool(3977 * MIB, 1, |t, _| {
+            let mut categories = [1029, 17, 16, 8, 1, 0, 0, 0, 0, 0].map(|mb| mb * MIB);
+            let title = Title { categories: (&raw mut categories) as usize, ..*t.0 };
+            // SAFETY: isolated live counters and category array, no workers.
+            unsafe { scale_categories(&title, 20 * MIB) }.unwrap();
+            assert_eq!(categories, [16, 16, 16, 8, 1, 0, 0, 0, 0, 0].map(|mb| mb * MIB));
+            assert_eq!(t.budget(), 3977 * MIB);
+        });
+    }
+
+    #[test]
     fn category_scaling_leaves_default_and_nonreducing_targets_alone() {
         const MIB: u64 = 1 << 20;
         for (native, target) in [
             (3977 * MIB, 0),
             (3977 * MIB, 3977 * MIB),
+            (3977 * MIB, auto_category_target(4000 * MIB, 7200 * MIB, 8 << 30, false)),
             (3977 * MIB, 6000 * MIB),
             (0, 2500 * MIB),
         ] {
@@ -2430,8 +2505,11 @@ mod tests {
         const MIB: u64 = 1 << 20;
         assert_eq!(auto_category_target(2000 * MIB, 8 << 30, 8 << 30, false), 2000 * MIB);
         assert_eq!(auto_category_target(2000 * MIB, 16 << 30, 16 << 30, false), 2000 * MIB);
-        assert_eq!(auto_category_target(0, 8 << 30, 8 << 30, false), ((8 << 30) / 3) & !0xFFFF);
-        assert_eq!(auto_category_target(0, 6 << 30, 8 << 30, false), 2 << 30);
+        assert_eq!(auto_category_target(4000 * MIB, 7200 * MIB, 8 << 30, false), 4000 * MIB);
+        assert_eq!(auto_category_target(0, 8 << 30, 8 << 30, false), 3600 * MIB);
+        assert_eq!(auto_category_target(0, 6000 * MIB, 8 << 30, false), 3000 * MIB);
+        assert_eq!(auto_category_target(0, (6 << 30) + 0x1FFFF, 8 << 30, false), 3 << 30);
+        assert_eq!(auto_category_target(0, 0, 8 << 30, false), 0);
         assert_eq!(auto_category_target(0, 8 << 30, 16 << 30, false), 0);
         assert_eq!(auto_category_target(0, 4 << 30, 16 << 30, false), 0);
         assert_eq!(auto_category_target(0, 10 << 30, 10 << 30, false), 0);
