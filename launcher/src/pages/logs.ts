@@ -263,6 +263,18 @@ function createLogRowElement(line: StoredLogLine, highlights?: RegExp): HTMLDivE
 
 function appendLogs(batch: DiagnosticLogLine[], timestamp: string): void {
   logBuffer.append(batch, timestamp)
+  // Adapted from https://git.gtahub.st/joshdude/PengVIn (GPL-3.0-or-later),
+  // 988fe7da and 92932246. Normalize complete CSI controls once on ingestion
+  // so search, highlighting and copy share identical text even for older hosts.
+  const lines = logBuffer.lines
+  for (let i = Math.max(0, lines.length - batch.length); i < lines.length; i++) {
+    const line = lines[i]
+    if (/[\x1b\x9b]/.test(line.text)) {
+      const suffix = line.text.endsWith(' [truncated]') ? ' [truncated]' : ''
+      const body = line.text.slice(0, line.text.length - suffix.length)
+      line.text = body.replace(/(?:\x1b\[|\x9b)[0-?]*[ -/]*[@-~]/g, '') + suffix
+    }
+  }
   if (state.tab !== 'Logs' || pendingFrame !== undefined) return
   pendingFrame = requestAnimationFrame(() => {
     pendingFrame = undefined
