@@ -2887,7 +2887,7 @@ impl Drop for CountedBytes {
     }
 }
 
-/// Current backing and leased bytes, plus cumulative prebuilt copy results.
+/// Current backing and leased bytes, title copy counters and cumulative prebuilt copy results.
 pub(crate) struct RtMemory {
     pub slabs: u64,
     pub leased: u64,
@@ -2900,7 +2900,8 @@ pub(crate) struct RtMemory {
     pub transient: u64,
     pub live_tables: u64,
     pub compact_unread: u64,
-    pub compacted: u64,
+    pub title_compacted: u64,
+    pub prebuilt_compacted: u64,
     pub compacted_from: u64,
     pub compacted_to: u64,
     pub compactions_abandoned: u64,
@@ -2921,7 +2922,8 @@ pub(crate) fn memory() -> RtMemory {
         transient: get(&TRANSIENT),
         live_tables: get(&LIVE_TABLES),
         compact_unread: get(&C[C_COMPACT_UNREAD]),
-        compacted: get(&COMPACTED),
+        title_compacted: get(&C[C_COMPACTED]),
+        prebuilt_compacted: get(&COMPACTED),
         compacted_from: get(&COMPACTED_FROM),
         compacted_to: get(&COMPACTED_TO),
         compactions_abandoned: get(&ABANDONED),
@@ -9364,13 +9366,13 @@ mod prebuilt_tests {
     #[test]
     fn a_replayed_copy_list_lands_once() {
         with_copy(|_access, copies| {
-            let count = memory().compacted;
+            let count = memory().prebuilt_compacted;
             drop(Landed(copies.clone()));
             let first = current(NAME).unwrap();
             assert_eq!(first.gpu, copies[0].new.gpu);
             drop(Landed(copies));
             assert_eq!(first.build, current(NAME).unwrap().build);
-            assert_eq!(memory().compacted, count + 1);
+            assert_eq!(memory().prebuilt_compacted, count + 1);
         });
     }
 

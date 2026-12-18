@@ -583,6 +583,8 @@ fn summary(level: u32, pool: u64, pool_budget: u64, refused: u64, f: Figures, in
         .collect::<Vec<_>>()
         .join(", ");
     let free = mb(a.free[crate::hostmem::Place::Card as usize]);
+    let [placed_card_free_mb, placed_fixed_tiles_free_mb, placed_geometry_tiles_free_mb] =
+        crate::heaps::card_free_mb();
     let (slab_live, slab_kept) = crate::ownedslab::stats();
     let rt = crate::rt::memory();
     #[cfg(windows)]
@@ -596,6 +598,9 @@ fn summary(level: u32, pool: u64, pool_budget: u64, refused: u64, f: Figures, in
         pc_ram_free_mb,
         pc_commit_free_mb,
         free_in_layer_heaps_mb = free,
+        placed_card_free_mb,
+        placed_fixed_tiles_free_mb,
+        placed_geometry_tiles_free_mb,
         pool_free_mb = ?pool_free_mb,
         pool_order = "medium,targets,4KiB,large,huge",
         card_mb = mb(f.used),
@@ -636,7 +641,8 @@ fn summary(level: u32, pool: u64, pool_budget: u64, refused: u64, f: Figures, in
         rt_transient = mb(rt.transient),
         rt_live_tables = mb(rt.live_tables),
         compact_unread = rt.compact_unread,
-        compacted = rt.compacted,
+        title_compacted = rt.title_compacted,
+        prebuilt_compacted = rt.prebuilt_compacted,
         compacted_from_mb = mb(rt.compacted_from),
         compacted_to_mb = mb(rt.compacted_to),
         compactions_abandoned = rt.compactions_abandoned,
