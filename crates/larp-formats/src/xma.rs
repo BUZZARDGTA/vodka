@@ -536,21 +536,39 @@ impl<const VEC4: bool> Vlc<VEC4> {
     }
 
     #[inline(always)]
-    fn read(&self, bits: &mut Bits) -> i32 {
-        let v = bits.peek32();
+    fn lookup(&self, v: u32) -> (u32, i32) {
         // The top eleven bits always index the 2048-entry primary.
         let e = self.primary[(v >> (32 - VLC_PRIMARY_BITS)) as usize];
-        let (len, sym) = if e & VLC_SUBTABLE_FLAG == 0 {
+        if e & VLC_SUBTABLE_FLAG == 0 {
             (u32::from(e >> 10), i32::from(e & 1023) - VLC_SYM_BIAS)
         } else {
             self.read_sub(v, usize::from(e & !VLC_SUBTABLE_FLAG))
-        };
+        }
+    }
+
+    #[inline(always)]
+    fn read(&self, bits: &mut Bits) -> i32 {
+        let (len, sym) = self.lookup(bits.peek32());
         bits.consume(len);
         if VEC4 {
             i32::from(VEC4_SYMS[sym as usize]) - 1
         } else {
             sym
         }
+    }
+}
+
+impl Vlc {
+    // Both run-level alphabets leave room in peek32 for the following
+    // sign. Consume both together so the next lookup only depends on one
+    // reservoir shift. Escape and end-of-block have no inline sign.
+    #[inline(always)]
+    fn read_run(&self, bits: &mut Bits) -> (usize, bool) {
+        let word = bits.peek32();
+        let (len, code) = self.lookup(word);
+        debug_assert!(len < 32);
+        bits.consume(len + u32::from(code > 1));
+        (code as usize, (word << len) >> 31 == 0)
     }
 }
 
@@ -1508,11 +1526,10 @@ impl Decoder {
             let mask = subframe_len - 1;
             let mut offset = cur;
             while offset < subframe_len {
-                let code = codes.coef[table].read(b);
+                let (code, negative) = codes.coef[table].read_run(b);
                 if code > 1 {
-                    offset += run[code as usize] as usize;
-                    let negative = !b.bit();
-                    let v = level[code as usize];
+                    offset += run[code] as usize;
+                    let v = level[code];
                     ch.coeffs[offset & mask] = if negative { -v } else { v };
                 } else if code == 1 {
                     break;
@@ -2417,6 +2434,45 @@ mod tests {
             let mut b = Bits::new(&bytes, 40);
             assert_eq!(large_value(&mut b), value);
             assert_eq!(b.consumed(), used);
+        }
+    }
+
+    #[test]
+    fn run_lookup_consumes_only_normal_signs_including_at_eof() {
+        for (table, entries) in [
+            COEF0_SYMS.into_iter().zip(COEF0_LENS).collect::<Vec<_>>(),
+            COEF1.to_vec(),
+        ].into_iter().enumerate() {
+            let mut prefix = 0u32;
+            for (symbol, len) in entries {
+                assert!(len < 32);
+                for sign in [0, 1] {
+                    for offset in [0, 3, 7, 29, 31] {
+                        let (bytes, end) = pack_bits(&[
+                            (0, offset), (prefix >> (32 - len), u32::from(len)), (sign, 1),
+                        ]);
+                        for data in [bytes.as_slice(), &bytes[..bytes.len() - 1]] {
+                            let mut slow = Bits::new(data, end - 1);
+                            let mut fast = Bits::new(data, end - 1);
+                            slow.skip(offset as usize);
+                            fast.skip(offset as usize);
+                            let code = codes().coef[table].read(&mut slow);
+                            let (actual, negative) = codes().coef[table].read_run(&mut fast);
+                            assert_eq!(actual, code as usize);
+                            if data.len() == bytes.len() {
+                                assert_eq!(actual, usize::from(symbol));
+                            }
+                            if code > 1 {
+                                assert_eq!(negative, !slow.bit());
+                            }
+                            assert_eq!(fast.consumed(), slow.consumed());
+                            assert_eq!(fast.overread(), slow.overread());
+                            assert_eq!(fast.peek32(), slow.peek32());
+                        }
+                    }
+                }
+                prefix = prefix.wrapping_add(1 << (32 - len));
+            }
         }
     }
 

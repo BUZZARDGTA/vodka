@@ -48,6 +48,7 @@ fn main() {
         Path::new(env!("CARGO_MANIFEST_DIR")).join("..").join("..").join("third-party").join("opus-1.5.2")
     });
     println!("cargo:rerun-if-env-changed=LARP_OPUS_SRC");
+    println!("cargo:rerun-if-changed=src/silk_fir_avx2.h");
     println!("cargo:rerun-if-changed={}", root.display());
     if !root.join("include").join("opus.h").exists() {
         panic!("libopus: no sources at {} (set LARP_OPUS_SRC)", root.display());
@@ -272,7 +273,8 @@ fn add_audio_dispatch(root: &Path, common: &mut [PathBuf], avx2: &mut Vec<PathBu
                 let scalar = "for( index_Q16 = 0; index_Q16 < max_index_Q16;";
                 assert!(src[..start].contains(scalar));
                 let fir = src[..start].replace(scalar, FIR_LOOP);
-                format!("#include <immintrin.h>\n#define silk_resampler_private_up2_HQ larp_avx2_silk_resampler_private_up2_HQ\n{fir}")
+                let wideband = include_str!("src/silk_fir_avx2.h");
+                format!("#define silk_resampler_private_up2_HQ larp_avx2_silk_resampler_private_up2_HQ\n{wideband}\n{fir}")
             }
             _ => src[..start].to_owned(),
         };
@@ -293,6 +295,11 @@ const FIR_LOOP: &str = r#"
 #if RESAMPLER_ORDER_FIR_12 != 8
 #error Unexpected SILK filter width
 #endif
+    // 16 -> 48 kHz and 8 -> 24 kHz, in whole groups of eight input samples.
+    if (index_increment_Q16 == 43691 && max_index_Q16 <= (320 << 16)
+        && (max_index_Q16 & ((16 << 16) - 1)) == 0)
+        return larp_fir_3x(out, buf, max_index_Q16 >> 16);
+
     for (index_Q16 = 0; index_Q16 + 7 * index_increment_Q16 < max_index_Q16;
          index_Q16 += 8 * index_increment_Q16) {
         __m256i dots[4], sums;

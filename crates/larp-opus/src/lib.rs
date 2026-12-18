@@ -190,6 +190,10 @@ mod tests {
     // Encode once outside the timer. Use the actual reference encoder so the
     // corpus exercises entropy decoding, prediction and the synthesis filters.
     fn packets(channels: usize) -> Vec<Vec<u8>> {
+        encode_packets(channels, None)
+    }
+
+    fn encode_packets(channels: usize, bandwidth: Option<c_int>) -> Vec<Vec<u8>> {
         unsafe extern "C" {
             fn opus_encoder_create(
                 rate: c_int,
@@ -219,6 +223,10 @@ mod tests {
         assert!(!st.is_null() && error == 0);
         // SAFETY: OPUS_SET_BITRATE_REQUEST takes one int.
         assert_eq!(unsafe { opus_encoder_ctl(st, 4002, bitrate) }, 0);
+        if let Some(bandwidth) = bandwidth {
+            // SAFETY: OPUS_SET_BANDWIDTH_REQUEST takes one int.
+            assert_eq!(unsafe { opus_encoder_ctl(st, 4008, bandwidth) }, 0);
+        }
         let mut corpus = Vec::new();
         let mut seed = 17_u32;
         for frame in 0..100 {
@@ -275,8 +283,13 @@ mod tests {
         if !is_x86_feature_detected!("avx2") || !is_x86_feature_detected!("fma") {
             return;
         }
-        for channels in [1, 2] {
-            let corpus = packets(channels);
+        // Force both SILK 3x conversions (8 -> 24 and 16 -> 48 kHz)
+        // in addition to the encoder's automatic bandwidth selection.
+        for (channels, bandwidth) in [(1, None), (2, None), (1, Some(1101)), (1, Some(1103))] {
+            let corpus = encode_packets(channels, bandwidth);
+            if let Some(bandwidth) = bandwidth {
+                assert!(corpus.iter().all(|p| c_int::from(p[0] >> 5) == bandwidth - 1101));
+            }
             for rate in [8000, 12000, 16000, 24000, 48000] {
                 let frames = rate as usize / 50;
                 let mut reference = Decoder::new(rate, channels).unwrap();
