@@ -54,6 +54,9 @@
 //! the card to keep short, and the driver's sleep only delays the next
 //! frame. [`CpuBound`] tells such stretches by the card's idle time, and
 //! the tick then goes without the sleep. The mode and the markers stay.
+//! Only NVAPI allows that: its driver falls back by itself when a frame
+//! brings no sleep. Streamline asks for the sleep and the markers on every
+//! frame, so nothing of this applies to it ([`sl_sleep_now`]).
 //!
 //! The mode is asked for ([`set`]: off, on, or on with boost, which also
 //! holds the card at its highest clock whatever the load) by the layer's
@@ -336,7 +339,7 @@ fn sl_sleep_now() -> bool {
 }
 
 /// `LARP_REFLEX_CPU_SLEEP`: the driver's sleep while the processor limits
-/// the frame rate.
+/// the frame rate, through NVAPI only.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum CpuSleep {
     /// None while [`CpuBound`] says so.
@@ -364,8 +367,8 @@ fn cpu_sleep_policy() -> CpuSleep {
     *POLICY.get_or_init(|| parse_cpu_sleep(&std::env::var("LARP_REFLEX_CPU_SLEEP").unwrap_or_default()))
 }
 
-/// Whether a tick sleeps. `held`: frame generation or a limit paces the
-/// frames by this sleep, so it stays in every policy.
+/// Whether a tick sleeps through NVAPI. `held`: frame generation or a limit
+/// paces the frames by this sleep, so it stays in every policy.
 const fn should_sleep(policy: CpuSleep, cpu_bound: bool, held: bool) -> bool {
     held || match policy {
         CpuSleep::Auto => !cpu_bound,
@@ -374,13 +377,34 @@ const fn should_sleep(policy: CpuSleep, cpu_bound: bool, held: bool) -> bool {
     }
 }
 
-/// What needs the sleep for its own pacing: a limit given to the driver, or
-/// any frame generation, also while it is asked for and not yet running.
+/// What needs the sleep for its own pacing.
+#[derive(Clone, Copy, Default)]
+struct Pacing {
+    /// A limit was given to the driver.
+    limit: bool,
+    /// Frames are generated now.
+    generating: bool,
+    /// The generator is asked for, also before the present that starts it.
+    dlss: bool,
+    fsr: bool,
+    xess: bool,
+}
+
+impl Pacing {
+    const fn holds(self) -> bool {
+        self.limit || self.generating || self.dlss || self.fsr || self.xess
+    }
+}
+
 fn sleep_held() -> bool {
-    GIVEN_LIMIT.load(Relaxed) != 0
-        || crate::dlssfg::running().is_some()
-        || crate::xefg::presents()
-        || (crate::streamline::active() && crate::dlssfg::dlss_wanted())
+    Pacing {
+        limit: GIVEN_LIMIT.load(Relaxed) != 0,
+        generating: crate::dlssfg::running().is_some(),
+        dlss: crate::streamline::active() && crate::dlssfg::dlss_wanted(),
+        fsr: crate::dlssfg::fsr_wanted(),
+        xess: crate::xefg::reserves_latency(),
+    }
+    .holds()
 }
 
 /// One presented frame, in microseconds.
@@ -480,9 +504,15 @@ impl CpuBound {
 /// Whether the ticks go without the driver's sleep ([`CpuBound`]).
 static CPU_BOUND: AtomicBool = AtomicBool::new(false);
 
+/// Whether [`CpuBound`] has a say in the sleep: with the mode on, through
+/// NVAPI and in the automatic policy.
+const fn follows_cpu_bound(active: bool, streamline: bool, policy: CpuSleep) -> bool {
+    active && !streamline && matches!(policy, CpuSleep::Auto)
+}
+
 /// Whether [`CpuBound`] needs the card's idle time.
 pub(crate) fn wants_card_clock() -> bool {
-    ACTIVE.load(Relaxed) && cpu_sleep_policy() == CpuSleep::Auto
+    follows_cpu_bound(ACTIVE.load(Relaxed), crate::streamline::active(), cpu_sleep_policy())
 }
 
 /// A frame of the title's was presented.
@@ -492,7 +522,7 @@ pub(crate) fn frame_load(load: Load) {
         return;
     }
     let mut state = STATE.lock().unwrap_or_else(PoisonError::into_inner);
-    if !ACTIVE.load(Relaxed) {
+    if !wants_card_clock() {
         // Turned off: nothing measured before it counts after.
         if CPU_BOUND.swap(false, Relaxed) || state.calm != 0 {
             *state = CpuBound::new();
@@ -916,7 +946,8 @@ static OF_THEIR_OWN: AtomicU64 = AtomicU64::new(0);
 static NOT_BEGUN: AtomicU64 = AtomicU64::new(0);
 static NOT_RUN: AtomicU64 = AtomicU64::new(0);
 static REFUSED: AtomicU64 = AtomicU64::new(0);
-/// Ticks since the last line that went without the sleep ([`should_sleep`]).
+/// Ticks since the last line that went without the sleep ([`should_sleep`],
+/// [`sl_sleep_now`]).
 static UNSLEPT: AtomicU64 = AtomicU64::new(0);
 
 fn mark(api: Backend, frame: u64, kind: Kind) {
@@ -940,12 +971,13 @@ pub fn tick_begin() {
     let Some(activation) = frames().tick_activation() else { return };
     // Numbered first: Streamline's sleep is for the frame about to begin.
     let frame = number();
-    let streamline = matches!(api, Backend::Streamline);
-    // A sleep forced through Streamline stays forced.
-    let forced = streamline && sl_sleep_policy() == SlSleep::Always;
-    if !forced && !should_sleep(cpu_sleep_policy(), CPU_BOUND.load(Relaxed), sleep_held()) {
+    let sleeps = match api {
+        Backend::Streamline => sl_sleep_now(),
+        Backend::Nvapi(_) => should_sleep(cpu_sleep_policy(), CPU_BOUND.load(Relaxed), sleep_held()),
+    };
+    if !sleeps {
         UNSLEPT.fetch_add(1, Relaxed);
-    } else if !streamline || sl_sleep_now() {
+    } else {
         let _zone = larp_tracy::zone!("Reflex: the driver's sleep before the game tick");
         let before = Instant::now();
         let slept_ok = match api {
@@ -1139,6 +1171,35 @@ mod tests {
         }
         assert!(should_sleep(CpuSleep::Auto, false, false) && !should_sleep(CpuSleep::Auto, true, false));
         assert!(should_sleep(CpuSleep::Always, true, false) && !should_sleep(CpuSleep::Never, false, false));
+    }
+
+    #[test]
+    fn only_nvapi_in_the_automatic_policy_follows_the_cpu_limit() {
+        assert!(follows_cpu_bound(true, false, CpuSleep::Auto));
+        for policy in [CpuSleep::Auto, CpuSleep::Always, CpuSleep::Never] {
+            // Streamline needs its sleep on every frame, and no card clock.
+            assert!(!follows_cpu_bound(true, true, policy));
+            assert!(!follows_cpu_bound(false, false, policy));
+        }
+        assert!(!follows_cpu_bound(true, false, CpuSleep::Always));
+        assert!(!follows_cpu_bound(true, false, CpuSleep::Never));
+    }
+
+    #[test]
+    fn a_generator_asked_for_holds_the_sleep_before_its_first_present() {
+        let none = Pacing::default();
+        assert!(!none.holds());
+        for pacing in [
+            Pacing { fsr: true, ..none },
+            Pacing { dlss: true, ..none },
+            Pacing { xess: true, ..none },
+            Pacing { generating: true, ..none },
+            Pacing { limit: true, ..none },
+        ] {
+            assert!(pacing.holds());
+            assert!(should_sleep(CpuSleep::Auto, true, pacing.holds()));
+            assert!(should_sleep(CpuSleep::Never, true, pacing.holds()));
+        }
     }
 
     /// A 25 ms frame with the card busy for `busy` percent of it.

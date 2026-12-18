@@ -385,6 +385,12 @@ pub(crate) fn dlss_wanted() -> bool {
     dlss_wanted_count() != 0
 }
 
+/// Whether FSR frame generation is asked for and can run, also before the
+/// present that starts it.
+pub(crate) fn fsr_wanted() -> bool {
+    selected(wanted()) == Some(Generator::Fsr)
+}
+
 /// Requested DLSS frames per real frame, limited to what the runtime offers.
 pub(crate) fn dlss_wanted_count() -> u32 {
     if crate::xefg::on() {
