@@ -87,7 +87,7 @@ use windows::Win32::Graphics::Direct3D12::{
     ID3D12GraphicsCommandList, ID3D12Resource,
 };
 use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT, DXGI_SAMPLE_DESC};
-use windows::Win32::Graphics::Dxgi::IDXGISwapChain3;
+use windows::Win32::Graphics::Dxgi::{DXGI_ERROR_DEVICE_REMOVED, IDXGISwapChain3};
 use windows::core::Interface;
 
 use crate::host::{Host, HostList, transition};
@@ -1432,7 +1432,9 @@ impl Presenting {
     fn reap(&mut self) -> u64 {
         let value = self.observe();
         let Some(done) = completion(value) else {
-            crate::host::fail(format_args!("{:?} reap: device removed, sent {}, observed {value}", self.owner, self.sent));
+            crate::host::fail_hr(DXGI_ERROR_DEVICE_REMOVED, format_args!(
+                "{:?} reap: device removed, sent {}, observed {value}", self.owner, self.sent
+            ));
         };
         if self.owner == Generator::Dlss {
             crate::framewarp::finish_private(&self.fence, done.0);
@@ -1529,7 +1531,7 @@ impl Presenting {
             crate::host::fail(format_args!("{:?} signal exhausted at {}", self.owner, self.sent));
         };
         if let Err(error) = host.run_own(&own.list, &self.fence, next) {
-            crate::host::fail(format_args!("frame generation: a submitted list could not be tracked ({error})"));
+            crate::host::fail_hr(error.code(), format_args!("frame generation: a submitted list could not be tracked ({error})"));
         }
         self.sent = next;
         own.sent = self.sent;
@@ -2756,7 +2758,7 @@ pub(crate) fn before_resize() {
         let done = match preflight(sent, deadline, Instant::now,
             || owners.map(|p| p.map_or(0, Presenting::observe)), std::thread::sleep) {
             Ok(done) => done,
-            Err(ResizeError::Removed(i)) => crate::host::fail(format_args!(
+            Err(ResizeError::Removed(i)) => crate::host::fail_hr(DXGI_ERROR_DEVICE_REMOVED, format_args!(
                 "{} resize: device removed, sent {}, observed {}", ["FSR", "DLSS"][i], sent[i], u64::MAX)),
             Err(ResizeError::TimedOut(values)) => crate::host::fail(format_args!(
                 "frame generation resize timed out after 2 s: FSR/DLSS sent {sent:?}, observed {values:?}")),
