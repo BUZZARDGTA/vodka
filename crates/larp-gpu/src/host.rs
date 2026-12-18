@@ -17547,9 +17547,16 @@ unsafe extern "system" {
     ) -> i32;
 }
 
+static WINE: OnceLock<bool> = OnceLock::new();
+
+/// Device selection probes Wine before publishing the device. Recording
+/// paths can read that same platform fact without initiating a probe.
+pub(crate) fn cached_wine() -> Option<bool> {
+    WINE.get().copied()
+}
+
 /// Whether we run under Wine (ntdll exports `wine_get_version`).
 pub(crate) fn on_wine() -> bool {
-    static WINE: OnceLock<bool> = OnceLock::new();
     *WINE.get_or_init(|| {
         use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleA, GetProcAddress};
         // SAFETY: plain lookups in ntdll, always loaded.
@@ -18385,6 +18392,7 @@ impl Meter {
             crate::pager::line(frames);
             crate::mips::line(frames);
             crate::slotfree::line(frames);
+            crate::texevents::view_age_line();
             #[cfg(feature = "diagnostics")]
             crate::shows::line();
             #[cfg(feature = "diagnostics")]

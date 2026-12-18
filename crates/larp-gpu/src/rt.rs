@@ -4217,6 +4217,20 @@ fn claim_compactions(
     copies
 }
 
+/// Under Wine the pool UAV barriers can miss Vulkan's acceleration-structure
+/// copy stage. Name it explicitly around each independent batch, inside the
+/// legacy barriers and before any postbuild query. No resource changes state.
+#[inline]
+fn structure_copies(wine: bool, mut emit: impl FnMut(crate::barriers::Wait), copies: impl FnOnce()) {
+    if wine {
+        emit(crate::barriers::Wait::StructureCopyBefore);
+    }
+    copies();
+    if wine {
+        emit(crate::barriers::Wait::StructureCopyAfter);
+    }
+}
+
 fn compact_prebuilt(l: &HostList, l4: &ID3D12GraphicsCommandList4) {
     static BUDGET: Mutex<CompactBudget> = Mutex::new(CompactBudget { frame: 0, bytes: 0 });
     let pressure = rt_pressure(crate::cardmem::figures());
@@ -4260,11 +4274,13 @@ fn compact_prebuilt(l: &HostList, l4: &ID3D12GraphicsCommandList4) {
     // The writer and compaction claims keep each source immutable.
     unsafe {
         l4.ResourceBarrier(&before);
-        for c in &copies {
-            l4.CopyRaytracingAccelerationStructure(
-                c.new.gpu, c.old.gpu, D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE_COMPACT,
-            );
-        }
+        structure_copies(crate::host::cached_wine() == Some(true), |wait| crate::barriers::wait(l, wait), || {
+            for c in &copies {
+                l4.CopyRaytracingAccelerationStructure(
+                    c.new.gpu, c.old.gpu, D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE_COMPACT,
+                );
+            }
+        });
         l4.ResourceBarrier(&after);
     }
     l.note_gpu_work();
@@ -4458,7 +4474,9 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
         l.note_rt_write();
         unsafe {
             l4.ResourceBarrier(&pre_barriers[..pre_len]);
-            l4.CopyRaytracingAccelerationStructure(gpu, from_gpu, how);
+            structure_copies(crate::host::cached_wine() == Some(true), |wait| crate::barriers::wait(l, wait), || {
+                l4.CopyRaytracingAccelerationStructure(gpu, from_gpu, how);
+            });
         }
         if let (Some(f), Some(r)) = (&from_range, &range) {
             let copies = &ready.copies;
@@ -6859,6 +6877,21 @@ fn pre_copy_uav_targets<T: Copy + Eq>(from: T, dest: T, pool: Option<T>) -> ([T;
 
 #[cfg(test)]
 mod pre_copy_uav_targets_tests {
+    #[test]
+    fn only_wine_brackets_structure_copies_with_enhanced_waits() {
+        use crate::barriers::Wait::{StructureCopyAfter, StructureCopyBefore};
+        for wine in [false, true] {
+            let events = std::cell::RefCell::new(Vec::new());
+            super::structure_copies(wine, |w| events.borrow_mut().push(Some(w)), || events.borrow_mut().push(None));
+            let events = events.into_inner();
+            if wine {
+                assert!(events == [Some(StructureCopyBefore), None, Some(StructureCopyAfter)]);
+            } else {
+                assert!(events == [None]);
+            }
+        }
+    }
+
     #[test]
     fn pre_copy_uav_targets_includes_dest_and_positions_pool_without_duplicates() {
         use super::pre_copy_uav_targets;

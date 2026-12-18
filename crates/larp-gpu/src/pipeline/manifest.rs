@@ -60,6 +60,11 @@ const RECORD: usize = 32;
 /// runtime knobs, logging, UI/presentation toggles, stall and crash
 /// diagnostics, and this switch itself.
 const RUNTIME_ONLY: &[&str] = &[
+    // The view-age switch (`texevents`): whether a streamed texture's view
+    // is made ahead and its slot held, or the young ones only counted. It
+    // is read at record time and reaches no pipeline's description, so an
+    // A/B of it keeps the manifest.
+    "LARP_VIEW_AGE",
     // Profile storage is independent of pipeline descriptions. The actual
     // post-processing settings are hashed separately in identity_now.
     "LARP_DATA_DIR",
@@ -1177,6 +1182,12 @@ mod tests {
                 assert_eq!(decode(&bytes, &changed.identity()).unwrap().get(&name(1)), Some(&name(2)));
             }
         }
+    }
+
+    #[test]
+    fn view_age_preserves_the_warm_manifest() {
+        assert!(RUNTIME_ONLY.contains(&"LARP_VIEW_AGE"));
+        assert!(!affects_blobs(OsStr::new("LARP_VIEW_AGE")));
     }
 
     #[test]

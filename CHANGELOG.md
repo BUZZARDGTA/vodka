@@ -40,6 +40,7 @@
 - Show the Frame Generation provider and estimated multiplier in the full F9 overlay. Stop Reflex sleeps and markers when Reflex is off. Delay recreating an unused DLSS Super Resolution standby while Ray Reconstruction is active (@Foam0 [#3238](https://github.com/skuza-oss/vodka/pull/3238)).
 
 ### Runtime stability and memory
+- Reduce NVIDIA GPU hangs under Wine and Proton by preparing streamed texture views before use and synchronizing ray-tracing structure copies (@ddm-j and @vanya890, ported by XmYx in [#2424](https://github.com/skuza-oss/vodka/pull/2424)).
 - Fix the draw-record pool exhaustion crash at `+0x4f3fc13`. Expand the pool to 40,000 records and redirect overflow writes to thread-local scratch space. An affected draw may temporarily lack textures until its record is rebuilt (@sanleesam [#3802](https://github.com/skuza-oss/vodka/pull/3802)).
 - Release idle sharpening textures when sharpening is disabled. For Frame Warp, this covers only the output, margin and distortion-field textures (@NebulaeTUT [#3741](https://github.com/skuza-oss/vodka/pull/3741)). Detect NVIDIA DXCache folders relocated through junctions or symbolic links (@HombaGay420 [#3816](https://github.com/skuza-oss/vodka/pull/3816)).
 - Evict unmapped placed textures in batches to prevent memory buildup and stale texture flashes on long drives. Keep resources alive through pending work, retire slots in stages and clamp direct compute dispatches to 65,535 groups per axis (recompdev/tequila and larp-more-better).
