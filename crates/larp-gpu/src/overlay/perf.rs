@@ -427,8 +427,8 @@ mod sampler {
     use crate::overlay::{self, advisor};
     use super::{COPIED, Ordering, PRESENTS, Size, TOGGLES, toggles};
 
-    const GRAPH_OVER_MS: f64 = 8_000.0;
-    const GRAPH_MAX: usize = 2048;
+    const GRAPH_OVER_MS: f64 = 12_000.0;
+    const GRAPH_MAX: usize = 3072;
     /// How often the panel is made anew.
     const REFRESH: Duration = Duration::from_millis(250);
     /// The frames the rate and the time are of: the last second's.
@@ -444,7 +444,7 @@ mod sampler {
         /// The [`TOGGLES`] it was started at: shown again, it starts anew.
         toggles: u32,
         last: Instant,
-        /// The last eight seconds of frame times, capped for uncapped menus.
+        /// The last twelve seconds of frame times, capped for uncapped menus.
         times: VecDeque<f32>,
         times_ms: f64,
         /// The times of the last [`LOWS_OVER_MS`] of frames, oldest first,
@@ -765,14 +765,14 @@ mod sampler {
         use larp_overlay::perf::Lows;
 
         #[test]
-        fn graph_retains_eight_seconds_across_rates_and_snapshots() {
+        fn graph_retains_twelve_seconds_across_rates_and_snapshots() {
             for fps in [60usize, 120] {
                 let mut s = Sampler::new(Size::Simple as u32, Instant::now());
                 s.record(41.7);
-                for _ in 0..10 * fps {
+                for _ in 0..14 * fps {
                     s.record(1000.0 / fps as f32);
                 }
-                assert!(s.times.len().abs_diff(8 * fps) <= 1);
+                assert!(s.times.len().abs_diff(12 * fps) <= 1);
                 assert!(s.times_ms >= GRAPH_OVER_MS && s.times_ms - f64::from(s.times[0]) < GRAPH_OVER_MS);
                 assert!(!s.times.contains(&41.7));
                 assert_eq!(s.minute.front(), Some(&41.7));
@@ -792,9 +792,9 @@ mod sampler {
             }
             assert_eq!(s.times.len(), GRAPH_MAX);
             assert_eq!(s.times_ms, GRAPH_MAX as f64);
-            s.record(9_000.0);
-            assert_eq!(s.times, [9_000.0]);
-            assert_eq!(s.times_ms, 9_000.0);
+            s.record(13_000.0);
+            assert_eq!(s.times, [13_000.0]);
+            assert_eq!(s.times_ms, 13_000.0);
             assert_eq!(s.minute.len(), GRAPH_MAX + 2);
         }
 
@@ -807,7 +807,7 @@ mod sampler {
             for _ in 0..4_800 {
                 s.record(12.5);
             }
-            assert_eq!(s.times.len(), 640);
+            assert_eq!(s.times.len(), 960);
             assert_eq!(s.times_ms, GRAPH_OVER_MS);
             assert_eq!(s.minute.len(), 4_800);
             assert_eq!(s.minute_ms, LOWS_OVER_MS);

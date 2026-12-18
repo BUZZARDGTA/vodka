@@ -6,6 +6,10 @@ use crate::{Canvas, Point, Rect, Rgb, Theme};
 
 const STYLE: TextStyle = TextStyle::new(Face::SemiBold, 12.0);
 const AXIS: f32 = 40.0;
+/// Target spacing between pooled graph samples (in virtual pixels).
+/// Averaging ~200 ms of frames per bucket keeps steady gameplay smooth and flat
+/// while genuine spikes still surface above the threshold.
+const BUCKET_PX: f32 = 4.5;
 
 fn spike_color(t: &Theme) -> Rgb {
     // Similar brightness can still mean distinct hues. Compare RGB distance
@@ -27,15 +31,21 @@ fn trace(frames: &[f32], width: f32) -> (Vec<f32>, f32) {
     let mut sorted = samples.clone();
     sorted.sort_unstable_by(f32::total_cmp);
     let median = sorted[n / 2] / 2.0 + sorted[(n - 1) / 2] / 2.0;
-    let buckets = (width.ceil() as usize).max(2);
+    let threshold = 30.0_f32.max(1.5 * median);
+    let buckets = ((width / BUCKET_PX).round() as usize).clamp(24, 64);
     if n > buckets {
         for i in 0..buckets {
             let bucket = &samples[i * n / buckets..(i + 1) * n / buckets];
-            samples[i] = bucket.iter().copied().fold(0.0, f32::max);
+            let max = bucket.iter().copied().fold(0.0, f32::max);
+            samples[i] = if max > threshold {
+                max
+            } else {
+                (bucket.iter().map(|&v| f64::from(v)).sum::<f64>() / bucket.len() as f64) as f32
+            };
         }
         samples.truncate(buckets);
     }
-    (samples, 30.0_f32.max(1.5 * median))
+    (samples, threshold)
 }
 
 struct Spike {
@@ -188,7 +198,7 @@ mod tests {
     }
 
     #[test]
-    fn pooling_preserves_early_and_edge_hitches_and_uses_raw_median() {
+    fn pooling_smooths_normal_jitter_while_preserving_hitches_and_raw_median() {
         let mut frames = [8.0; 960];
         for i in (0..frames.len()).step_by(4) {
             frames[i] = 24.0;
@@ -197,11 +207,14 @@ mod tests {
         frames[302] = 31.0;
         frames[959] = 37.0;
         let (samples, threshold) = trace(&frames, 280.0);
-        assert_eq!(samples.len(), 280);
+        let expected_buckets = ((280.0 / BUCKET_PX).round() as usize).clamp(24, 64);
+        assert_eq!(samples.len(), expected_buckets);
         assert_eq!(threshold, 30.0);
         assert_eq!(samples[0], 41.7);
-        assert_eq!(samples[279], 37.0);
+        assert_eq!(samples[expected_buckets - 1], 37.0);
         assert!(samples.contains(&31.0));
+        // Non-spike buckets average the 8/8/8/24 jitter smoothly to ~12 ms instead of 24 ms sawtooth.
+        assert!((samples[5] - 12.0).abs() < 1.5, "got {}", samples[5]);
         assert_eq!(peaks(&samples, threshold).len(), 3);
         assert_eq!(trace(&[20.0, 30.0, 25.0, 40.0], 4.0).1, 41.25);
     }
@@ -237,10 +250,10 @@ mod tests {
         draw(&mut canvas, theme, rect, &view);
         let picture = canvas.finish(0.0);
         let mut plot = picture.pixels.chunks_exact(281).skip(CAPTION as usize);
-        assert_eq!(plot.next().unwrap()[140], theme.danger.0);
         // Above the 16 ms trace only the narrow spike should disturb the panel.
+        assert!(plot.next().unwrap()[132..149].contains(&theme.danger.0));
         for row in plot.take(81) {
-            assert!(row[..138].iter().chain(&row[143..]).all(|&pixel| pixel == theme.panel.0));
+            assert!(row[..130].iter().chain(&row[151..]).all(|&pixel| pixel == theme.panel.0));
         }
         assert_eq!(picture.pixels[(CAPTION as usize + 86) * 281 + 20], theme.panel.mix(theme.accent, 0.2).0);
     }
