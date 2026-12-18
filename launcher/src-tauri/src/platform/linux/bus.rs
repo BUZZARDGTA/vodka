@@ -43,7 +43,7 @@ fn link(path: &Path) -> (String, bool) {
     let max = width("max_link_width");
     let lanes = |n: Option<u8>| n.map_or("unknown".into(), |n| format!("x{n}"));
     let mut detail = format!("{} (max {})", lanes(current), lanes(max));
-    // Idle speed can be lower by design. Only lane counts drive warnings.
+    // Idle speed and endpoint width can drop by design while the GPU is idle.
     let speed = |name| {
         let text = fs::read_to_string(path.join(name)).ok()?;
         let (value, _) = text.split_once(" GT/s")?;
@@ -96,8 +96,13 @@ fn inspect(adapter: &Adapter) -> (String, bool) {
         memory,
         bar,
     } = adapter;
-    let (width, mut warn) = link(device);
-    let mut detail = format!("{label}: PCIe {width}");
+    let (width, narrow_endpoint) = link(device);
+    let mut warn = false;
+    let mut detail = if narrow_endpoint {
+        format!("{label}: PCIe {width} (may drop while idle; recheck under load)")
+    } else {
+        format!("{label}: PCIe {width}")
+    };
     // Each physical link is reported twice. Compare the GPU and each switch
     // uplink against its own maximum, never an x8 GPU against an x16 slot.
     if let Ok(real) = device.canonicalize() {
@@ -200,12 +205,12 @@ mod tests {
     }
 
     #[test]
-    fn narrow_gpu_warns_even_without_bar_data() {
+    fn narrow_gpu_reports_info_with_idle_note_without_bar_data() {
         let t = tempfile::tempdir().unwrap();
         link_files(t.path(), 4, 16);
         let result = check(&[rtx(t.path())]).unwrap();
-        assert_eq!(result.status, Status::Warn);
-        assert!(result.detail.contains("PCIe x4 (max x16)"));
+        assert_eq!(result.status, Status::Info);
+        assert!(result.detail.contains("PCIe x4 (max x16) (may drop while idle; recheck under load)"));
         assert!(result.detail.contains("BAR unknown"));
     }
 
