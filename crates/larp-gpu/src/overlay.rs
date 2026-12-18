@@ -132,6 +132,49 @@ fn put(place: Place, panel: Panel) {
     mark_shown(place);
 }
 
+/// The version of the running `vodka.exe`, for the panels. Set once at start.
+static VERSION: OnceLock<String> = OnceLock::new();
+
+pub fn set_version(version: &str) {
+    let _ = VERSION.set(version.to_owned());
+}
+
+pub fn version() -> &'static str {
+    VERSION.get().map_or("", String::as_str)
+}
+
+/// Shows the settings in the middle from the next present on.
+pub fn show_settings(view: larp_overlay::SettingsView) {
+    let _ = view;
+    todo!("overlay: show settings")
+}
+
+/// The settings shown last and where `cursor` (0 to 1 over the client area)
+/// is on them, in design units; `None` while they are hidden. The point may
+/// lie outside the panel.
+pub fn settings_point(output: (u32, u32), cursor: [f32; 2]) -> Option<larp_overlay::Point> {
+    let _ = (output, cursor);
+    todo!("overlay: settings point")
+}
+
+/// Shows the performance panel in the corner from the next present on.
+pub(crate) fn show_perf(view: larp_overlay::PerfView) {
+    let _ = view;
+    todo!("overlay: show perf")
+}
+
+/// Shows the shaders' progress in the middle of the top.
+pub(crate) fn show_progress(notice: larp_overlay::Notice) {
+    let _ = notice;
+    todo!("overlay: show progress")
+}
+
+/// Shows the advisor's warning or limiter bar under the progress.
+pub(crate) fn show_notice(notice: larp_overlay::Notice) {
+    let _ = notice;
+    todo!("overlay: show notice")
+}
+
 fn mark_shown(place: Place) {
     let slot = &SLOTS[place as usize];
     let _changing = CHANGING.lock().unwrap_or_else(|e| e.into_inner());
