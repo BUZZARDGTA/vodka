@@ -267,9 +267,9 @@ enum Command {
     /// Show the paths the environment gives (`LARP_GAME_DIR`,
     /// `LARP_CACHE_DIR`, `LARP_DATA_DIR`) and check them.
     Config,
-    /// Put NVIDIA's shader heap setting into this program's driver profile
-    /// (`larp-gpu` `nvprofile.rs`). Exit code 0 set, 1 failed, 2 needs
-    /// administrator rights, 3 nothing to do here.
+    /// Configure the NVIDIA shader heap for VODKA.
+    /// Returns 0 on success, 1 on failure, 2 if administrator rights are
+    /// required, or 3 if no NVIDIA driver settings are available.
     // VILauncher reports the hyphenated spelling (#668).
     #[command(visible_alias = "nv-profile")]
     Nvprofile,
@@ -520,6 +520,7 @@ mod tests {
             assert!(matches!(cli.command, Command::Nvprofile), "{name}");
             let help = Cli::try_parse_from(["vodka", name, "--help"]).err().expect("subcommand help");
             assert_eq!(help.kind(), ErrorKind::DisplayHelp, "{name}");
+            assert!(help.to_string().contains("VODKA"), "{help}");
         }
         assert!(Cli::try_parse_from(["vodka", "nv_profile"]).is_err());
     }

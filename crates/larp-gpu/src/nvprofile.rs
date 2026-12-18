@@ -391,7 +391,7 @@ pub(crate) fn apply() {
             bit = format_args!("{BIT:#010x}"),
             why,
             "NVIDIA driver profile: the shader heap setting is not set, and writing it needs administrator rights: \
-             run `larp nvprofile` as administrator once (the package's configure.cmd does, with one prompt), or set \
+             run `vodka.exe nvprofile` as administrator once, or set \
              it by hand in this program's profile (NVIDIA Profile Inspector)"
         ),
         Outcome::Refused { why, needs_administrator: false } => tracing::warn!(
