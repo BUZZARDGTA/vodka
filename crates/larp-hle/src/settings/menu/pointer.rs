@@ -56,6 +56,7 @@ impl Input {
         self.event(message, at);
     }
 
+    #[cfg(test)]
     fn sample(&mut self, cursor: Option<[f32; 2]>, down: bool) -> Pointer {
         self.sample_over(cursor, down, true)
     }

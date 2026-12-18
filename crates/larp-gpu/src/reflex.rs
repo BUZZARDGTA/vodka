@@ -625,9 +625,9 @@ const SHORT_STRETCH: u32 = 240;
 const CALM_MOST: u32 = 512;
 /// The card's busy share in percent, and a wait in microseconds: below the
 /// first a stretch may begin, from the second on it ends.
-const BUSY_PERCENT: [u64; 2] = [80, 88];
+const BUSY_PERCENT: [u64; 2] = [86, 93];
 const WAIT_US: [u64; 2] = [500, 2_000];
-const PRESENT_US: [u64; 2] = [1_000, 2_000];
+const PRESENT_US: [u64; 2] = [2_000, 5_000];
 
 impl CpuBound {
     const fn new() -> Self {
@@ -1904,9 +1904,9 @@ mod tests {
     fn cpu_bound_frames_drop_the_sleep_and_a_busy_card_returns_it() {
         let mut s = begun();
         // Between the two thresholds it stays as it is.
-        assert_eq!(until(&mut s, FREE, 85, 1000), None);
-        assert_eq!(until(&mut s, FREE, 88, 1000), Some((1, Change::Ends(Keeps::GpuBusy))));
-        assert_eq!(until(&mut s, FREE, 85, 1000), None);
+        assert_eq!(until(&mut s, FREE, 90, 1000), None);
+        assert_eq!(until(&mut s, FREE, 93, 1000), Some((1, Change::Ends(Keeps::GpuBusy))));
+        assert_eq!(until(&mut s, FREE, 90, 1000), None);
         // A GPU-bound frame under the driver's sleep: nothing waits for it.
         assert_eq!(until(&mut CpuBound::new(), FREE, 97, 2000), None);
     }
