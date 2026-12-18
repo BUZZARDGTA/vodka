@@ -657,7 +657,7 @@ const SHORT_STRETCH: u32 = 240;
 const CALM_MOST: u32 = 512;
 /// The card's busy share in percent, and a wait in microseconds: below the
 /// first a stretch may begin, from the second on it ends.
-const BUSY_PERCENT: [u64; 2] = [86, 93];
+const BUSY_PERCENT: [u64; 2] = [88, 96];
 const WAIT_US: [u64; 2] = [500, 2_000];
 const PRESENT_US: [u64; 2] = [2_000, 5_000];
 
@@ -2130,9 +2130,9 @@ mod tests {
     fn cpu_bound_frames_drop_the_sleep_and_a_busy_card_returns_it() {
         let mut s = begun();
         // Between the two thresholds it stays as it is.
-        assert_eq!(until(&mut s, FREE, 90, 1000), None);
-        assert_eq!(until(&mut s, FREE, 93, 1000), Some((1, Change::Ends(Keeps::GpuBusy))));
-        assert_eq!(until(&mut s, FREE, 90, 1000), None);
+        assert_eq!(until(&mut s, FREE, 92, 1000), None);
+        assert_eq!(until(&mut s, FREE, 96, 1000), Some((1, Change::Ends(Keeps::GpuBusy))));
+        assert_eq!(until(&mut s, FREE, 92, 1000), None);
         // A GPU-bound frame under the driver's sleep: nothing waits for it.
         assert_eq!(until(&mut CpuBound::new(), FREE, 97, 2000), None);
     }
@@ -2165,7 +2165,7 @@ mod tests {
         }
         // At the cap with a busy card, the card is the reason.
         let mut s = begun();
-        assert_eq!(s.frame(capped, Some(95), false), Some(Change::Ends(Keeps::GpuBusy)));
+        assert_eq!(s.frame(capped, Some(97), false), Some(Change::Ends(Keeps::GpuBusy)));
         assert_eq!(s.need, 2 * CALM_FRAMES);
         // A wait for the card costs the next stretch too.
         let mut s = begun();
@@ -2195,7 +2195,7 @@ mod tests {
         let mut s = CpuBound::new();
         let mut switches = 0;
         for _ in 0..10_000 {
-            let busy = if s.without.is_some() { 95 } else { 70 };
+            let busy = if s.without.is_some() { 97 } else { 70 };
             switches += u32::from(s.frame(FREE, Some(busy), false).is_some());
         }
         assert_eq!(s.need, CALM_MOST);
