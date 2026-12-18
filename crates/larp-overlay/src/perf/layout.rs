@@ -4,6 +4,7 @@ use crate::{Pool, Rect, Size, count};
 
 pub(super) const PAD: f32 = 16.0;
 pub(super) const ROW: f32 = 19.0;
+pub(super) const CAPTION: f32 = 6.0 + ROW;
 pub(super) const LABEL: TextStyle = TextStyle::new(Face::Regular, 13.5);
 pub(super) const VALUE: TextStyle = TextStyle::new(Face::SemiBold, 13.5);
 pub(super) const TITLE: TextStyle = TextStyle::new(Face::Bold, 15.0);
@@ -34,11 +35,10 @@ pub(super) struct Layout<'a> {
 
 pub(super) enum Block<'a> {
     Header(&'a str),
-    Rate(Option<f32>, Option<f32>),
-    Resolution(Option<([u32; 2], [u32; 2])>, Option<Lows>),
-    Graph(&'a [f32]),
+    Rate { displayed: f32, real: Option<f32> },
+    Resolution(Option<([u32; 2], [u32; 2])>, Option<&'a FrameGeneration>),
+    Graph(&'a PerfView),
     Lows(Lows),
-    Generation(&'a FrameGeneration),
     Limiter { heading: Vec<String>, tip: Vec<String>, urgent: bool },
     Meter { label: &'static str, value: String, fraction: Option<f32>, warn: bool },
     Line { label: &'static str, value: String, warn: bool },
@@ -52,23 +52,20 @@ impl<'a> Layout<'a> {
         let width = if full.is_some() { 316.0 } else { 280.0 };
         let mut layout = Self { size: Size::new(width, 0.0), blocks: Vec::with_capacity(20) };
         layout.push(12.0, ROW, Block::Header(&view.version));
-        if view.fps.is_some() || view.frame_ms.is_some() {
-            layout.push(8.0, if view.fps.is_some() { 40.0 } else { ROW }, Block::Rate(view.fps, view.frame_ms));
+        let fg = view.frame_generation.as_ref();
+        if let Some(displayed) = fg.map(|f| f.fps).or(view.fps) {
+            layout.push(8.0, 40.0, Block::Rate { displayed, real: fg.and(view.fps) });
         }
-        let compact_low = view.lows.filter(|_| full.is_none());
-        if view.render.is_some() || compact_low.is_some() {
-            layout.push(9.0, ROW, Block::Resolution(view.render, compact_low));
+        if view.render.is_some() || fg.is_some() {
+            layout.push(9.0, ROW, Block::Resolution(view.render, fg));
         }
-        if let Some(full) = full {
-            if !full.frames_ms.is_empty() {
-                layout.push(11.0, 92.0, Block::Graph(&full.frames_ms));
+        if full.is_some() {
+            if !view.frames_ms.is_empty() {
+                layout.push(10.0, CAPTION + 80.0, Block::Graph(view));
             }
             if let Some(lows) = view.lows {
                 layout.push(9.0, ROW * 2.0, Block::Lows(lows));
             }
-        }
-        if let Some(fg) = &view.frame_generation {
-            layout.push(7.0, ROW, Block::Generation(fg));
         }
         if let Some(limit) = &view.limiter {
             let width = width - 2.0 * PAD;
@@ -79,7 +76,7 @@ impl<'a> Layout<'a> {
             let tip = limit.tip.as_deref().filter(|s| !s.is_empty())
                 .map(|s| wrap_tip(s, width)).unwrap_or_default();
             let height = 9.0 + ROW * (heading.len() + tip.len()) as f32 + 10.0;
-            layout.push(11.0, height, Block::Limiter { heading, tip, urgent: limit.urgent });
+            layout.push(10.0, height, Block::Limiter { heading, tip, urgent: limit.urgent });
         }
         if let Some(full) = full {
             layout.resources(full);
@@ -87,8 +84,13 @@ impl<'a> Layout<'a> {
                 layout.warp(warp);
             }
             layout.pipelines(full.pipelines);
+            layout.size.height += 14.0;
+        } else if view.frames_ms.is_empty() {
+            layout.size.height += 12.0;
+        } else {
+            let gap = if view.limiter.is_some() { 0.0 } else { 10.0 };
+            layout.push(gap, CAPTION + 38.0, Block::Graph(view));
         }
-        layout.size.height += if full.is_some() { 14.0 } else { 12.0 };
         layout
     }
 

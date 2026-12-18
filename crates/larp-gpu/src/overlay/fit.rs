@@ -103,19 +103,26 @@ mod tests {
         let progress = Notice::Progress {
             headline: "Preparing shaders".into(), detail: None, done: Some((1, 2)), warning: None,
         };
-        let compact = larp_overlay::PerfView {
+        let mut view = larp_overlay::PerfView {
             fps: Some(60.0), render: Some(([1280, 720], [1920, 1080])), ..Default::default()
-        }.size();
-        for (output, menu, hud, banner) in [
-            ((1920, 1080), (1272, 756), (269, 114), (384, 86)),
-            ((2560, 1440), (1696, 1008), (358, 152), (512, 115)),
-            ((3840, 2160), (2544, 1512), (538, 228), (768, 173)),
+        };
+        let compact = view.size();
+        view.frames_ms = vec![16.7; 120];
+        view.frame_generation = Some(larp_overlay::perf::FrameGeneration {
+            backend: "DLSS".into(), ratio: 2.0, fps: 120.0,
+        });
+        let graph = view.size();
+        for (output, menu, hud, with_graph, banner) in [
+            ((1920, 1080), (1272, 756), (269, 114), (269, 173), (384, 86)),
+            ((2560, 1440), (1696, 1008), (358, 152), (358, 230), (512, 115)),
+            ((3840, 2160), (2544, 1512), (538, 228), (538, 346), (768, 173)),
         ] {
             let pixels = |size: Size, fit: Fit| {
                 ((size.width * fit.scale).round() as u32, (size.height * fit.scale).round() as u32)
             };
             assert_eq!(pixels(SIZE, settings(output).unwrap()), menu);
             assert_eq!(pixels(compact, corner(output, compact, 100).unwrap()), hud);
+            assert_eq!(pixels(graph, corner(output, graph, 100).unwrap()), with_graph);
             let fit = notice(output, Room::default(), &progress).unwrap();
             assert_eq!(pixels(progress.size(fit.most), fit), banner);
         }

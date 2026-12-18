@@ -59,19 +59,40 @@ fn main() -> Result<(), Box<dyn Error>> {
     save("progress-warning", compiling.draw(&theme, scale, 1280.0))?;
 
     let mut perf = PerfView {
-        version: VERSION.into(),
+        version: "0.7.8".into(),
         fps: Some(62.0),
+        frames_ms: frames(),
         frame_ms: Some(16.1),
         render: Some(([1280, 720], [1920, 1080])),
         lows: Some(Lows { one_percent_ms: 19.6, tenth_percent_ms: 26.3, longest_ms: 41.7 }),
         ..Default::default()
     };
-    save("f9-compact", perf.draw(&theme, scale))?;
     let mut full = full();
-    perf.limiter = Some(limiter());
-    perf.full = Some(Box::new(full.clone()));
-    save("f9-full", perf.draw(&theme, scale))?;
+    for (suffix, ratio) in [("", 1.0), ("-2x", 2.0), ("-4x", 4.0)] {
+        perf.frame_generation = (ratio > 1.0).then(|| FrameGeneration {
+            backend: "DLSS".into(), ratio, fps: 62.0 * ratio,
+        });
+        perf.full = None;
+        perf.limiter = None;
+        save(&format!("f9-compact{suffix}"), perf.draw(&theme, scale))?;
+        perf.limiter = Some(Limiter { tip: Some("Lower the upscaling mode or draw distance".into()), ..limiter() });
+        perf.full = Some(Box::new(full.clone()));
+        save(&format!("f9-full{suffix}"), perf.draw(&theme, scale))?;
+    }
+    perf.full = None;
+    let fast = PerfView {
+        fps: Some(312.0), frame_ms: Some(3.2), frames_ms: vec![3.2; 120], lows: None, render: None,
+        frame_generation: Some(FrameGeneration { backend: String::new(), ratio: 4.0, fps: 1248.0 }),
+        version: perf.version.clone(), ..Default::default()
+    };
+    save("f9-compact-four-digits", fast.draw(&theme, scale))?;
+    perf.limiter = Some(Limiter {
+        headline: "VRAM nearly full".into(), figure: Some("7.1 of 7.2 GB".into()),
+        tip: Some("Lower the texture quality or upscaling mode".into()), urgent: true,
+    });
+    save("f9-compact-4x-vram", perf.draw(&theme, scale))?;
     perf.frame_generation = Some(FrameGeneration { backend: "DLSS".into(), ratio: 2.0, fps: 124.0 });
+    full.vram = Some(vram());
     perf.limiter = Some(Limiter { tip: Some("Lower the upscaling mode".into()), ..limiter() });
     full.cpu = Some(Cpu { own: 46.0, pc: 93.0, busiest_thread: Some(71.0) });
     full.copied_mb = Some(18.4);
@@ -113,24 +134,25 @@ fn vram() -> Vram {
     Vram { used: pools.iter().map(|p| p.bytes).sum(), target: Some(mb(7373)), budget: mb(8192), pools }
 }
 
+// Fixed samples keep the frame time graph comparable between renders.
+fn frames() -> Vec<f32> {
+    (0..120).map(|i| {
+        let t = i as f32;
+        if i == 94 { 41.7 } else { 16.1 + 0.8 * (t / 9.0).sin() + 1.1 * (t * 2.6).sin() }
+    }).collect()
+}
+
 fn full() -> Full {
-    // Fixed sample positions keep the frame time graph comparable between renders.
-    let frames_ms = (0..120).map(|i| match i {
-        12 | 109 => 41.7,
-        13 | 110 => 23.0,
-        36 | 89 => 21.5,
-        _ => {
-            let t = i as f32;
-            16.0 + 1.1 * (t / 17.0).sin() + 0.7 * (t / 5.3).sin() + 0.8 * (t * 2.6).sin()
-        }
-    }).collect();
+    let pools: Vec<_> = [
+        ("Streamed", 2458), ("Textures", 1536), ("Ray tracing", 1126),
+        ("Geometry", 717), ("Frame gen", 410), ("Other", 307),
+    ].into_iter().map(|(name, size)| Pool { name: name.into(), bytes: mb(size) }).collect();
     Full {
-        frames_ms,
         gpu_percent: Some(97.0),
         cpu: Some(Cpu { own: 46.0, pc: 52.0, busiest_thread: Some(71.0) }),
         ram: mb(11469),
         ram_total: mb(32768),
-        vram: Some(vram()),
+        vram: Some(Vram { used: pools.iter().map(|p| p.bytes).sum(), target: None, budget: mb(7373), pools }),
         pipelines: Pipelines { ready: 18_204, ..Default::default() },
         ..Default::default()
     }

@@ -16,11 +16,10 @@ impl Layout<'_> {
                     let version = fit(version, VALUE, r.right() - end - 10.0);
                     right(&mut canvas, r.right(), y, &version, VALUE, t.muted);
                 }
-                Block::Rate(fps, ms) => rate(&mut canvas, t, r, fps, ms),
-                Block::Resolution(render, low) => resolution(&mut canvas, t, r, render, low),
-                Block::Graph(frames) => graph::draw(&mut canvas, t, r, frames),
+                Block::Rate { displayed, real } => rate(&mut canvas, t, r, displayed, real),
+                Block::Resolution(render, fg) => resolution(&mut canvas, t, r, render, fg),
+                Block::Graph(view) => graph::draw(&mut canvas, t, r, view),
                 Block::Lows(lows) => trio(&mut canvas, t, r, lows),
-                Block::Generation(fg) => generation(&mut canvas, t, r, fg),
                 Block::Limiter { heading, tip, urgent } => {
                     canvas.fill(r, t.surface);
                     let mut middle = r.y + 9.0 + ROW / 2.0;
@@ -67,26 +66,32 @@ pub(super) fn right(c: &mut Canvas, x: f32, y: f32, text: &str, style: TextStyle
     start
 }
 
-fn rate(c: &mut Canvas, t: &Theme, r: Rect, fps: Option<f32>, ms: Option<f32>) {
-    let y = r.bottom() - 10.0;
-    let mut end = r.right();
-    if let Some(ms) = ms {
-        let style = TextStyle::new(Face::Bold, 17.0);
-        let value = fit(&format!("{ms:.1} ms"), style, r.width * 0.4);
-        end = right(c, end, y, &value, style, t.fg) - 10.0;
-    }
-    if let Some(fps) = fps {
-        let units = TextStyle::new(Face::ItalicBold, 16.0);
-        let digits = format!("{:.0}", fps.clamp(0.0, 9999.0));
-        let mut style = TextStyle::new(Face::ItalicBlack, 50.0);
-        let available = end - r.x - measure("FPS", units) - 7.0;
-        style.size *= (available / measure(&digits, style)).min(1.0);
-        let after = left(c, r.x, r.center().y, &digits, style, t.fg);
-        left(c, after.max(r.x + 64.0) + 7.0, y, "FPS", units, t.muted);
+fn rate(c: &mut Canvas, t: &Theme, r: Rect, displayed: f32, real: Option<f32>) {
+    let units = TextStyle::new(Face::ItalicBold, 16.0);
+    let number = TextStyle::new(Face::Bold, 22.0);
+    let label = TextStyle::new(Face::Bold, 13.5);
+    let digits = |fps: f32| format!("{:.0}", fps.clamp(0.0, 9999.0));
+    let real = real.map(digits);
+    let side = real.as_ref().map_or(0.0, |value| {
+        measure(value, number) + 5.0 + measure("real FPS", label)
+    });
+    let available = r.width - 8.0 - side.max(measure("FPS", units));
+    let displayed = digits(displayed);
+    let mut style = TextStyle::new(Face::ItalicBlack, 50.0);
+    style.size *= (available / measure(&displayed, style)).min(1.0);
+    let x = left(c, r.x, r.center().y - 0.5, &displayed, style, t.fg) + 8.0;
+    if let Some(value) = real {
+        left(c, x, r.y + 8.5, "FPS", units, t.muted);
+        // Both runs share the baseline of the lower line in the mock.
+        let base = r.bottom() - 6.0;
+        let advance = c.text(Point::new(x, base), &value, number, t.fg);
+        c.text(Point::new(x + advance + 5.0, base), "real FPS", label, t.muted);
+    } else {
+        left(c, x, r.bottom() - 10.0, "FPS", units, t.muted);
     }
 }
 
-fn low(ms: f32) -> String {
+pub(super) fn low(ms: f32) -> String {
     if ms.is_finite() && ms > 0.0 {
         format!("{:.0}", (1000.0 / ms).min(9999.0))
     } else {
@@ -94,12 +99,23 @@ fn low(ms: f32) -> String {
     }
 }
 
-fn resolution(c: &mut Canvas, t: &Theme, r: Rect, render: Option<([u32; 2], [u32; 2])>, lows: Option<Lows>) {
+fn badge(fg: &FrameGeneration) -> String {
+    let backend = if fg.backend.is_empty() { "Frame gen" } else { &fg.backend };
+    let ratio = fg.ratio;
+    let nearest = ratio.round();
+    if (nearest - 0.15..=nearest + 0.15).contains(&ratio) {
+        format!("{backend} {nearest:.0}x")
+    } else {
+        format!("{backend} {ratio:.1}x")
+    }
+}
+
+fn resolution(c: &mut Canvas, t: &Theme, r: Rect, render: Option<([u32; 2], [u32; 2])>, fg: Option<&FrameGeneration>) {
     let y = r.center().y;
     let mut end = r.right();
-    if let Some(lows) = lows {
-        let x = right(c, end, y, &low(lows.one_percent_ms), VALUE, t.fg);
-        end = right(c, x, y, "1% low ", LABEL, t.muted) - 10.0;
+    if let Some(fg) = fg {
+        let width = if render.is_some() { r.width * 0.4 } else { r.width };
+        end = right(c, end, y, &fit(&badge(fg), VALUE, width), VALUE, t.fg) - 10.0;
     }
     if let Some(([w, h], [ow, oh])) = render {
         let from = fit(&format!("{w}×{h}"), VALUE, (end - r.x) * 0.5);
@@ -121,21 +137,6 @@ fn trio(c: &mut Canvas, t: &Theme, r: Rect, lows: Lows) {
         left(c, x, r.bottom() - ROW / 2.0, &value, style, t.fg);
         x += width + gap;
     }
-}
-
-fn generation(c: &mut Canvas, t: &Theme, r: Rect, fg: &FrameGeneration) {
-    let y = r.center().y;
-    let value = fit(&format!("{:.0} FPS", fg.fps), VALUE, 78.0);
-    let end = right(c, r.right(), y, &value, VALUE, t.fg) - 8.0;
-    let suffix = format!(" frame generation {:.1}x (est.)", fg.ratio);
-    let width = end - r.x;
-    let remaining = width - measure(&suffix, LABEL);
-    let label = if !fg.backend.is_empty() && remaining >= measure("DLSS", LABEL) {
-        format!("{}{suffix}", fit(&fg.backend, LABEL, remaining))
-    } else {
-        format!("Frame generation {:.1}x (est.)", fg.ratio)
-    };
-    left(c, r.x, y, &fit(&label, LABEL, width), LABEL, t.muted);
 }
 
 fn memory(c: &mut Canvas, t: &Theme, r: Rect, vram: &Vram) {
@@ -165,5 +166,37 @@ fn memory(c: &mut Canvas, t: &Theme, r: Rect, vram: &Vram) {
             x += column + COLUMN_GAP;
         }
         y += ROW + 1.0;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn four_digit_rate_keeps_the_side_column_inside_the_padding() {
+        let theme = Theme::EMBER;
+        let mut canvas = Canvas::new(crate::Size::new(280.0, 40.0), 1.0, theme.bg);
+        rate(&mut canvas, &theme, Rect::new(PAD, 0.0, 280.0 - 2.0 * PAD, 40.0), 1248.0, Some(312.0));
+        let picture = canvas.finish(0.0);
+        let rows = picture.pixels.chunks_exact(280);
+        for row in rows {
+            assert!(row[264..].iter().all(|pixel| *pixel == theme.bg.0));
+        }
+        // The real rate and its label both occupy the bottom line.
+        let ink = |x| picture.pixels.chunks_exact(280).skip(18).any(|row| row[x] != theme.bg.0);
+        assert!((250..264).any(ink));
+    }
+
+    #[test]
+    fn generation_badge_snaps_near_whole_multipliers() {
+        let badge_for = |backend: &str, ratio| badge(&FrameGeneration { backend: backend.into(), ratio, fps: 124.0 });
+        for ratio in [1.85, 2.0, 2.15] {
+            assert_eq!(badge_for("DLSS", ratio), "DLSS 2x");
+        }
+        assert_eq!(badge_for("FSR", 3.0), "FSR 3x");
+        assert_eq!(badge_for("DLSS", 3.99), "DLSS 4x");
+        assert_eq!(badge_for("XeSS", 1.6), "XeSS 1.6x");
+        assert_eq!(badge_for("", 2.0), "Frame gen 2x");
     }
 }

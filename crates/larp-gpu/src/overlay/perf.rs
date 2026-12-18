@@ -685,6 +685,7 @@ mod sampler {
                 version: overlay::version().into(),
                 fps: rate.map(|(fps, _)| fps as f32),
                 frame_ms: rate.map(|(_, ms)| ms),
+                frames_ms: self.times.iter().copied().collect(),
                 frame_generation: rate.and_then(|(fps, _)| self.generated(fg, fps)),
                 render: crate::dlss::dispatch_sizes().map(|[rw, rh, ow, oh]| ([rw, rh], [ow, oh])),
                 lows: super::frame_lows(self.minute.iter().copied()),
@@ -697,7 +698,6 @@ mod sampler {
             let copied = f32::from_bits(COPIED.load(Ordering::Relaxed));
             let groups = crate::host::host().and_then(|h| h.video_memory_groups());
             Full {
-                frames_ms: self.times.iter().copied().collect(),
                 gpu_percent: super::gpu_busy(),
                 copied_mb: copied.is_finite().then_some(copied),
                 cpu: super::cpu_percent(),
@@ -770,12 +770,14 @@ mod sampler {
             assert_eq!(view.lows, Some(Lows { one_percent_ms: 55.0, tenth_percent_ms: 100.0, longest_ms: 100.0 }));
             assert!(view.full.is_none());
 
-            s.switch_session(Size::Full as u32);
             s.times.extend((1..=120).map(|n| n as f32));
+            let compact = s.view();
+            assert_eq!(compact.frames_ms, (1..=120).map(|n| n as f32).collect::<Vec<_>>());
+            s.switch_session(Size::Full as u32);
             let expanded = s.view();
+            assert!(expanded.full.is_some());
             assert_eq!(expanded.lows, view.lows);
-            let graph = expanded.full.unwrap().frames_ms;
-            assert_eq!(graph, (1..=120).map(|n| n as f32).collect::<Vec<_>>());
+            assert_eq!(expanded.frames_ms, compact.frames_ms);
         }
 
         #[test]

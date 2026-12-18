@@ -1,4 +1,6 @@
-use super::draw::{left, right};
+use super::PerfView;
+use super::draw::{left, low, right};
+use super::layout::{CAPTION, LABEL, PAD, ROW, VALUE};
 use crate::text::{Face, TextStyle, fit, measure};
 use crate::{Canvas, Point, Rect, Theme};
 
@@ -25,7 +27,7 @@ fn peaks(samples: &[f32]) -> Vec<usize> {
     order
 }
 
-fn hitches(plot: Rect, samples: &[f32], points: &[Point], caption: Rect, peaks: &[usize]) -> Vec<Hitch> {
+fn hitches(plot: Rect, samples: &[f32], points: &[Point], peaks: &[usize]) -> Vec<Hitch> {
     let mut chosen: Vec<Hitch> = Vec::new();
     for &i in peaks {
         let point = points[i];
@@ -38,7 +40,7 @@ fn hitches(plot: Rect, samples: &[f32], points: &[Point], caption: Rect, peaks: 
         }
         for x in xs {
             let rect = Rect::new(x - 2.0, y - 7.0, width + 4.0, 14.0);
-            if rect.x < plot.x || rect.right() > plot.right() || overlaps(rect, caption) {
+            if rect.x < plot.x || rect.right() > plot.right() {
                 continue;
             }
             // Reserve the peak as well as its label, even when two labels
@@ -55,35 +57,58 @@ fn hitches(plot: Rect, samples: &[f32], points: &[Point], caption: Rect, peaks: 
     chosen
 }
 
-pub(super) fn draw(c: &mut Canvas, t: &Theme, r: Rect, frames: &[f32]) {
+fn caption(c: &mut Canvas, t: &Theme, r: Rect, view: &PerfView) {
+    let y = r.y + CAPTION - ROW / 2.0;
+    let label = if view.frame_generation.is_some() { "Real frame time" } else { "Frame time" };
+    let start = left(c, r.x + PAD, y, label, LABEL, t.muted);
+    let mut end = r.right() - PAD;
+    if view.full.is_none() {
+        if let Some(lows) = view.lows {
+            let x = right(c, end, y, &low(lows.one_percent_ms), VALUE, t.fg);
+            end = right(c, x, y, "1% low ", LABEL, t.muted) - 10.0;
+        }
+        if let Some(ms) = view.frame_ms {
+            left(c, start, y, &fit(&format!(" {ms:.1} ms"), VALUE, end - start), VALUE, t.fg);
+        }
+    } else if let Some(ms) = view.frame_ms {
+        right(c, end, y, &fit(&format!("{ms:.1} ms"), VALUE, end - start - 10.0), VALUE, t.fg);
+    }
+}
+
+pub(super) fn draw(c: &mut Canvas, t: &Theme, r: Rect, view: &PerfView) {
+    c.fill(r, t.panel);
+    caption(c, t, r, view);
+    let axis = if view.full.is_some() { AXIS } else { 0.0 };
+    let plot = Rect::new(r.x + axis, r.y + CAPTION, r.width - axis, r.height - CAPTION);
+    let frames = &view.frames_ms;
     let samples: Vec<_> = frames[frames.len().saturating_sub(120)..].iter().copied()
         .filter(|v| v.is_finite() && *v >= 0.0).collect();
     let longest = samples.iter().copied().fold(0.0, f32::max);
     let top = (f64::from(longest) * 1.1).max(46.0);
-    let y = |v: f32| r.bottom() - (f64::from(v) / top) as f32 * r.height;
-    let plot = Rect::new(r.x + AXIS, r.y, r.width - AXIS, r.height);
-    c.fill(r, t.panel);
-    let mut previous = r.bottom() - 11.0;
-    right(c, plot.x - 6.0, previous, "ms", STYLE, t.muted);
-    for (time, label) in [(16.7, "17"), (33.3, "33")] {
-        let y = y(time);
-        if previous - y >= 14.0 {
-            right(c, plot.x - 6.0, y, label, STYLE, t.muted);
-            previous = y;
+    let y = |v: f32| plot.bottom() - (f64::from(v) / top) as f32 * plot.height;
+    if view.full.is_some() {
+        let mut previous = plot.bottom() - 11.0;
+        right(c, plot.x - 6.0, previous, "ms", STYLE, t.muted);
+        for (time, label) in [(16.7, "17"), (33.3, "33")] {
+            let y = y(time);
+            if previous - y >= 14.0 {
+                right(c, plot.x - 6.0, y, label, STYLE, t.muted);
+                previous = y;
+            }
+            let mut x = plot.x;
+            while x < plot.right() {
+                c.fill(Rect::new(x, y - 0.5, 2.0, 1.0), t.line_strong);
+                x += 6.0;
+            }
         }
-        let mut x = plot.x;
-        while x < plot.right() {
-            c.fill(Rect::new(x, y - 0.5, 2.0, 1.0), t.line_strong);
-            x += 6.0;
+
+        if !samples.is_empty() && previous == plot.bottom() - 11.0 {
+            let label = fit(&format!("{longest:.0}"), STYLE, AXIS - 9.0);
+            right(c, plot.x - 6.0, y(longest), &label, STYLE, t.muted);
         }
     }
-
     if samples.is_empty() {
         return;
-    }
-    if previous == r.bottom() - 11.0 {
-        let label = fit(&format!("{longest:.0}"), STYLE, AXIS - 9.0);
-        right(c, plot.x - 6.0, y(longest), &label, STYLE, t.muted);
     }
     let points: Vec<_> = samples.iter().enumerate().map(|(i, &v)| {
         let x = if samples.len() == 1 {
@@ -103,20 +128,12 @@ pub(super) fn draw(c: &mut Canvas, t: &Theme, r: Rect, frames: &[f32]) {
             c.polygon(&fill, t.panel.mix(t.accent, 0.2));
             c.line(&points, 1.8, t.accent);
         }
-        // At high frame rates or after a very long frame the trace runs
-        // along the bottom. Move the caption out of its path.
-        let mut caption = Rect::new(plot.x + 6.0, r.bottom() - 18.0, measure("Frame time", STYLE) + 4.0, 14.0);
-        if points.iter().any(|p| p.x <= caption.right() && p.y >= caption.y - 1.0) {
-            caption.y = r.y + 34.0;
-            c.fill(caption, t.panel);
-        }
-        left(c, caption.x + 2.0, caption.center().y, "Frame time", STYLE, t.fg);
         let peaks = peaks(&samples);
         for &i in &peaks {
             c.circle(points[i], 4.35, t.panel);
             c.circle(points[i], 2.85, t.fg);
         }
-        for h in hitches(plot, &samples, &points, caption, &peaks) {
+        for h in hitches(plot, &samples, &points, &peaks) {
             c.fill(h.rect, t.panel);
             left(c, h.rect.x + 2.0, h.rect.center().y, &h.label, STYLE, t.fg);
         }
@@ -129,16 +146,21 @@ mod tests {
 
     #[test]
     fn labels_larger_hitch_first_and_stays_inside_plot() {
-        let plot = Rect::new(AXIS, 0.0, 276.0, 92.0);
+        for plot in [Rect::new(AXIS, 0.0, 276.0, 80.0), Rect::new(0.0, 25.0, 280.0, 38.0)] {
+            check_labels(plot);
+        }
+    }
+
+    fn check_labels(plot: Rect) {
         let mut samples = [16.0; 120];
-        samples[0] = 41.7;
-        samples[1] = 42.0;
+        samples[0] = 42.0;
+        samples[1] = 41.7;
         samples[60] = 30.0;
         samples[119] = 500.0;
         let points: Vec<_> = samples.iter().enumerate().map(|(i, &v)| {
             Point::new(plot.x + i as f32 * plot.width / 119.0, plot.bottom() - v / 550.0 * plot.height)
         }).collect();
-        let labels = hitches(plot, &samples, &points, Rect::default(), &peaks(&samples));
+        let labels = hitches(plot, &samples, &points, &peaks(&samples));
         assert_eq!(labels.iter().map(|h| h.label.as_str()).collect::<Vec<_>>(), ["500.0 ms", "42.0 ms"]);
         for h in labels {
             assert!(h.rect.x >= plot.x && h.rect.right() <= plot.right());
