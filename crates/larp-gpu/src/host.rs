@@ -429,11 +429,29 @@ struct CopyBatch<L = Small> {
     open: Option<L>,
     counts: [u64; 2 * COPY_CLASSES],
     needs_tiles_wait: bool,
+    /// Where the open list's heap copies write.
+    heap: copy_stream::Written,
 }
+
+enum HeapDrain {
+    Early,
+    Final,
+}
+
+/// Bytes worth a copy list of their own while the submission is prepared.
+/// Its close, execute and signal take the submitting thread about 0.1 ms,
+/// in which the copy engine moves more than 1 MiB.
+const EARLY_COPY_BYTES: u64 = 2 << 20;
 
 impl<L> CopyBatch<L> {
     fn new() -> Self {
-        Self { zeros: Vec::new(), open: None, counts: [0; 2 * COPY_CLASSES], needs_tiles_wait: false }
+        Self {
+            zeros: Vec::new(),
+            open: None,
+            counts: [0; 2 * COPY_CLASSES],
+            needs_tiles_wait: false,
+            heap: copy_stream::Written::default(),
+        }
     }
 
     fn record_with(
@@ -464,7 +482,7 @@ impl<L> CopyBatch<L> {
     }
 
     fn flush_early(&self) -> bool {
-        self.pending_bytes() >= 256 * 1024
+        self.pending_bytes() >= EARLY_COPY_BYTES
     }
 
     fn contains(&self, class: CopyClass) -> bool {
@@ -473,6 +491,7 @@ impl<L> CopyBatch<L> {
 
     fn flush_with(&mut self, send: impl FnOnce(L, bool, [u64; 2 * COPY_CLASSES])) {
         if let Some(list) = self.open.take() {
+            self.heap.clear();
             send(list, std::mem::take(&mut self.needs_tiles_wait), std::mem::take(&mut self.counts));
         }
     }
@@ -549,7 +568,7 @@ struct CopySpan {
 fn copy_spans(places: impl ExactSizeIterator<Item = (usize, u64, u64)>) -> Vec<CopySpan> {
     let mut starts = Vec::with_capacity(places.len());
     starts.extend(places.enumerate().filter_map(|(index, (buffer, at, len))| {
-        (len != 0).then_some((buffer, at, index, at + len))
+        (len != 0).then_some((buffer, at, index, at.saturating_add(len)))
     }));
     starts.sort_unstable();
     let mut spans: Vec<CopySpan> = Vec::with_capacity(starts.len());
@@ -591,11 +610,11 @@ fn copy_spans(places: impl ExactSizeIterator<Item = (usize, u64, u64)>) -> Vec<C
 
 #[cfg(test)]
 mod copy_span_tests {
-    use super::{CopyBatch, CopyClass, copy_spans, copy_stream};
+    use super::{CopyBatch, CopyClass, EARLY_COPY_BYTES, copy_spans, copy_stream};
 
     #[test]
     fn copy_batch_defers_small_uploads_but_publishes_large_early_dma() {
-        for (bytes, expected) in [(256 * 1024 - 1, 1), (256 * 1024, 2)] {
+        for (bytes, expected) in [(EARLY_COPY_BYTES - 1, 1), (EARLY_COPY_BYTES, 2)] {
             let mut batch = CopyBatch::new();
             let mut sends = 0;
             for (class, len) in [(CopyClass::Pieces, bytes), (CopyClass::Heap, 8)] {
@@ -671,6 +690,50 @@ mod copy_span_tests {
             sends += 1;
         });
         assert_eq!((opens.get(), sends), (2, 2));
+    }
+
+    #[test]
+    fn heap_drains_share_a_list_until_they_meet() {
+        let up = |to, at, len| copy_stream::Upload { to, from: 7, at, offset: 0, len, class: CopyClass::Heap as usize };
+        let mut batch = CopyBatch::new();
+        let mut sends = Vec::new();
+        // (drain, whether it has to go behind the ones before it)
+        let drains: [(&[(usize, u64, u64)], bool); 5] = [
+            (&[(1, 64, 32), (1, 0, 32)], false),
+            // Fills the gap, touching both neighbours, and another buffer.
+            (&[(1, 32, 32), (2, 0, 96)], false),
+            // One byte of the joined range.
+            (&[(1, 200, 8), (1, 95, 2)], true),
+            // Those before the flush are behind it.
+            (&[(1, 0, 64)], false),
+            (&[(1, 40, 8)], true),
+        ];
+        for (drain, (copies, meets)) in drains.into_iter().enumerate() {
+            let upload = |i: usize| up(copies[i].0, copies[i].1, copies[i].2);
+            assert_eq!(batch.heap.meets(copies.len(), upload), meets, "drain {drain}");
+            if meets {
+                batch.flush_with(|list: Vec<usize>, _, _| sends.push(list));
+            }
+            batch.record_with(copies.len(), upload, false, Vec::new, |list, _, _, _, _| {
+                list.push(drain);
+                CopyClass::Heap
+            });
+            batch.heap.add(copies.len(), upload);
+        }
+        batch.flush_with(|list, _, _| sends.push(list));
+        assert!(!batch.heap.meets(1, |_| up(1, 0, 4096)));
+        for list in &mut sends {
+            list.dedup();
+        }
+        assert_eq!(sends, [vec![0, 1], vec![2, 3], vec![4]]);
+    }
+
+    #[test]
+    fn overflowing_upload_end_keeps_the_overlap_at_the_top_of_the_buffer() {
+        let end = u64::MAX;
+        let spans = copy_spans([(1, end - 8, 8), (1, end - 4, 8)].into_iter());
+        let ranges: Vec<_> = spans.iter().map(|s| (s.copy, s.from, s.to)).collect();
+        assert_eq!(ranges, [(0, end - 8, end - 4), (1, end - 4, end)]);
     }
 
     #[test]
@@ -1514,6 +1577,10 @@ static COPY_BACK: [std::sync::atomic::AtomicU64; 2] =
 /// readbacks and frame generation. Helper uploads share the next mark.
 static CARD_CLOCK_US: [std::sync::atomic::AtomicU64; 6] = [const { std::sync::atomic::AtomicU64::new(0) }; 6];
 
+/// The first of [`CARD_CLOCK_US`] (nothing of ours queued) since the last
+/// present, for [`crate::reflex::frame_load`].
+static CARD_IDLE_FRAME_US: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 /// Of the thread that holds the submission lock: the microseconds it has
 /// worked so far (preparing, copying back; not its waits for the card), and
 /// since when it works now ([`now_us`] plus one; 0: it does not).
@@ -1608,7 +1675,9 @@ impl ClockState {
         self.sent[queue] = mark;
         if self.idle[queue].take().is_some() {
             if let Some((since, worked_then)) = self.none.take() {
-                CARD_CLOCK_US[0].fetch_add(since.elapsed().as_micros() as u64, Ordering::Relaxed);
+                let idle = since.elapsed().as_micros() as u64;
+                CARD_CLOCK_US[0].fetch_add(idle, Ordering::Relaxed);
+                CARD_IDLE_FRAME_US.fetch_add(idle, Ordering::Relaxed);
                 CARD_CLOCK_US[1].fetch_add(worked().saturating_sub(worked_then), Ordering::Relaxed);
             }
             clock_both(self);
@@ -1817,6 +1886,7 @@ fn card_clock_enabled() -> bool {
         })
         || crate::overlay::advisor::mode() != crate::overlay::advisor::Mode::Off
         || crate::overlay::shown()
+        || crate::reflex::wants_card_clock()
 }
 
 /// For the frame-rate line: [`CARD_CLOCK_US`] per frame, `ms` being the
@@ -2044,9 +2114,11 @@ pub(crate) const HITCH_RESIDENCY: usize = 10;
 static HITCH_US: [std::sync::atomic::AtomicU64; 11] = [const { std::sync::atomic::AtomicU64::new(0) }; 11];
 static HITCH_DRAWN_PREV: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+/// Counted with the reports off too: [`crate::reflex::frame_load`] reads
+/// the frame's waits.
 #[inline]
 pub(crate) fn note_hitch_us(slot: usize, us: u64) {
-    if us > 0 && hitch_threshold_us() != 0 {
+    if us > 0 {
         HITCH_US[slot].fetch_add(us, Ordering::Relaxed);
     }
 }
@@ -10470,6 +10542,7 @@ impl Host {
         number: u64,
         mut prelude: Option<&mut PreludeSends>,
         batch: &mut CopyBatch,
+        drain: HeapDrain,
     ) {
         crate::heapfeed::send(number, |copies| {
             if self.heap_scatter_send(number, copies, prelude.as_deref_mut()) {
@@ -10484,12 +10557,19 @@ impl Host {
             if let Some(scatter) = HEAP_SCATTER.get().and_then(Option::as_ref) {
                 scatter.before_heap_copy(self);
             }
-            // Separate drains can overwrite the same bytes. Preserve their
-            // execution boundary and share the final signal.
-            if batch.contains(CopyClass::Heap) {
+            // Separate drains can overwrite the same bytes, and copies in one
+            // list have no order. Only then do they need an execution
+            // boundary. They share the final signal.
+            let upload = |i: usize| copies[i].upload();
+            if batch.heap.meets(copies.len(), upload) {
                 batch.flush(self, number);
             }
             batch.record(self, copies, false);
+            // The final drain still checks earlier writes, but the list
+            // is flushed immediately afterward.
+            if matches!(drain, HeapDrain::Early) {
+                batch.heap.add(copies.len(), upload);
+            }
         });
     }
 
@@ -13530,7 +13610,7 @@ impl Host {
             // the final drain coalesce those writes with the ones made here.
             if crate::heapfeed::queued() && !(prelude_sends.is_some() && heap_scatter_on()) {
                 crate::submitzones::to(crate::submitzones::Place::SmallSend);
-                self.heap_send(&mut submitted, this_submission, prelude_sends.as_mut(), &mut copy_batch);
+                self.heap_send(&mut submitted, this_submission, prelude_sends.as_mut(), &mut copy_batch, HeapDrain::Early);
             }
             self.pieces_send(this_submission, &mut copy_batch);
             if crate::shadow::owned_sends_waiting() {
@@ -13835,7 +13915,7 @@ impl Host {
         // Drain all fed-heap writes pending at the end of preparation. The
         // submission's lists run behind both the scatter and copy queues.
         if crate::heapfeed::queued() {
-            self.heap_send(&mut submitted, this_submission, prelude_sends.as_mut(), &mut copy_batch);
+            self.heap_send(&mut submitted, this_submission, prelude_sends.as_mut(), &mut copy_batch, HeapDrain::Final);
         }
         copy_batch.flush(self, this_submission);
         // `LARP_HEAP_DIRECT` / `LARP_OBJECT_DIRECT`: past the last take of
@@ -17947,6 +18027,7 @@ impl Meter {
     fn frame(&mut self, hwnd: HWND) {
         let now = std::time::Instant::now();
         let h_us = HITCH_US.each_ref().map(|c| c.swap(0, Ordering::Relaxed));
+        let idle_us = CARD_IDLE_FRAME_US.swap(0, Ordering::Relaxed);
         #[cfg(feature = "diagnostics")]
         let fence_waits = crate::fence::waits::drain();
         let drawn_now = crate::draw::drawn();
@@ -17963,6 +18044,13 @@ impl Meter {
         if let Some(before) = self.presented.replace(now) {
             let dt_us = (now - before).as_micros().min(u128::from(u32::MAX)) as u32;
             self.intervals.push(dt_us);
+            crate::reflex::frame_load(crate::reflex::Load {
+                frame_us: u64::from(dt_us),
+                idle_us,
+                gpu_wait_us: h_us[HITCH_GPU_WAIT],
+                present_us: h_us[HITCH_PRESENT],
+                paced_us: h_us[HITCH_FRAME_WAIT],
+            });
             if thresh > 0 && u64::from(dt_us) >= thresh && !crate::pipeline::startup_active() {
                 // Samples overlap across workers and nested waits. They
                 // cannot be summed or subtracted from wall-clock time.

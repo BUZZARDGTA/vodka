@@ -50,6 +50,11 @@
 //! and out of the loading screen) a present can come out of order, and
 //! vkd3d-proton then leaves it without a number.
 //!
+//! While the processor limits the frame rate there is no queue in front of
+//! the card to keep short, and the driver's sleep only delays the next
+//! frame. [`CpuBound`] tells such stretches by the card's idle time, and
+//! the tick then goes without the sleep. The mode and the markers stay.
+//!
 //! The mode is asked for ([`set`]: off, on, or on with boost, which also
 //! holds the card at its highest clock whatever the load) by the layer's
 //! settings, at the start and from its menu while the title runs. What is
@@ -328,6 +333,190 @@ fn sl_sleep_now() -> bool {
         crate::streamline::dlss_fg_unlocker_active(),
         GIVEN_LIMIT.load(Relaxed) != 0,
     )
+}
+
+/// `LARP_REFLEX_CPU_SLEEP`: the driver's sleep while the processor limits
+/// the frame rate.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CpuSleep {
+    /// None while [`CpuBound`] says so.
+    Auto,
+    /// Before every tick.
+    Always,
+    /// None, whatever the limit.
+    Never,
+}
+
+fn parse_cpu_sleep(value: &str) -> CpuSleep {
+    match value.trim().to_ascii_lowercase().as_str() {
+        "" | "auto" => CpuSleep::Auto,
+        "always" => CpuSleep::Always,
+        "never" => CpuSleep::Never,
+        _ => {
+            tracing::warn!(value, "Invalid LARP_REFLEX_CPU_SLEEP, using auto");
+            CpuSleep::Auto
+        }
+    }
+}
+
+fn cpu_sleep_policy() -> CpuSleep {
+    static POLICY: OnceLock<CpuSleep> = OnceLock::new();
+    *POLICY.get_or_init(|| parse_cpu_sleep(&std::env::var("LARP_REFLEX_CPU_SLEEP").unwrap_or_default()))
+}
+
+/// Whether a tick sleeps. `held`: frame generation or a limit paces the
+/// frames by this sleep, so it stays in every policy.
+const fn should_sleep(policy: CpuSleep, cpu_bound: bool, held: bool) -> bool {
+    held || match policy {
+        CpuSleep::Auto => !cpu_bound,
+        CpuSleep::Always => true,
+        CpuSleep::Never => false,
+    }
+}
+
+/// What needs the sleep for its own pacing: a limit given to the driver, or
+/// any frame generation, also while it is asked for and not yet running.
+fn sleep_held() -> bool {
+    GIVEN_LIMIT.load(Relaxed) != 0
+        || crate::dlssfg::running().is_some()
+        || crate::xefg::presents()
+        || (crate::streamline::active() && crate::dlssfg::dlss_wanted())
+}
+
+/// One presented frame, in microseconds.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct Load {
+    /// From the present before to this one.
+    pub(crate) frame_us: u64,
+    /// The card had nothing of ours to run. 0 with the clock off, which
+    /// reads as a busy card.
+    pub(crate) idle_us: u64,
+    /// The submitting thread stood waiting for the card.
+    pub(crate) gpu_wait_us: u64,
+    /// Inside the swap chain's `Present`, which blocks on a full queue.
+    pub(crate) present_us: u64,
+    /// The frame cap's waits.
+    pub(crate) paced_us: u64,
+}
+
+/// Tells the stretches in which the processor limits the frame rate.
+///
+/// The waits for the card alone cannot: the title waits for its frame fence
+/// by reading its memory, and the driver's sleep keeps the queue short, so
+/// the submitting thread seldom waits even with the card at its limit. The
+/// card's idle time tells the two apart, and the waits only end a stretch
+/// early. Going without the sleep takes [`CpuBound::need`] frames in a row;
+/// the sleep is back at the first frame that waits, or once the last
+/// [`WINDOW`] frames leave the card no idle time.
+struct CpuBound {
+    recent: [Load; WINDOW],
+    at: usize,
+    /// Frames in a row that let a stretch begin, and how many it takes.
+    calm: u32,
+    need: u32,
+    /// Frames of the stretch under way, `None` while the tick sleeps.
+    without: Option<u32>,
+}
+
+const WINDOW: usize = 4;
+const CALM_FRAMES: u32 = 16;
+/// A stretch the card ends before this many frames doubles what the next
+/// one takes, up to [`CALM_MOST`]: a scene at the edge of both limits does
+/// not switch back and forth.
+const SHORT_STRETCH: u32 = 240;
+const CALM_MOST: u32 = 512;
+/// The card's busy share in percent, and a wait in microseconds: below the
+/// first a stretch may begin, from the second on it ends.
+const BUSY_PERCENT: [u64; 2] = [80, 88];
+const WAIT_US: [u64; 2] = [500, 2_000];
+const PRESENT_US: [u64; 2] = [1_000, 2_000];
+
+impl CpuBound {
+    const fn new() -> Self {
+        let full = Load { frame_us: 1, idle_us: 0, gpu_wait_us: 0, present_us: 0, paced_us: 0 };
+        Self { recent: [full; WINDOW], at: 0, calm: 0, need: CALM_FRAMES, without: None }
+    }
+
+    /// The busy share and the mean `Present` of the last [`WINDOW`] frames.
+    fn window(&self) -> (u64, u64) {
+        let sum = |of: fn(&Load) -> u64| self.recent.iter().map(of).sum::<u64>();
+        let idle = sum(|l| l.idle_us.min(l.frame_us));
+        (100 - idle * 100 / sum(|l| l.frame_us).max(1), sum(|l| l.present_us) / WINDOW as u64)
+    }
+
+    /// A frame was presented. Whether the stretch began or ended with it.
+    fn frame(&mut self, load: Load, held: bool) -> Option<bool> {
+        self.recent[self.at] = load;
+        self.at = (self.at + 1) % WINDOW;
+        let (busy, present) = self.window();
+        let wait = load.gpu_wait_us.max(load.paced_us);
+        let Some(frames) = self.without else {
+            let calm = !held && busy <= BUSY_PERCENT[0] && present < PRESENT_US[0] && wait < WAIT_US[0];
+            self.calm = if calm { self.calm + 1 } else { 0 };
+            if self.calm < self.need {
+                return None;
+            }
+            self.calm = 0;
+            self.without = Some(0);
+            return Some(true);
+        };
+        let card = busy >= BUSY_PERCENT[1] || present >= PRESENT_US[1] || wait >= WAIT_US[1];
+        if !held && !card {
+            let frames = frames.saturating_add(1);
+            self.without = Some(frames);
+            if frames >= SHORT_STRETCH {
+                self.need = CALM_FRAMES;
+            }
+            return None;
+        }
+        if card && frames < SHORT_STRETCH {
+            self.need = (self.need * 2).min(CALM_MOST);
+        }
+        self.without = None;
+        Some(false)
+    }
+}
+
+/// Whether the ticks go without the driver's sleep ([`CpuBound`]).
+static CPU_BOUND: AtomicBool = AtomicBool::new(false);
+
+/// Whether [`CpuBound`] needs the card's idle time.
+pub(crate) fn wants_card_clock() -> bool {
+    ACTIVE.load(Relaxed) && cpu_sleep_policy() == CpuSleep::Auto
+}
+
+/// A frame of the title's was presented.
+pub(crate) fn frame_load(load: Load) {
+    static STATE: Mutex<CpuBound> = Mutex::new(CpuBound::new());
+    if cpu_sleep_policy() != CpuSleep::Auto {
+        return;
+    }
+    let mut state = STATE.lock().unwrap_or_else(PoisonError::into_inner);
+    if !ACTIVE.load(Relaxed) {
+        // Turned off: nothing measured before it counts after.
+        if CPU_BOUND.swap(false, Relaxed) || state.calm != 0 {
+            *state = CpuBound::new();
+        }
+        return;
+    }
+    let held = sleep_held();
+    let Some(bound) = state.frame(load, held) else { return };
+    CPU_BOUND.store(bound, Relaxed);
+    let (gpu_busy, present_us) = state.window();
+    let next = state.need;
+    if bound {
+        tracing::info!(gpu_busy, present_us, "Reflex: the processor limits the frame rate; game ticks go without the driver's sleep");
+    } else {
+        tracing::info!(
+            gpu_busy,
+            present_us,
+            gpu_wait_us = load.gpu_wait_us,
+            paced_us = load.paced_us,
+            held,
+            next,
+            "Reflex: the driver's sleep is back before each game tick"
+        );
+    }
 }
 
 /// The calls while the mode is on. A change of what is asked for is given
@@ -727,6 +916,8 @@ static OF_THEIR_OWN: AtomicU64 = AtomicU64::new(0);
 static NOT_BEGUN: AtomicU64 = AtomicU64::new(0);
 static NOT_RUN: AtomicU64 = AtomicU64::new(0);
 static REFUSED: AtomicU64 = AtomicU64::new(0);
+/// Ticks since the last line that went without the sleep ([`should_sleep`]).
+static UNSLEPT: AtomicU64 = AtomicU64::new(0);
 
 fn mark(api: Backend, frame: u64, kind: Kind) {
     let given = match api {
@@ -749,7 +940,12 @@ pub fn tick_begin() {
     let Some(activation) = frames().tick_activation() else { return };
     // Numbered first: Streamline's sleep is for the frame about to begin.
     let frame = number();
-    if !matches!(api, Backend::Streamline) || sl_sleep_now() {
+    let streamline = matches!(api, Backend::Streamline);
+    // A sleep forced through Streamline stays forced.
+    let forced = streamline && sl_sleep_policy() == SlSleep::Always;
+    if !forced && !should_sleep(cpu_sleep_policy(), CPU_BOUND.load(Relaxed), sleep_held()) {
+        UNSLEPT.fetch_add(1, Relaxed);
+    } else if !streamline || sl_sleep_now() {
         let _zone = larp_tracy::zone!("Reflex: the driver's sleep before the game tick");
         let before = Instant::now();
         let slept_ok = match api {
@@ -852,20 +1048,21 @@ pub(crate) fn line() {
     let not_begun = NOT_BEGUN.swap(0, Relaxed);
     let not_run = NOT_RUN.swap(0, Relaxed);
     let refused = REFUSED.swap(0, Relaxed);
+    let unslept = UNSLEPT.swap(0, Relaxed);
     let limit_us = GIVEN_LIMIT.load(Relaxed);
     if (sleeps > 0 && (avg_ms >= 3.0 || longest_ms >= 10.0)) || not_begun > 0 || not_run > 0 || refused > 0 {
         tracing::info!(
             limit_us,
             "Reflex since the last line: {sleeps} sleeps before a game tick, {avg_ms:.1} ms on average, the longest {longest_ms:.1} ms; \
              presents with a tick's frame number {ticked} and with one of their own {own}; built frames the render thread did not begin {not_begun} \
-             and posted ones the submit thread did not {not_run}; calls refused {refused}"
+             and posted ones the submit thread did not {not_run}; calls refused {refused}; ticks without a sleep {unslept}"
         );
     } else {
         tracing::debug!(
             limit_us,
             "Reflex since the last line: {sleeps} sleeps before a game tick, {avg_ms:.1} ms on average, the longest {longest_ms:.1} ms; \
              presents with a tick's frame number {ticked} and with one of their own {own}; built frames the render thread did not begin {not_begun} \
-             and posted ones the submit thread did not {not_run}; calls refused {refused}"
+             and posted ones the submit thread did not {not_run}; calls refused {refused}; ticks without a sleep {unslept}"
         );
     }
 }
@@ -928,6 +1125,102 @@ mod tests {
         assert!(should_sl_sleep(SlSleep::Always, true, true, false));
         assert!(!should_sl_sleep(SlSleep::Off, false, false, false));
         assert!(!should_sl_sleep(SlSleep::Off, true, false, true));
+    }
+
+    #[test]
+    fn cpu_sleep_policy_never_takes_the_sleep_from_generation_or_a_limit() {
+        for (value, policy) in
+            [("", CpuSleep::Auto), (" AUTO ", CpuSleep::Auto), ("0", CpuSleep::Auto), ("Always", CpuSleep::Always), ("never", CpuSleep::Never)]
+        {
+            assert_eq!(parse_cpu_sleep(value), policy, "{value}");
+        }
+        for policy in [CpuSleep::Auto, CpuSleep::Always, CpuSleep::Never] {
+            assert!(should_sleep(policy, true, true) && should_sleep(policy, false, true));
+        }
+        assert!(should_sleep(CpuSleep::Auto, false, false) && !should_sleep(CpuSleep::Auto, true, false));
+        assert!(should_sleep(CpuSleep::Always, true, false) && !should_sleep(CpuSleep::Never, false, false));
+    }
+
+    /// A 25 ms frame with the card busy for `busy` percent of it.
+    fn load(busy: u64) -> Load {
+        Load { frame_us: 25_000, idle_us: 250 * (100 - busy), present_us: 400, ..Load::default() }
+    }
+
+    /// The frames until `state` changes, at most `most`.
+    fn until(state: &mut CpuBound, load: Load, most: u32) -> Option<(u32, bool)> {
+        (1..=most).find_map(|n| state.frame(load, false).map(|to| (n, to)))
+    }
+
+    #[test]
+    fn cpu_bound_frames_drop_the_sleep_and_a_busy_card_returns_it() {
+        let mut s = CpuBound::new();
+        let (n, to) = until(&mut s, load(60), 40).unwrap();
+        assert!(to && (CALM_FRAMES..CALM_FRAMES + WINDOW as u32).contains(&n));
+        // Between the two thresholds it stays as it is.
+        assert_eq!(until(&mut s, load(85), 1000), None);
+        assert_eq!(until(&mut s, load(99), 1000).map(|(n, to)| (n <= WINDOW as u32, to)), Some((true, false)));
+        assert_eq!(until(&mut s, load(85), 1000), None);
+    }
+
+    #[test]
+    fn a_busy_card_keeps_the_sleep_with_no_wait_seen() {
+        // A GPU-bound frame under the driver's sleep: nothing waits for it.
+        let mut s = CpuBound::new();
+        assert_eq!(until(&mut s, load(97), 2000), None);
+        // The card's clock off or without its thread: no idle time at all.
+        assert_eq!(until(&mut s, Load { idle_us: 0, ..load(50) }, 2000), None);
+    }
+
+    #[test]
+    fn one_waiting_frame_returns_the_sleep_at_once_and_restarts_the_count() {
+        let waits: [fn(&mut Load); 2] = [|l| l.gpu_wait_us = 2_000, |l| l.paced_us = 2_000];
+        for wait in waits {
+            let mut waited = load(50);
+            wait(&mut waited);
+            let mut s = CpuBound::new();
+            assert!(until(&mut s, load(50), 40).is_some());
+            assert_eq!(s.frame(waited, false), Some(false));
+            // A wait every few frames never lets it go again.
+            for _ in 0..200 {
+                assert_eq!(until(&mut s, load(50), CALM_FRAMES - 1), None);
+                assert_eq!(s.frame(waited, false), None);
+            }
+        }
+    }
+
+    #[test]
+    fn presents_held_by_the_screen_keep_the_sleep() {
+        let blocked = Load { present_us: 6_000, ..load(50) };
+        let mut s = CpuBound::new();
+        assert_eq!(until(&mut s, blocked, 1000), None);
+        assert!(until(&mut s, load(50), 40).is_some());
+        assert_eq!(until(&mut s, blocked, 10).map(|r| r.1), Some(false));
+    }
+
+    #[test]
+    fn generation_or_a_limit_returns_the_sleep_without_a_penalty() {
+        let mut s = CpuBound::new();
+        assert!((0..1000).all(|_| s.frame(load(40), true).is_none()));
+        assert_eq!(until(&mut s, load(40), 40), Some((CALM_FRAMES, true)));
+        assert_eq!(s.frame(load(40), true), Some(false));
+        assert_eq!(s.need, CALM_FRAMES);
+    }
+
+    #[test]
+    fn a_scene_at_the_edge_of_both_limits_switches_ever_less() {
+        // Idle under the sleep, busy without it: the worst case.
+        let mut s = CpuBound::new();
+        let mut switches = 0;
+        for _ in 0..10_000 {
+            let busy = if s.without.is_some() { 95 } else { 70 };
+            switches += u32::from(s.frame(load(busy), false).is_some());
+        }
+        assert_eq!(s.need, CALM_MOST);
+        assert!(switches < 60, "{switches}");
+        // A long stretch clears it.
+        assert!(until(&mut s, load(50), 2 * CALM_MOST).is_some() || s.without.is_some());
+        until(&mut s, load(50), SHORT_STRETCH + 1);
+        assert_eq!(s.need, CALM_FRAMES);
     }
 
     #[test]
