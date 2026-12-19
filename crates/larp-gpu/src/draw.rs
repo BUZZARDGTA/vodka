@@ -13598,6 +13598,11 @@ impl State {
         }
         let parts = based
             .filter(|_| exempt.is_none() && has_host_signature(DISPATCH, crate::indirect::PART_BYTES as u32));
+        if p.stages.iter().any(|s| s.shader.stage == "pixel" && s.shader.hash == "a09dcf112c9345a7")
+            && window_fence_enabled()
+        {
+            crate::barriers::wait(list, crate::barriers::Wait::WindowMask);
+        }
         let (clamped, at, exec_kind, exec_stride) = {
             args.refresh(list, arguments, len, Ask::sized(Who::Indirect, len));
             if let Some((s, at)) = &counter {
@@ -18412,4 +18417,16 @@ mod promoted_stage_cache_tests {
         assert_eq!(sent.valid[0], 0);
         assert_eq!(sent.slot_kind(false, 5), None);
     }
+}
+
+fn window_fence_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("LARP_WINDOW_FENCE").ok().as_deref().map(str::trim) != Some("0");
+        tracing::info!(
+            on,
+            "window mask: barrier before PS_DistantWindowEmissivesDeferred indirect draws (LARP_WINDOW_FENCE)"
+        );
+        on
+    })
 }
